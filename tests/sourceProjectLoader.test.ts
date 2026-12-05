@@ -138,3 +138,16 @@ test("an explicit project handoff restores that run rather than silently selecti
   assert.equal(loaded?.run?.runId, "older-run");
   assert.deepEqual(requested, ["older-run"]);
 });
+
+test("a failed saved-run load surfaces runLoadError instead of a null run reading as absent", async () => {
+  const loader = new SourceProjectLoader({
+    inspectSourceProject: async () => context("project"),
+    listSourceRuns: async () => [summary("project")],
+    loadSourceRunMetadata: async () => {
+      throw new Error("metadata unavailable");
+    },
+  });
+  const loaded = await loader.load("/project");
+  assert.equal(loaded?.run, null);
+  assert.match(loaded?.runLoadError ?? "", /metadata unavailable/);
+});

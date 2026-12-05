@@ -252,7 +252,7 @@ impl RulePackStore {
     /// scan runs with the packs that still hold.
     pub fn resolve_enabled(&self) -> Result<ResolvedPacks, String> {
         let rows = self.read_snapshots(
-            "SELECT id, toml FROM rule_packs WHERE enabled != 0 ORDER BY id",
+            "SELECT id, toml_sha256, toml FROM rule_packs WHERE enabled != 0 ORDER BY id",
             [],
         )?;
         Ok(compile_snapshots(rows))
@@ -262,7 +262,7 @@ impl RulePackStore {
         &self,
         sql: &str,
         params: impl rusqlite::Params,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<Snapshot>, String> {
         let connection = self
             .connection
             .lock()
@@ -272,7 +272,11 @@ impl RulePackStore {
             .map_err(|error| format!("cannot read rule-pack snapshots: {error}"))?;
         let rows = statement
             .query_map(params, |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok(Snapshot {
+                    id: row.get(0)?,
+                    toml_sha256: row.get(1)?,
+                    toml: row.get(2)?,
+                })
             })
             .map_err(|error| format!("cannot read rule-pack snapshots: {error}"))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -280,20 +284,54 @@ impl RulePackStore {
     }
 }
 
-fn compile_snapshots(rows: Vec<(String, String)>) -> ResolvedPacks {
+/// One installed pack as the store keeps it: the row id, the digest of the
+/// snapshot recorded at installation, and the snapshot text.
+struct Snapshot {
+    id: String,
+    toml_sha256: String,
+    toml: String,
+}
+
+/// Compile the stored snapshots, re-validating each one. A pack that fails
+/// its re-validation is skipped with the reason; the scan runs with the packs
+/// that still hold.
+fn compile_snapshots(snapshots: Vec<Snapshot>) -> ResolvedPacks {
     let mut resolved = ResolvedPacks::default();
-    for (id, toml_text) in rows {
-        match RulePack::parse_toml(&toml_text)
-            .map_err(|error| error.to_string())
-            .and_then(|pack| {
-                pack.validate().map_err(|error| error.to_string())?;
-                CompiledRulePack::compile(pack).map_err(|error| error.to_string())
-            }) {
+    for snapshot in snapshots {
+        let id = snapshot.id.clone();
+        let compiled = verify_snapshot(&snapshot).and_then(|pack| {
+            pack.validate().map_err(|error| error.to_string())?;
+            CompiledRulePack::compile(pack).map_err(|error| error.to_string())
+        });
+        match compiled {
             Ok(compiled) => resolved.packs.push(Arc::new(compiled)),
             Err(reason) => resolved.skipped.push((id, reason)),
         }
     }
     resolved
+}
+
+/// The pack a stored snapshot holds, provided the snapshot is still what was
+/// installed. Installation records the digest of the whole TOML; a snapshot
+/// that no longer matches it was changed after the fact, in its rules or only
+/// in metadata such as the pack id, and is not applied. The pack must also
+/// still declare the id its row is stored under: the enabled flag and any
+/// explicit selection authorized that id, not whatever the text says now.
+fn verify_snapshot(snapshot: &Snapshot) -> Result<RulePack, String> {
+    let actual = hex::encode(Sha256::digest(snapshot.toml.as_bytes()));
+    if !actual.eq_ignore_ascii_case(snapshot.toml_sha256.trim()) {
+        return Err(
+            "the stored snapshot does not match the digest recorded at installation".into(),
+        );
+    }
+    let pack = RulePack::parse_toml(&snapshot.toml).map_err(|error| error.to_string())?;
+    if pack.pack.id.to_string() != snapshot.id {
+        return Err(format!(
+            "the stored snapshot declares pack id {} but is installed as {}",
+            pack.pack.id, snapshot.id
+        ));
+    }
+    Ok(pack)
 }
 
 /// The managed Tauri state: the store when its database opened, or the
@@ -370,7 +408,8 @@ impl RulePackStore {
         let placeholders = std::iter::repeat_n("?", ids.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("SELECT id, toml FROM rule_packs WHERE id IN ({placeholders})");
+        let sql =
+            format!("SELECT id, toml_sha256, toml FROM rule_packs WHERE id IN ({placeholders})");
         let rows = match self.read_snapshots(&sql, rusqlite::params_from_iter(ids.iter())) {
             Ok(rows) => rows,
             Err(error) => {
@@ -380,7 +419,8 @@ impl RulePackStore {
                 };
             }
         };
-        let found: std::collections::BTreeSet<_> = rows.iter().map(|(id, _)| id.clone()).collect();
+        let found: std::collections::BTreeSet<_> =
+            rows.iter().map(|snapshot| snapshot.id.clone()).collect();
         let mut resolved = compile_snapshots(rows);
         for id in ids {
             if !found.contains(id) {
@@ -566,6 +606,58 @@ mod tests {
         assert_eq!(resolved.skipped.len(), 1);
         assert!(resolved.skipped[0].0 == "rulepack.test");
         assert!(!resolved.skipped[0].1.is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_edited_after_installation_is_not_applied_under_its_installed_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let toml_text = write_pack(directory.path());
+        let store = RulePackStore::open(&directory.path().join("packs.sqlite3")).unwrap();
+        store
+            .install(&toml_text, directory.path(), "2026-09-24T00:00:00Z")
+            .unwrap();
+
+        // Only the pack id changes: the rules, and with them the pack's
+        // internal content hash, are untouched.
+        assert!(toml_text.contains("rulepack.test"));
+        let renamed = toml_text.replacen("rulepack.test", "rulepack.other", 1);
+        let tamper = |sql: &str, value: &str| {
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .execute(sql, rusqlite::params![value])
+                .unwrap();
+        };
+        tamper("UPDATE rule_packs SET toml = ?1", &renamed);
+        for resolved in [
+            store.resolve_enabled().unwrap(),
+            store.resolve_selected(&["rulepack.test".to_owned()]),
+        ] {
+            assert!(resolved.packs.is_empty());
+            assert_eq!(resolved.skipped.len(), 1);
+            assert_eq!(resolved.skipped[0].0, "rulepack.test");
+            assert!(
+                resolved.skipped[0]
+                    .1
+                    .contains("digest recorded at installation"),
+                "{}",
+                resolved.skipped[0].1
+            );
+        }
+
+        // With the digest column rewritten to match as well, the snapshot is
+        // still not applied under an id it no longer declares.
+        tamper("UPDATE rule_packs SET toml_sha256 = ?1", &hash_of(&renamed));
+        let resolved = store.resolve_enabled().unwrap();
+        assert!(resolved.packs.is_empty());
+        assert!(
+            resolved.skipped[0]
+                .1
+                .contains("declares pack id rulepack.other"),
+            "{}",
+            resolved.skipped[0].1
+        );
     }
 
     #[test]

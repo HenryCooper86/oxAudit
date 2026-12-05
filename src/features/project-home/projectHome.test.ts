@@ -152,6 +152,7 @@ function mockCheck() {
   });
   vi.spyOn(api, "cancelScan").mockResolvedValue();
   vi.spyOn(api, "cancelDependencyScan").mockResolvedValue();
+  vi.spyOn(api, "cancelScanWork").mockResolvedValue(true);
 }
 test("project check uses canonical root, saved options and ordered stages", async () => {
   mockCheck();
@@ -222,6 +223,26 @@ test("cancellation during discovery blocks next stage and duplicate launch canno
   await pending;
   expect(useScanWorkStore.getState().check?.status).toBe("cancelled");
   expect(api.scanDependencies).not.toHaveBeenCalled();
+});
+test("a terminal backend status makes cancel a no-op instead of discarding the settled result", async () => {
+  const id = acquireScan("source", "/repo", "Scanning source")!;
+  useScanWorkStore.setState({ active: { ...useScanWorkStore.getState().active!, terminalStatus: "completed" } });
+  const cancel = vi.spyOn(api, "cancelScanWork");
+  await cancelActiveScan();
+  expect(cancel).not.toHaveBeenCalled();
+  expect(useScanWorkStore.getState().active).toMatchObject({ id, cancelling: false, terminalStatus: "completed" });
+});
+test("a refused cancellation resyncs the settled work without leaving cancelling set", async () => {
+  const id = acquireScan("source", "/repo", "Scanning source")!;
+  const operationId = useScanWorkStore.getState().active!.operationId;
+  const cancel = vi.spyOn(api, "cancelScanWork").mockResolvedValue(false);
+  vi.spyOn(api, "scanWorkStatus").mockResolvedValue({
+    active: null,
+    recent: [{ operationId, kind: "source", target: "/repo", status: "completed", runId: "saved-source", startedAtMs: 1, updatedAtMs: 2 }],
+  });
+  await cancelActiveScan();
+  expect(cancel).toHaveBeenCalledWith(operationId);
+  expect(useScanWorkStore.getState().active).toMatchObject({ id, cancelling: false, terminalStatus: "completed" });
 });
 test("scan ownership cannot be released by an older run", () => {
   const old = acquireScan("source", "/a", "Source scan")!;

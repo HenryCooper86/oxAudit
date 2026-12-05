@@ -14,9 +14,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::report::{
-    BinaryComponent, BinaryScanResult, BinaryScanSummary, BinaryVulnerability, GRYPE,
-};
+use super::report::{BinaryComponent, BinaryScanResult, BinaryVulnerability, GRYPE};
 
 /// Build the argument list for a scan.
 ///
@@ -48,7 +46,9 @@ pub fn parse_version(stdout: &str) -> Option<String> {
 
 #[derive(Deserialize)]
 struct GrypeReport {
-    #[serde(default)]
+    /// Required, not defaulted: an object without it is not a grype report,
+    /// and reading one as "no matches" would turn a broken run into a clean
+    /// scan.
     matches: Vec<Match>,
     #[serde(default)]
     descriptor: Option<Descriptor>,
@@ -167,8 +167,10 @@ fn normalize_severity(raw: &str) -> String {
 
 /// Parse a grype JSON report into the shared result shape.
 pub fn parse_report(raw: &str, target: &str, duration_ms: u64) -> Result<BinaryScanResult, String> {
-    let report: GrypeReport =
-        serde_json::from_str(raw).map_err(|e| format!("grype report is not valid JSON: {e}"))?;
+    // `from_str` also insists on exactly one complete document: a report cut
+    // off where grype died mid-write is rejected here rather than parsed.
+    let report: GrypeReport = serde_json::from_str(raw)
+        .map_err(|e| format!("grype did not write a complete JSON report: {e}"))?;
 
     // grype emits one row per (artifact × CVE); collapse to one per artifact.
     let mut grouped: std::collections::BTreeMap<(String, String), BinaryComponent> =
@@ -251,22 +253,9 @@ pub fn parse_report(raw: &str, target: &str, duration_ms: u64) -> Result<BinaryS
     }
 
     let mut components: Vec<BinaryComponent> = grouped.into_values().collect();
-    let mut summary = BinaryScanSummary {
-        components: components.len(),
-        ..Default::default()
-    };
-    for component in &components {
-        for vulnerability in &component.vulnerabilities {
-            summary.vulnerabilities += 1;
-            match vulnerability.severity.as_str() {
-                "critical" => summary.critical += 1,
-                "high" => summary.high += 1,
-                "medium" => summary.medium += 1,
-                "low" => summary.low += 1,
-                _ => {}
-            }
-        }
-    }
+    // The same tally the merge uses, so a grype-only result and a merged one
+    // agree on how many findings went unrated.
+    let summary = super::report::summarize(&components);
     components.sort_by(|a, b| a.product.cmp(&b.product).then(a.version.cmp(&b.version)));
 
     let database_last_updated = report.descriptor.and_then(|d| {
@@ -547,5 +536,53 @@ mod tests {
         assert!(result.components.is_empty());
         assert_eq!(result.summary.vulnerabilities, 0);
         assert_eq!(result.scanners, vec![GRYPE.to_string()]);
+    }
+
+    #[test]
+    fn findings_grype_could_not_rate_are_counted_as_unknown() {
+        // `unknown` and `negligible` are real grype severities. Left out of
+        // every bucket, the summary read as though those findings did not
+        // exist, and disagreed with the merged result that recounts them.
+        let finding = |name: &str, severity: &str| {
+            format!(
+                r#"{{"vulnerability": {{"id": "CVE-2025-0001", "severity": "{severity}", "cvss": []}},
+                   "artifact": {{"name": "{name}", "version": "1.0", "locations": [{{"path": "/lib/{name}"}}]}}}}"#
+            )
+        };
+        let report = format!(
+            r#"{{"matches": [{}, {}, {}]}}"#,
+            finding("unrated-lib", "Unknown"),
+            finding("negligible-lib", "Negligible"),
+            finding("rated-lib", "High")
+        );
+
+        let result = parse_report(&report, "/fw", 0).unwrap();
+
+        assert_eq!(result.summary.vulnerabilities, 3);
+        assert_eq!(result.summary.high, 1);
+        assert_eq!(result.summary.unknown, 2);
+        let buckets = result.summary.critical
+            + result.summary.high
+            + result.summary.medium
+            + result.summary.low
+            + result.summary.unknown;
+        assert_eq!(buckets, result.summary.vulnerabilities);
+        let merged = crate::binscan::report::merge_results(vec![result.clone(), result]);
+        assert_eq!(merged.summary.unknown, 2);
+    }
+
+    #[test]
+    fn output_that_is_not_one_complete_grype_report_is_rejected_rather_than_read_as_clean() {
+        // A scanner that died mid-write, or printed something else entirely,
+        // must not look like a scan that found nothing.
+        for raw in [
+            "{}",
+            r#"{"descriptor":{"db":{"built":"2026-01-01T00:00:00Z"}}}"#,
+            r#"{"matches":[]} {"matches":[]}"#,
+            r#"{"matches":["#,
+            "null",
+        ] {
+            assert!(parse_report(raw, "/fw", 0).is_err(), "accepted {raw:?}");
+        }
     }
 }

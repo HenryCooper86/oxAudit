@@ -6,6 +6,7 @@ import {
   editSourceScanOption,
   hydrateSourceScanOptions,
   hydrateSourceScanOptionsFromProject,
+  isValidMaxFileSizeKb,
   resolveSourceScanOptionsUnavailable,
 } from "../src/lib/sourceScanOptions";
 import type { ScanSettings } from "../src/lib/types";
@@ -77,6 +78,18 @@ test("the submitted Source request is exactly the effective displayed controls",
     ignoreInvalidPolicy: false,
     extraRulePackFiles: [],
   });
+});
+
+test("max file size validation accepts only whole numbers in the documented range", () => {
+  assert.equal(isValidMaxFileSizeKb(1), true);
+  assert.equal(isValidMaxFileSizeKb(1024), true);
+  assert.equal(isValidMaxFileSizeKb(10240), true);
+  assert.equal(isValidMaxFileSizeKb(0), false);
+  assert.equal(isValidMaxFileSizeKb(-5), false);
+  assert.equal(isValidMaxFileSizeKb(1.5), false);
+  assert.equal(isValidMaxFileSizeKb(10241), false);
+  assert.equal(isValidMaxFileSizeKb(Number.NaN), false);
+  assert.equal(isValidMaxFileSizeKb(Number.MAX_SAFE_INTEGER), false);
 });
 
 test("project options hydrate untouched controls without overwriting edits", () => {

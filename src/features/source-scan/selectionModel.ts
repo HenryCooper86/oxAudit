@@ -1,4 +1,5 @@
 import type { Finding, ReviewRequest, ReviewState } from "../../lib/types";
+import { expiryToIso } from "./reviewModel";
 
 /**
  * Multi-select and bulk-review logic for the finding list.
@@ -140,23 +141,57 @@ export function buildBulkRequests(
   selection: Selection,
   draft: BulkDraft,
 ): ReviewRequest[] {
-  return visible
-    .filter((finding) => selection.has(finding.fingerprint))
-    .map((finding) => ({
+  const selected = visible.filter((finding) => selection.has(finding.fingerprint));
+  if (draft.state === "candidate") {
+    // Clearing a decision carries no justification or expiry: the backend
+    // rejects candidate requests that smuggle dismissal-only fields through.
+    return selected.map((finding) => ({
       projectId,
       fingerprintVersion: finding.fingerprintVersion,
       fingerprint: finding.fingerprint,
       category: finding.category,
-      state: draft.state,
-      reason: draft.reason.trim(),
+      state: "candidate",
+      reason: "",
       evidence: null,
       entryPoint: null,
       dataFlow: null,
       gates: [],
       decidingGate: null,
-      expiresAt: draft.expiresAt.trim() ? draft.expiresAt : null,
+      expiresAt: null,
       origin: "local",
     }));
+  }
+  return selected.map((finding) => ({
+    projectId,
+    fingerprintVersion: finding.fingerprintVersion,
+    fingerprint: finding.fingerprint,
+    category: finding.category,
+    state: draft.state,
+    reason: draft.reason.trim(),
+    evidence: null,
+    entryPoint: null,
+    dataFlow: null,
+    gates: [],
+    decidingGate: null,
+    expiresAt: expiryToIso(draft.expiresAt),
+    origin: "local",
+  }));
+}
+
+/** The backend refuses more than this many requests in a single bulk save. */
+export const BULK_REVIEW_BATCH_LIMIT = 1_000;
+
+/**
+ * Split a bulk save into batches the backend accepts in one call. A Select all
+ * over a large run must not be rejected wholesale just because the selection
+ * exceeds the per-call ceiling.
+ */
+export function chunkBulkRequests(requests: readonly ReviewRequest[]): ReviewRequest[][] {
+  const batches: ReviewRequest[][] = [];
+  for (let index = 0; index < requests.length; index += BULK_REVIEW_BATCH_LIMIT) {
+    batches.push(requests.slice(index, index + BULK_REVIEW_BATCH_LIMIT));
+  }
+  return batches;
 }
 
 /**

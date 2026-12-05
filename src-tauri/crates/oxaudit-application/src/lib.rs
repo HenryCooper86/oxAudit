@@ -9,7 +9,7 @@ mod ports;
 
 pub use coordinator::{RunCoordinator, RunOutcome, RunRequest};
 pub use error::ApplicationError;
-pub use events::{EventEnvelope, EventKind, EventSequencer, RunEvent};
+pub use events::{EventEnvelope, EventSequencer, RunEvent};
 pub use lifecycle::ManagedRun;
 pub use manifest::{ManifestError, ManifestReport, ManifestSnapshot, StageManifest};
 pub use ports::{

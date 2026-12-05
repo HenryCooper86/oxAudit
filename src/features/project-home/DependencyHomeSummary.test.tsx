@@ -155,6 +155,6 @@ test("failed attempts without a completed receipt never request or display a sav
   vi.mocked(api.listCanonicalRuns).mockResolvedValue([receipt("failed-a", "/a", "failed")]);
   render(<Dashboard />);
   await screen.findByRole("button", { name: "Check project" });
-  expect(screen.getByText("No completed dependency scan is available.")).toBeInTheDocument();
+  expect(screen.getByText("Dependency history not loaded.")).toBeInTheDocument();
   expect(api.loadCanonicalProjectionMetadata).not.toHaveBeenCalled();
 });

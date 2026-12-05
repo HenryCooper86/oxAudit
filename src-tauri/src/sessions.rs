@@ -76,6 +76,22 @@ fn lock_session_io() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|_| "session storage lock is unavailable".to_string())
 }
 
+/// Core deletion ordering: unlink the transcript before committing the index
+/// removal. A missing transcript counts as already removed, so the same
+/// ordering makes a failed index save retryable and a failed unlink leaves the
+/// session fully intact.
+fn delete_transcript_then_index(
+    remove_transcript: impl FnOnce() -> std::io::Result<()>,
+    commit_index_removal: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match remove_transcript() {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot delete transcript: {error}")),
+    }
+    commit_index_removal()
+}
+
 impl SessionStore {
     pub fn new(app: &tauri::AppHandle) -> Result<Self, String> {
         let dir = app
@@ -113,11 +129,11 @@ impl SessionStore {
     }
 
     fn read_messages(&self, id: &uuid::Uuid) -> Result<Vec<StoredMessage>, String> {
-        let content = match crate::private_storage::read_to_string(&self.transcript_path(id)) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(format!("cannot read transcript: {error}")),
-        };
+        // A missing transcript for an indexed session is corruption, not an
+        // empty conversation: fail loudly so the UI cannot present it as a
+        // fresh chat while the index still reports message_count > 0.
+        let content = crate::private_storage::read_to_string(&self.transcript_path(id))
+            .map_err(|error| format!("cannot read transcript: {error}"))?;
         let mut out = Vec::new();
         for line in content.lines() {
             if let Ok(message) = serde_json::from_str::<StoredMessage>(line) {
@@ -173,11 +189,17 @@ impl SessionStore {
             project_path,
         };
         let mut index = self.load_index()?;
-        index.push(info.clone());
-        self.save_index(&index)?;
-        // ensure the transcript file exists (empty)
+        // Create the transcript before publishing the index entry so a failure
+        // cannot leave an indexed session with no transcript file.
         crate::private_storage::open_private_append(&self.transcript_path(&session_id))
             .map_err(|error| format!("cannot create transcript: {error}"))?;
+        index.push(info.clone());
+        if let Err(error) = self.save_index(&index) {
+            // Roll back the just-created transcript so a failed index save does
+            // not leave an orphaned file behind.
+            let _ = fs::remove_file(self.transcript_path(&session_id));
+            return Err(error);
+        }
         Ok(info)
     }
 
@@ -198,8 +220,9 @@ impl SessionStore {
         let id = Self::parse_session_id(id)?;
         let mut index = self.load_index()?;
         let pos = Self::indexed_position(&index, &id)?;
-        let mut f = crate::private_storage::open_private_append(&self.transcript_path(&id))
-            .map_err(|error| format!("cannot open transcript: {error}"))?;
+        let mut f =
+            crate::private_storage::open_existing_private_append(&self.transcript_path(&id))
+                .map_err(|error| format!("cannot open transcript: {error}"))?;
         let line = oxaudit_parsers::stable_json::to_string(msg).map_err(|e| e.to_string())?;
         // `open_private_append` returns a plain `File`: `writeln!` surfaces any
         // write error directly (File::flush is a no-op), so the index below is
@@ -239,15 +262,14 @@ impl SessionStore {
         let id = Self::parse_session_id(id)?;
         let mut index = self.load_index()?;
         let pos = Self::indexed_position(&index, &id)?;
-        index.remove(pos);
-        self.save_index(&index)?;
-        let path = self.transcript_path(&id);
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("cannot delete transcript: {error}")),
-        }
-        Ok(())
+        let transcript = self.transcript_path(&id);
+        delete_transcript_then_index(
+            || fs::remove_file(&transcript),
+            || {
+                index.remove(pos);
+                self.save_index(&index)
+            },
+        )
     }
 
     // --------------------------------------------------------------- truncate
@@ -510,5 +532,122 @@ mod tests {
         let title = make_title(&long);
         assert!(title.chars().count() <= 61);
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn a_missing_transcript_is_an_error_not_an_empty_session() {
+        let (store, _d) = temp_store();
+        let s = store.create(None, None).unwrap();
+        store.append(&s.id, &msg("1", "user", "hello")).unwrap();
+        assert_eq!(store.list().unwrap()[0].message_count, 1);
+
+        let transcript = store.transcript_path(&uuid::Uuid::parse_str(&s.id).unwrap());
+        fs::remove_file(&transcript).unwrap();
+
+        let error = store
+            .get_messages(&s.id)
+            .expect_err("a missing transcript must be an error, not an empty session");
+        assert!(error.contains("cannot read transcript"), "{error}");
+        // The index still reports the message, so the UI cannot mistake this
+        // for an empty conversation.
+        assert_eq!(store.list().unwrap()[0].message_count, 1);
+    }
+
+    #[test]
+    fn append_does_not_recreate_a_missing_transcript() {
+        let (store, _d) = temp_store();
+        let s = store.create(None, None).unwrap();
+        store.append(&s.id, &msg("1", "user", "hello")).unwrap();
+
+        let transcript = store.transcript_path(&uuid::Uuid::parse_str(&s.id).unwrap());
+        fs::remove_file(&transcript).unwrap();
+
+        let error = store
+            .append(&s.id, &msg("2", "user", "again"))
+            .expect_err("append must not recreate a deleted transcript");
+        assert!(error.contains("cannot open transcript"), "{error}");
+        // The transcript is not silently restarted with only the new message.
+        assert!(!transcript.exists());
+        assert_eq!(store.list().unwrap()[0].message_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transcript_creation_failure_leaves_no_index_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore {
+            dir: directory.path().to_path_buf(),
+        };
+        // A read-only directory lets the (absent) index read succeed as empty
+        // but makes creating the transcript file fail.
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555))
+            .expect("make directory read-only");
+
+        let error = store
+            .create(None, None)
+            .expect_err("transcript creation must fail");
+        assert!(error.contains("cannot create transcript"), "{error}");
+        // No index entry was written, so there is no indexed-but-fileless
+        // session left behind.
+        assert!(!store.index_path().exists());
+
+        // Restore writability so the TempDir can remove itself.
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).ok();
+    }
+
+    #[test]
+    fn delete_failure_modes_keep_the_session_recoverable() {
+        use std::cell::RefCell;
+
+        // A transcript unlink failure must leave the index commit untouched,
+        // so the session stays fully addressable.
+        let steps: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let result = delete_transcript_then_index(
+            || {
+                steps.borrow_mut().push("unlink");
+                Err(std::io::Error::other("unlink failed"))
+            },
+            || {
+                steps.borrow_mut().push("index");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*steps.borrow(), vec!["unlink"]);
+
+        // A missing transcript is treated as already removed, so the index
+        // commit runs and a later retry (transcript already gone) succeeds.
+        let steps: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let result = delete_transcript_then_index(
+            || {
+                steps.borrow_mut().push("unlink");
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            },
+            || {
+                steps.borrow_mut().push("index");
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(*steps.borrow(), vec!["unlink", "index"]);
+    }
+
+    #[test]
+    fn delete_removes_both_transcript_and_index_entry() {
+        let (store, _d) = temp_store();
+        let s = store.create(None, None).unwrap();
+        store.append(&s.id, &msg("1", "user", "x")).unwrap();
+        let transcript = store.transcript_path(&uuid::Uuid::parse_str(&s.id).unwrap());
+        assert!(transcript.exists());
+
+        store.delete(&s.id).unwrap();
+
+        assert!(store.list().unwrap().is_empty());
+        assert!(
+            !transcript.exists(),
+            "the transcript is removed with the session"
+        );
     }
 }

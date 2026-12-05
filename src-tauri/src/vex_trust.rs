@@ -85,30 +85,47 @@ pub fn claim_matches<'a>(
 }
 
 /// Every imported claim set in the repository, newest first.
+///
+/// Complete, or an error. A document that cannot be read is reported rather
+/// than dropped: one missing from this list cannot be trusted, and a trusted
+/// one missing from it would silently stop contributing suggestions.
 pub fn claim_sets(repository: &FindingsRepository) -> Result<Vec<ClaimSet>, String> {
     let runs = repository
-        .canonical_list_runs(Some("external_evidence"), 100)
+        .canonical_runs_of_kind("external_evidence")
         .map_err(|error| format!("cannot list import runs: {error}"))?;
     let mut sets = Vec::new();
     for run in runs {
-        let Ok(Some(projection)) = repository.canonical_load_projection(&run.id) else {
+        // An import that did not complete stored no projection.
+        let Some(projection) = repository
+            .canonical_load_projection(&run.id)
+            .map_err(|error| {
+                format!("cannot read the claims imported as run {}: {error}", run.id)
+            })?
+        else {
             continue;
         };
-        let (Some(claims), Some(content_sha256)) = (
-            projection
-                .get("claims")
-                .and_then(serde_json::Value::as_array),
-            projection
-                .get("contentSha256")
-                .and_then(serde_json::Value::as_str),
-        ) else {
-            continue;
+        let unreadable = |what: &str| {
+            format!(
+                "the claims imported as run {} cannot be read: {what}",
+                run.id
+            )
         };
+        let claims = projection
+            .get("claims")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| unreadable("no claims are recorded"))?;
+        let content_sha256 = projection
+            .get("contentSha256")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| unreadable("no content hash is recorded"))?;
         let claims = claims
             .iter()
             .cloned()
-            .filter_map(|claim| serde_json::from_value::<ExternalClaim>(claim).ok())
-            .collect::<Vec<_>>();
+            .map(|claim| {
+                serde_json::from_value::<ExternalClaim>(claim)
+                    .map_err(|error| unreadable(&format!("a claim is malformed: {error}")))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         if claims.is_empty() {
             continue;
         }
@@ -139,6 +156,10 @@ pub fn grant_trust(
             "trust is granted per document content hash (64 hex characters); vex claims lists them"
                 .into(),
         );
+    }
+    let granted_by = granted_by.trim();
+    if granted_by.is_empty() {
+        return Err("who granted trust is recorded for the audit trail and cannot be blank".into());
     }
     let sets = claim_sets(repository)?;
     if !sets
@@ -377,6 +398,13 @@ mod tests {
         }
     }
 
+    struct NoEvents;
+    impl oxaudit_application::RunEventSink for NoEvents {
+        fn publish(&self, _event: &oxaudit_application::EventEnvelope) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn suggestions_come_only_from_trusted_not_affected_claims() {
         let vulnerabilities = vec![vulnerability("CVE-2024-9", &[], "left-pad", "1.3.0")];
@@ -440,7 +468,7 @@ mod tests {
         // Import an OpenVEX document through the real inspector and persist
         // its claims the way the import command does.
         let document = serde_json::json!({
-            "@context": "https://openvex.dev/context",
+            "@context": "https://openvex.dev/ns/v0.2.0",
             "@id": "https://example.com/vex/doc1",
             "statements": [{
                 "vulnerability": { "name": "CVE-2099-5555" },
@@ -470,12 +498,6 @@ mod tests {
             content_sha256: Some(analysis.content_sha256.clone()),
         };
         let canonical = crate::adapters::persistence::CanonicalSqliteRepository::new(&repository);
-        struct NoEvents;
-        impl oxaudit_application::RunEventSink for NoEvents {
-            fn publish(&self, _event: &oxaudit_application::EventEnvelope) -> Result<(), String> {
-                Ok(())
-            }
-        }
         let events = NoEvents;
         let mut lifecycle = oxaudit_application::RunCoordinator::new(&canonical, &events)
             .begin(run.clone())
@@ -513,6 +535,11 @@ mod tests {
         assert_eq!(sets[0].content_sha256, analysis.content_sha256);
         let wrong = "0".repeat(64);
         assert!(grant_trust(&repository, &wrong, "auditor", "").is_err());
+        // The audit trail needs a name: a blank one is refused, not recorded.
+        for blank in ["", "   "] {
+            assert!(grant_trust(&repository, &sets[0].content_sha256, blank, "").is_err());
+        }
+        assert!(trust_grants(&repository).unwrap().is_empty());
         let grant = grant_trust(
             &repository,
             &sets[0].content_sha256,
@@ -539,5 +566,56 @@ mod tests {
         let report = suggest(&sets, &[], &vulnerabilities);
         assert!(report.suggestions.is_empty());
         assert_eq!(report.untrusted.len(), 1);
+    }
+
+    #[test]
+    fn every_imported_document_is_listed_however_many_there_are() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository =
+            FindingsRepository::open(directory.path().join("data/runs.sqlite")).unwrap();
+        let total = 101;
+        for index in 0..total {
+            let run = oxaudit_domain::Run::queued(
+                oxaudit_domain::RunKind::ExternalEvidence,
+                format!("doc-{index}.openvex.json"),
+                index as u64 + 1,
+            );
+            // Create the run row directly: the lifecycle's `Drop` abandons an
+            // un-completed run and stamps it with the wall clock, which would
+            // leave the listing order nondeterministic across a tight loop.
+            repository.canonical_create_run(&run).unwrap();
+            repository
+                .canonical_save_projection(
+                    &run.id,
+                    "external-claims",
+                    1,
+                    &serde_json::json!({
+                        "format": "openvex",
+                        "contentSha256": format!("{index:064x}"),
+                        "trustBoundary": "external-unverified",
+                        "claims": [claim(
+                            "CVE-2099-5555",
+                            &["pkg:npm/left-pad@1.3.0"],
+                            "not_affected"
+                        )],
+                        "unmappedRecords": [],
+                    }),
+                )
+                .unwrap();
+        }
+
+        let sets = claim_sets(&repository).unwrap();
+        assert_eq!(sets.len(), total);
+        // The first import is the oldest, so a capped listing drops it.
+        let oldest = format!("{:064x}", 0);
+        assert_eq!(sets.last().unwrap().content_sha256, oldest);
+        assert_eq!(
+            repository
+                .canonical_list_runs(Some("external_evidence"), 100)
+                .unwrap()
+                .len(),
+            100
+        );
+        grant_trust(&repository, &oldest, "auditor", "").unwrap();
     }
 }

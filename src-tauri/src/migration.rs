@@ -105,7 +105,8 @@ fn migrate_paths(
 
     ensure_directory(new_config)?;
     let checkpoint_path = new_config.join(CHECKPOINT_FILE);
-    if let Some(checkpoint) = read_checkpoint(&checkpoint_path)? {
+    let checkpoint = read_checkpoint(&checkpoint_path)?;
+    if let Some(checkpoint) = &checkpoint {
         if !checkpoint.is_valid() {
             return Err(CommandError::migration_failed());
         }
@@ -114,15 +115,23 @@ fn migrate_paths(
         }
     }
 
-    write_checkpoint(&checkpoint_path, MigrationPhase::Copying)?;
-    let mut budget = CopyBudget::default();
-    if old_config_exists {
-        copy_tree(old_config, new_config, &mut budget, true)?;
-    }
-    if old_data_exists && (old_data != old_config || new_data != new_config) {
-        copy_tree(old_data, new_data, &mut budget, false)?;
+    // Copying resumes only from its own phase. Once the checkpoint says the
+    // credentials are being scrubbed the copy is complete and the new
+    // settings may already be free of them: copying again would compare them
+    // with the legacy plaintext, fail as a conflict, and leave the migration
+    // stuck for good with the backup still holding credentials.
+    if checkpoint.is_none_or(|checkpoint| checkpoint.phase == MigrationPhase::Copying) {
+        write_checkpoint(&checkpoint_path, MigrationPhase::Copying)?;
+        let mut budget = CopyBudget::default();
+        if old_config_exists {
+            copy_tree(old_config, new_config, &mut budget, true)?;
+        }
+        if old_data_exists && (old_data != old_config || new_data != new_config) {
+            copy_tree(old_data, new_data, &mut budget, false)?;
+        }
     }
 
+    // Both scrubs are idempotent, so this phase is simply run again.
     write_checkpoint(&checkpoint_path, MigrationPhase::SanitizingCredentials)?;
     let new_settings = new_config.join("settings.json");
     if safe_regular_file_exists(&new_settings)? {
@@ -492,6 +501,55 @@ mod tests {
         )
         .expect("resume");
         assert_eq!(result, MigrationOutcome::Completed);
+    }
+
+    #[test]
+    fn an_interruption_between_the_two_credential_scrubs_resumes_instead_of_sticking() {
+        let (_root, old_config, new_config, old_data, new_data) = roots();
+        fs::create_dir_all(&old_config).expect("legacy config");
+        fs::write(
+            old_config.join("settings.json"),
+            br#"{"ai":{"apiKey":"ai-canary"},"nvdApiKey":"nvd-canary"}"#,
+        )
+        .expect("legacy settings");
+        let store = MemoryCredentialStore::default();
+
+        // The state a crash leaves between the two scrubs: the copy is done,
+        // the new settings are already free of credentials and the checkpoint
+        // says so, while the legacy backup still holds them.
+        fs::create_dir_all(&new_config).expect("new config");
+        fs::copy(
+            old_config.join("settings.json"),
+            new_config.join("settings.json"),
+        )
+        .expect("copied settings");
+        crate::settings::load_secure_from_path(&new_config.join("settings.json"), &store)
+            .expect("first scrub");
+        write_checkpoint(
+            &new_config.join(CHECKPOINT_FILE),
+            MigrationPhase::SanitizingCredentials,
+        )
+        .expect("interrupted checkpoint");
+
+        let result = migrate_paths(&old_config, &new_config, &old_data, &new_data, &store)
+            .expect("resume from the scrub phase");
+        assert_eq!(result, MigrationOutcome::Completed);
+        for settings in [
+            old_config.join("settings.json"),
+            new_config.join("settings.json"),
+        ] {
+            let content = fs::read_to_string(&settings).expect("sanitized settings");
+            assert!(!content.contains("ai-canary"), "{}", settings.display());
+            assert!(!content.contains("nvd-canary"), "{}", settings.display());
+        }
+        assert_eq!(
+            store
+                .get(CredentialKind::AiProvider)
+                .expect("credential")
+                .as_deref()
+                .map(String::as_str),
+            Some("ai-canary")
+        );
     }
 
     #[test]

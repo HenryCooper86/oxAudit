@@ -17,6 +17,12 @@ pub const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_PACK_ZIP_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PACK_MEMBERS: usize = 256;
 pub const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
+/// Ceiling on everything one archive unpacks to, its members taken together.
+/// The per-member cap alone would still let a small, highly compressed
+/// archive write `MAX_PACK_MEMBERS` of `MAX_MEMBER_BYTES` to disk.
+pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+/// How long one feed request may take, from sending it to the last chunk.
+pub const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub use oxaudit_parsers::rulepack_index::parse_index;
 
@@ -50,31 +56,47 @@ impl FeedFetcher for HttpFeedFetcher {
         url: &'a str,
         max_bytes: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + 'a>> {
-        Box::pin(async move {
-            let response = self
-                .http
-                .get(url)
-                .send()
-                .await
-                .map_err(|error| format!("request for {url} failed: {error}"))?;
-            if !response.status().is_success() {
-                return Err(format!("{url} answered {}", response.status()));
-            }
-            let mut bytes = Vec::new();
-            let mut stream = response;
-            while let Some(chunk) = stream
-                .chunk()
-                .await
-                .map_err(|error| format!("download from {url} failed: {error}"))?
-            {
-                if (bytes.len() as u64) + (chunk.len() as u64) > max_bytes {
-                    return Err(format!("resource limit: {url} exceeds {max_bytes} bytes"));
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(bytes)
-        })
+        Box::pin(download(&self.http, url, max_bytes, FETCH_TIMEOUT))
     }
+}
+
+/// One bounded download: at most `max_bytes`, and no longer than `timeout`
+/// from the request until the last chunk. A server that never answers, or
+/// drips a body forever, must not hold `rule-pack update` open.
+async fn download(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let response = http
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                format!("request for {url} timed out after {timeout:?}")
+            } else {
+                format!("request for {url} failed: {error}")
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(format!("{url} answered {}", response.status()));
+    }
+    let mut bytes = Vec::new();
+    let mut stream = response;
+    while let Some(chunk) = stream
+        .chunk()
+        .await
+        .map_err(|error| format!("download from {url} failed: {error}"))?
+    {
+        if (bytes.len() as u64) + (chunk.len() as u64) > max_bytes {
+            return Err(format!("resource limit: {url} exceeds {max_bytes} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -100,6 +122,7 @@ fn unpack_pack(zip_bytes: &[u8], directory: &std::path::Path) -> Result<(), Stri
             archive.len()
         ));
     }
+    let mut unpacked = 0u64;
     for index in 0..archive.len() {
         let mut member = archive
             .by_index(index)
@@ -120,15 +143,25 @@ fn unpack_pack(zip_bytes: &[u8], directory: &std::path::Path) -> Result<(), Stri
         if member.is_dir() {
             continue;
         }
+        // One byte past the smaller of the two caps tells an over-limit
+        // member from one that ends exactly at it, and bounds how far a
+        // compressed member is inflated before it is refused.
+        let remaining = MAX_UNPACKED_BYTES.saturating_sub(unpacked);
         let mut bytes = Vec::new();
         member
             .by_ref()
-            .take(MAX_MEMBER_BYTES)
+            .take(MAX_MEMBER_BYTES.min(remaining).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| format!("pack archive member {name:?} is unreadable: {error}"))?;
-        if bytes.len() as u64 >= MAX_MEMBER_BYTES {
+        if bytes.len() as u64 > MAX_MEMBER_BYTES {
             return Err(format!(
                 "resource limit: pack archive member {name:?} exceeds {MAX_MEMBER_BYTES} bytes"
+            ));
+        }
+        unpacked += bytes.len() as u64;
+        if unpacked > MAX_UNPACKED_BYTES {
+            return Err(format!(
+                "resource limit: pack archive unpacks to more than {MAX_UNPACKED_BYTES} bytes"
             ));
         }
         let target = directory.join(relative);
@@ -407,6 +440,90 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("org.absent"), "{error}");
+    }
+
+    fn zip_with(members: &[(String, usize)]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, size) in members {
+            writer
+                .start_file(name.clone(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut writer, &vec![0u8; *size]).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_member_of_exactly_the_cap_is_accepted_and_one_byte_more_is_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let cap = MAX_MEMBER_BYTES as usize;
+        unpack_pack(
+            &zip_with(&[("at-cap.bin".to_string(), cap)]),
+            directory.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(directory.path().join("at-cap.bin"))
+                .unwrap()
+                .len(),
+            MAX_MEMBER_BYTES
+        );
+        let error = unpack_pack(
+            &zip_with(&[("over.bin".to_string(), cap + 1)]),
+            directory.path(),
+        )
+        .unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn members_each_within_the_cap_cannot_exceed_the_total_unpack_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let mib = 1024 * 1024;
+        // Ten members of 7 MiB: each is under the member cap, together they
+        // are 70 MiB, over what an archive may unpack to in total.
+        let members = (0..10)
+            .map(|n| (format!("m{n}.bin"), 7 * mib))
+            .collect::<Vec<_>>();
+        let error = unpack_pack(&zip_with(&members), directory.path()).unwrap_err();
+        assert!(error.contains("unpacks to more than"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_feed_that_never_answers_ends_the_download_as_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/index.json", listener.local_addr().unwrap());
+        // Accept the connection and hold it open without ever sending a
+        // status line, so the client's own timeout — not an error from this
+        // side — ends the request.
+        let holder = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Bound the wait so the holder cannot outlive the client's own
+            // timeout: after it fires the read either returns EOF/error or
+            // this read-timeout ends the loop.
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            // Hold the connection open without ever sending a status line:
+            // the client's own timeout ends the request.
+            let mut buffer = [0u8; 4096];
+            loop {
+                match std::io::Read::read(&mut socket, &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = download(
+            &reqwest::Client::new(),
+            &url,
+            MAX_INDEX_BYTES,
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        holder.join().unwrap();
     }
 
     #[test]

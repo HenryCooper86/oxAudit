@@ -52,6 +52,11 @@ Their paths are relative to the CI checkout when `GITHUB_WORKSPACE`,
 not produce a format refuses it with exit 2. [`sca`](#sca) has its own
 format list.
 
+`scan --format json` includes the run's `persistence` receipt. If a scan
+completes but its results cannot be saved, the report is still written and
+the unsaved outcome is printed on stderr even under `--quiet`; the command
+exits 3, or retains exit 1 when a findings gate also tripped.
+
 **Severities** (`--fail-on`, `--fail-on-new`): `none`, `info`, `low`,
 `medium`, `high`, `critical`. `none` never fails on findings and is the
 default everywhere except `scan --staged`: reporting does not break a build
@@ -146,7 +151,7 @@ repository and defaults to the current directory.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--staged` | off | Scan the staged Git index — what a commit would record — for secrets instead of the working tree. In memory only, so `--format` is limited to `text` and `json`, and `--fail-on` defaults to `high`. Intended for pre-commit hooks; see [`hook`](#hook) |
+| `--staged` | off | Scan the staged Git index — what a commit would record — for secrets instead of the working tree. In memory only, so `--format` is limited to `text` and `json`, and `--fail-on` defaults to `high`. The rule-pack flags are refused (exit 2), an explicit `--max-file-size` raises the blob cap, and a scan that could not evaluate the whole stage exits 3. Intended for pre-commit hooks; see [`hook`](#hook) |
 | `--format <FORMAT>` | `text` | Output format |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
 | `--sarif-uri-prefix <PREFIX>` | scan root inside `GITHUB_WORKSPACE` under GitHub Actions, else none | Prefix SARIF result paths so code scanning resolves them from the repository root when `PATH` is a subdirectory. `""` turns it off. Every relative path is prefixed once; absolute URIs are left alone. Do not prefix the report again afterwards |
@@ -261,7 +266,7 @@ the portfolio does and does not cover.
 
 | Subcommand | Usage | Meaning |
 | --- | --- | --- |
-| `summary` | `portfolio summary --db <DB> [--fail-on-deny]` | One row per project, failing projects first. `--fail-on-deny` exits 1 when any project has a `deny` violation |
+| `summary` | `portfolio summary --db <DB> [--fail-on-deny]` | One row per project, failing projects first. `--fail-on-deny` exits 1 when any project has a `deny` violation; with no completed dependency runs it exits 3 because the gate evaluated nothing |
 | `components` | `portfolio components --db <DB> [--limit <N>]` | Every package across the projects, most widely used first, with the versions each project pins. `--limit` (default 50) bounds the table, never the JSON |
 | `where-used` | `portfolio where-used --db <DB> [--ecosystem <NAME>] [--version <VERSION>] <NAME>` | Which projects use a package, at which version, and whether directly |
 | `history` | `portfolio history --db <DB> --target <DIR>` | One project's stored runs, newest first, judged by the policy in force now. Reads the newest 100 dependency runs in the database |
@@ -436,8 +441,8 @@ oxaudit-cli benchmark [OPTIONS]
 | `--corpus <DIR>` | `benchmarks/corpus` | Corpus directory holding `suite.json` and the fixtures |
 | `--json` | off | Emit the full report as JSON instead of a table |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
-| `--min-precision <PERCENT>` | — | Exit 1 if precision falls below this percentage |
-| `--min-recall <PERCENT>` | — | Exit 1 if recall falls below this percentage |
+| `--min-precision <PERCENT>` | — | Exit 1 if precision falls below this percentage (finite, from 0 through 100) |
+| `--min-recall <PERCENT>` | — | Exit 1 if recall falls below this percentage (finite, from 0 through 100) |
 
 ## rule-pack
 
@@ -513,7 +518,8 @@ one is scanned on text alone.
 | `hook status` | Report whether the hook is installed and the exact command it runs, or that it is not active because `core.hooksPath` is set |
 
 The hook runs `scan --staged --quiet` and stops the commit with that
-command's exit code.
+command's exit code, including exit 3 when the scan was incomplete (reported
+on stderr even under `--quiet`).
 
 When `core.hooksPath` is set (in the repository, globally, system-wide or
 through `git -c`/`GIT_CONFIG_*`; hook managers
@@ -537,7 +543,7 @@ Scores against the OWASP Benchmark: ground truth oxAudit did not write.
 | `--path <PATH>` | `benchmarks/external/owasp-benchmark` | Directory holding the fetched OWASP Benchmark checkout |
 | `--json` | off | Emit the full report as JSON instead of a table |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
-| `--min-score <INDEX>` | — | Exit 1 if the Youden index over covered categories falls below this |
+| `--min-score <INDEX>` | — | Exit 1 if the Youden index over covered categories falls below this (finite, from -1 through 1) |
 
 ## monitor
 
@@ -547,7 +553,8 @@ oxaudit-cli monitor [OPTIONS] --db <DB> --advisory-db <DB>
 
 Re-matches stored dependency inventories against a local advisory database
 and reports advisories the stored runs did not report. The stored runs are
-never modified.
+never modified. No completed dependency runs is an unevaluated monitor, so
+it exits 3 rather than reading as "no advisories".
 
 | Option | Default | Meaning |
 | --- | --- | --- |

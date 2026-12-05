@@ -113,10 +113,6 @@ impl ResponseParts {
         &self.vars
     }
 
-    pub fn vars_mut(&mut self) -> &mut Vars {
-        &mut self.vars
-    }
-
     pub fn default_part(&self) -> &'static str {
         self.default_part
     }

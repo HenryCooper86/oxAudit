@@ -163,14 +163,146 @@ pub fn resolve_target(raw: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(path).map_err(|e| format!("cannot resolve {trimmed}: {e}"))
 }
 
+/// Output streams still open after the scanner itself was gone.
+///
+/// A scanner's pipes close only once every process holding them has exited,
+/// and a helper it spawned inherits both. A stream cut off here is
+/// incomplete: what was read was not everything that was written.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CutOff {
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+impl CutOff {
+    /// The sentence a caller shows the user; `None` when nothing was cut off.
+    pub fn describe(&self, program: &str) -> Option<String> {
+        let streams = match (self.stdout, self.stderr) {
+            (false, false) => return None,
+            (true, false) => "stdout was",
+            (false, true) => "stderr was",
+            (true, true) => "stdout and stderr were",
+        };
+        Some(format!(
+            "{program} exited, but its {streams} still open {} seconds later — a process it started is holding the pipe — so that output is incomplete",
+            DRAIN_TIMEOUT.as_secs()
+        ))
+    }
+}
+
 /// Outcome of one scanner process.
+#[derive(Debug)]
 pub struct CommandOutcome {
+    /// Whether the scanner exited successfully. Meaningful for grype, whose
+    /// exit status reports failure; cve-bin-tool's is a finding count.
+    pub success: bool,
     pub status: String,
     /// Last stderr lines, the only explanation when no report is produced.
     pub stderr_tail: String,
     /// Captured stdout, for scanners that report there rather than to a file.
+    /// Empty when `cut_off.stdout` is set: an incomplete stream is not a
+    /// report.
     pub stdout: String,
     pub duration_ms: u64,
+    pub cut_off: CutOff,
+}
+
+impl CommandOutcome {
+    /// `what`, with the exit status and the scanner's last words.
+    pub fn failure(&self, what: &str) -> String {
+        if self.stderr_tail.trim().is_empty() {
+            format!("{what} ({})", self.status)
+        } else {
+            format!("{what} ({}):\n{}", self.status, self.stderr_tail)
+        }
+    }
+}
+
+/// How long the pipe readers get to reach end-of-file once the scanner can no
+/// longer write to them.
+///
+/// They normally finish at once. A helper the scanner spawned inherits the
+/// pipes, though, and one that outlives it would otherwise hold the scan open
+/// for as long as it runs.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves once the scan is cancelled.
+async fn cancelled(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What became of a pipe reader once the scanner was gone.
+enum Drained<T> {
+    /// It reached end-of-file.
+    Complete(T),
+    /// The deadline passed with the pipe still open.
+    CutOff,
+}
+
+/// Waits for a reader to finish — for no longer than `deadline`, and only
+/// while the scan is still wanted — and never leaves it running: one that is
+/// given up on is aborted. A stream cut off like this is incomplete, so its
+/// partial contents are not returned.
+async fn drain<T>(
+    reader: &mut Option<tokio::task::JoinHandle<T>>,
+    stream: &str,
+    deadline: tokio::time::Instant,
+    cancel: &AtomicBool,
+    unpiped: T,
+) -> Result<Drained<T>, String> {
+    enum Stopped {
+        Cancelled,
+        Expired,
+    }
+
+    // Both pipes are always captured; the option only exists for `take`.
+    let Some(task) = reader.as_mut() else {
+        return Ok(Drained::Complete(unpiped));
+    };
+    let joined: Result<Result<T, tokio::task::JoinError>, Stopped> = tokio::select! {
+        biased;
+        _ = cancelled(cancel) => Err(Stopped::Cancelled),
+        joined = tokio::time::timeout_at(deadline, &mut *task) => match joined {
+            Ok(joined) => Ok(joined),
+            Err(_) => Err(Stopped::Expired),
+        },
+    };
+    if joined.is_err() {
+        task.abort();
+        let _ = (&mut *task).await;
+    }
+    *reader = None;
+    match joined {
+        Ok(joined) => joined
+            .map(Drained::Complete)
+            .map_err(|error| format!("scanner {stream} reader failed: {error}")),
+        Err(Stopped::Cancelled) => Err("scan cancelled".into()),
+        Err(Stopped::Expired) => Ok(Drained::CutOff),
+    }
+}
+
+/// Stops a reader at once, on a path that has no further use for its output.
+fn abandon<T>(reader: &mut Option<tokio::task::JoinHandle<T>>) {
+    if let Some(task) = reader {
+        task.abort();
+    }
+    *reader = None;
+}
+
+/// Drains both readers under the bound, keeping whatever is already in the
+/// pipes: for a path that has already decided to fail.
+async fn settle(
+    stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
+    stdout_task: &mut Option<tokio::task::JoinHandle<Result<String, String>>>,
+    cancel: &AtomicBool,
+) {
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let _ = tokio::join!(
+        drain(stderr_task, "stderr", deadline, cancel, ()),
+        drain(stdout_task, "stdout", deadline, cancel, Ok(String::new()))
+    );
 }
 
 /// Spawn a prepared scanner command and wait for it, streaming its stderr.
@@ -201,7 +333,7 @@ pub async fn execute(
         .map_err(|e| format!("could not start {}: {e}", prepared.program))?;
 
     let tail = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let stderr_task = if let Some(stderr) = child.stderr.take() {
+    let mut stderr_task = if let Some(stderr) = child.stderr.take() {
         let tail = tail.clone();
         let on_progress = on_progress.clone();
         Some(tokio::spawn(async move {
@@ -227,7 +359,7 @@ pub async fn execute(
 
     // grype writes its report to stdout, so it must be drained too — a full
     // pipe would otherwise block the child forever.
-    let stdout_task = child
+    let mut stdout_task = child
         .stdout
         .take()
         .map(|stdout| tokio::spawn(collect_stdout_limited(stdout, MAX_EXTERNAL_OUTPUT_BYTES)));
@@ -235,24 +367,17 @@ pub async fn execute(
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill().await;
-            // Join the readers so the pipes are fully drained and nothing the
-            // scanner already wrote is stranded in a detached task.
-            if let Some(task) = stderr_task {
-                let _ = task.await;
-            }
-            if let Some(task) = stdout_task {
-                let _ = task.await;
-            }
+            // Nothing further is done with the output, and a pipe a grandchild
+            // inherited would never close: the readers are stopped, not joined.
+            abandon(&mut stderr_task);
+            abandon(&mut stdout_task);
             return Err("scan cancelled".into());
         }
         if started.elapsed() > timeout {
             let _ = child.kill().await;
-            if let Some(task) = stderr_task {
-                let _ = task.await;
-            }
-            if let Some(task) = stdout_task {
-                let _ = task.await;
-            }
+            // Keep what is already in the pipes for the message, under the
+            // same bound as after a normal exit.
+            settle(&mut stderr_task, &mut stdout_task, &cancel).await;
             let stderr_tail = tail.lock().unwrap().join("\n");
             let message = format!(
                 "{} did not finish within {} seconds",
@@ -270,35 +395,47 @@ pub async fn execute(
             Ok(None) => tokio::time::sleep(Duration::from_millis(200)).await,
             Err(e) => {
                 let _ = child.kill().await;
-                if let Some(task) = stderr_task {
-                    let _ = task.await;
-                }
-                if let Some(task) = stdout_task {
-                    let _ = task.await;
-                }
+                settle(&mut stderr_task, &mut stdout_task, &cancel).await;
                 return Err(format!("{} could not be monitored: {e}", prepared.program));
             }
         }
     };
 
-    if let Some(task) = stderr_task {
-        task.await
-            .map_err(|error| format!("scanner stderr reader failed: {error}"))?;
-    }
-
+    // The scanner has exited, but its pipes are open for as long as any
+    // process holds them, and a helper it spawned may outlive it indefinitely.
+    // So the readers are joined under a bound, and a stream given up on is
+    // reported as the incomplete output it is.
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let (stderr, stdout) = tokio::join!(
+        drain(&mut stderr_task, "stderr", deadline, &cancel, ()),
+        drain(
+            &mut stdout_task,
+            "stdout",
+            deadline,
+            &cancel,
+            Ok(String::new())
+        )
+    );
+    let (stderr, stdout) = stderr.and_then(|stderr| stdout.map(|stdout| (stderr, stdout)))?;
+    let cut_off = CutOff {
+        stderr: matches!(stderr, Drained::CutOff),
+        stdout: matches!(stdout, Drained::CutOff),
+    };
+    // Stderr is diagnostics and is kept as far as it went. A report cut off
+    // mid-stream is not a report.
     let stderr_tail = tail.lock().unwrap().join("\n");
-    let stdout = match stdout_task {
-        Some(task) => task
-            .await
-            .map_err(|error| format!("scanner stdout reader failed: {error}"))??,
-        None => String::new(),
+    let stdout = match stdout {
+        Drained::Complete(stdout) => stdout?,
+        Drained::CutOff => String::new(),
     };
 
     Ok(CommandOutcome {
+        success: status.success(),
         status: status.to_string(),
         stderr_tail,
         stdout,
         duration_ms: started.elapsed().as_millis() as u64,
+        cut_off,
     })
 }
 
@@ -461,5 +598,117 @@ mod tests {
 
         assert!(error.contains("8 bytes"), "{error}");
         write.await.expect("writer task");
+    }
+
+    /// A scanner that writes `report` to stdout, exits successfully, and
+    /// leaves behind a grandchild that holds both pipes for a minute.
+    #[cfg(unix)]
+    fn leaky_scanner(report: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("scanner");
+        let pid_file = directory.path().join("grandchild.pid");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nprintf '%s\\n' '{}'\n",
+                pid_file.display(),
+                report
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (directory, program, pid_file)
+    }
+
+    /// Ends the grandchild a leaky scanner left behind.
+    #[cfg(unix)]
+    fn stop_grandchild(pid_file: &Path) {
+        if let Ok(pid) = std::fs::read_to_string(pid_file) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grandchild_holding_the_pipes_cannot_keep_a_finished_scan_open() {
+        let (_directory, program, pid_file) = leaky_scanner(r#"{"matches":[]}"#);
+        let prepared = PreparedCommand {
+            program: program.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            environment: Vec::new(),
+            path_rewrite: None,
+        };
+
+        let outcome = tokio::time::timeout(
+            DRAIN_TIMEOUT + Duration::from_secs(15),
+            execute(
+                &prepared,
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_secs(120),
+                Arc::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("the scan must end once the drain bound passes, not when the grandchild does")
+        .expect("the scanner itself exited cleanly");
+        stop_grandchild(&pid_file);
+
+        assert!(outcome.success);
+        assert_eq!(
+            outcome.cut_off,
+            CutOff {
+                stdout: true,
+                stderr: true
+            }
+        );
+        assert_eq!(
+            outcome.stdout, "",
+            "a report cut off mid-stream is not returned as one"
+        );
+        let described = outcome.cut_off.describe("scanner").unwrap();
+        assert!(
+            described.contains("incomplete") && described.contains("stdout and stderr"),
+            "{described}"
+        );
+        assert_eq!(CutOff::default().describe("scanner"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_while_the_output_is_still_draining_ends_the_scan_at_once() {
+        let (_directory, program, pid_file) = leaky_scanner(r#"{"matches":[]}"#);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prepared = PreparedCommand {
+            program: program.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            environment: Vec::new(),
+            path_rewrite: None,
+        };
+        let running = tokio::spawn({
+            let cancel = cancel.clone();
+            let prepared = prepared.clone();
+            async move {
+                execute(
+                    &prepared,
+                    cancel,
+                    Duration::from_secs(120),
+                    Arc::new(|_| {}),
+                )
+                .await
+            }
+        });
+        // Long enough for the scanner to exit and leave the drain waiting.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.store(true, Ordering::Relaxed);
+
+        let error = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .expect("cancellation must end the drain without waiting out its bound")
+            .unwrap()
+            .expect_err("a cancelled scan is an error");
+        assert!(error.contains("cancelled"), "{error}");
+        stop_grandchild(&pid_file);
     }
 }

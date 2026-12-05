@@ -9,6 +9,7 @@ import {
   ALL_GATES,
   buildReviewRequest,
   createReviewDraft,
+  formatDateTimeLocal,
   updateGate,
   validateReviewDraft,
   type ReviewDraft,
@@ -222,7 +223,7 @@ export function FindingReviewForm(props: {
       {showExpiry && (
         <div className="mt-4 max-w-sm">
           <Field label="Optional expiry" htmlFor="review-expiry" hint="Expired decisions return to the active queue." error={validation.fieldErrors.expiresAt}>
-            <Input id="review-expiry" type="datetime-local" value={draft.expiresAt.includes("T") ? draft.expiresAt.slice(0, 16) : draft.expiresAt} onChange={(event) => setDraft((current) => ({ ...current, expiresAt: event.target.value }))} disabled={saving} />
+            <Input id="review-expiry" type="datetime-local" value={formatDateTimeLocal(draft.expiresAt)} onChange={(event) => setDraft((current) => ({ ...current, expiresAt: event.target.value }))} disabled={saving} />
           </Field>
         </div>
       )}

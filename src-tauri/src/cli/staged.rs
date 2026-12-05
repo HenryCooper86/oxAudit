@@ -4,11 +4,16 @@
 //! nothing else. A commit is the cheapest place to stop a credential leak —
 //! after a push the response is rotation and history purge — so the hook
 //! installed by `oxaudit hook install` runs `oxaudit-cli scan --staged
-//! --quiet` and blocks the commit when a staged blob contains a secret. Two
+//! --quiet` and blocks the commit when a staged blob contains a secret. Three
 //! consequences shape the code below:
 //!
 //! - It must never block on an empty stage or a directory that is not a
 //!   repository: both exit 0 with a note on stderr.
+//! - It may only pass a stage it evaluated. Anything that leaves part of the
+//!   stage unread — a budget reached, an object the database no longer
+//!   holds, a path it cannot name — exits 3 instead of 0; a scan stopped by
+//!   a budget still prints its partial report and says so on stderr, even
+//!   under `--quiet`.
 //! - It runs in memory and stores nothing, so the standards formats that need
 //!   a stored run are refused up front.
 //!
@@ -29,13 +34,13 @@ use std::time::{Duration, Instant};
 use super::{
     emit_github_annotations, failure, gate, render_scan_text, render_summary_markdown,
     severity_rank, usage, write_output, write_step_summary, CliError, CliResult, FailOn,
-    HookCommand, OutputFormat, ScanArgs, EXIT_OK,
+    HookCommand, OutputFormat, ScanArgs, EXIT_FAILURE, EXIT_OK,
 };
-use crate::git_context::hardened_git_command;
+use crate::git_context::{hardened_git_command, DiscoveryError};
 use crate::models::{Finding, ScanSummary};
 
-/// Per-blob cap; the same limit the history scanner applies and the working
-/// tree's default --max-file-size.
+/// Per-blob cap unless `--max-file-size` says otherwise; the same limit the
+/// history scanner applies and the working tree's default --max-file-size.
 const MAX_BLOB_BYTES: u64 = 1024 * 1024;
 /// Total staged bytes scanned before stopping early. A single commit should
 /// sit far below this; the budget guards the hook against a pathological
@@ -53,9 +58,46 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 const UNAVAILABLE: &str = "Git index unavailable: enumeration or blob read failed.";
 
+/// The budgets a staged scan runs within. A run always starts from the
+/// defaults and only the per-blob cap moves, for an explicit
+/// `--max-file-size`. Tests lower the others to reach a budget without
+/// staging 64 MiB or waiting a minute.
+#[derive(Clone, Copy)]
+struct Limits {
+    max_blob_bytes: u64,
+    max_total_bytes: u64,
+    timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_blob_bytes: MAX_BLOB_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
+            timeout: TIMEOUT,
+        }
+    }
+}
+
+/// What the scan accounted before it stopped: the findings it kept, the
+/// coverage behind them and, if a budget ended it, why.
+struct StagedScan {
+    findings: Vec<Finding>,
+    blobs_scanned: usize,
+    blobs_skipped: usize,
+    total_bytes: u64,
+    /// Set when a budget stopped the scan. The findings are then partial
+    /// evidence, never a verdict on the stage.
+    truncated_note: Option<String>,
+}
+
 // --------------------------------------------------------------------- scan
 
 pub(super) fn run_staged(args: &ScanArgs, quiet: bool) -> CliResult {
+    run_staged_within(args, quiet, Limits::default())
+}
+
+fn run_staged_within(args: &ScanArgs, quiet: bool, mut limits: Limits) -> CliResult {
     // The standards formats render from the stored canonical run graph, and
     // staged mode stores nothing — refuse up front instead of scanning first.
     if args.format.as_report_format().is_some() || args.format.is_ci_report() {
@@ -78,15 +120,34 @@ pub(super) fn run_staged(args: &ScanArgs, quiet: bool) -> CliResult {
             "--staged reports the current stage only; --baseline and --fail-on-new compare working-tree runs",
         ));
     }
+    // Only the built-in secret rules run against the index. A pack the user
+    // named and the scan silently never applied must be refused instead.
+    if !args.rule_pack_files.is_empty()
+        || !args.rule_packs.is_empty()
+        || args.rule_pack_db.is_some()
+    {
+        return Err(usage(
+            "--staged scans the index with the built-in secret rules only; --rule-pack-file, --rule-pack and --rule-pack-db are not applied to the index yet",
+        ));
+    }
 
     let target = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
     let root = match crate::git_context::repo_root(&target) {
         Ok(root) => root,
-        Err(_) => {
-            // A pre-commit hook must never block because it was invoked
-            // outside a checkout.
+        // A pre-commit hook must never block because it was invoked
+        // outside a checkout.
+        Err(DiscoveryError::NotRepository) => {
             eprintln!("oxaudit: not a git repository; nothing staged to scan");
             return Ok(EXIT_OK);
+        }
+        Err(DiscoveryError::InvalidTarget) => {
+            return Err(usage(format!("{} is not a directory", target.display())));
+        }
+        Err(DiscoveryError::GitUnavailable(reason)) => {
+            return Err(failure(format!(
+                "cannot resolve the git repository containing {}: {reason}",
+                target.display()
+            )));
         }
     };
 
@@ -103,15 +164,21 @@ pub(super) fn run_staged(args: &ScanArgs, quiet: bool) -> CliResult {
     if let Some(notice) = &notice {
         eprintln!("{notice}");
     }
+    // An explicit flag is honoured. Without one the cap stays where it is:
+    // staged mode takes nothing but the gate from the project config, so a
+    // config `max_file_size_kb` must not reach the index.
+    if args.max_file_size.is_some() {
+        limits.max_blob_bytes = merged.max_file_size_kb.saturating_mul(1024);
+    }
 
     let started = Instant::now();
     let entries = parse_index(&git_output(&root, &["ls-files", "--stage", "-z", "--"])?)?;
     if entries.is_empty() {
-        // An empty stage is a commit that cannot leak anything; note and pass.
+        // An empty stage is a commit that cannot leak anything. It still
+        // gets its report, so `--format json --output` leaves the document
+        // a consumer expects.
         eprintln!("oxaudit: no staged files; nothing to scan");
-        return Ok(EXIT_OK);
-    }
-    if !quiet {
+    } else if !quiet {
         eprintln!(
             "Scanning {} staged file(s) in {}",
             entries.len(),
@@ -123,114 +190,37 @@ pub(super) fn run_staged(args: &ScanArgs, quiet: bool) -> CliResult {
     // two paths is one object and one set of findings, reported at the first
     // path git listed.
     let by_oid: HashMap<String, String> = entries.into_iter().collect();
-    let mut batch = spawn_batch_reader(&root, &by_oid)?;
-    let deadline = started + TIMEOUT;
-    let mut findings: Vec<Finding> = Vec::new();
-    let mut blobs_scanned = 0usize;
-    let mut blobs_skipped = 0usize;
-    let mut total_bytes = 0u64;
-    let mut truncated_note: Option<String> = None;
-
-    loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or(Duration::ZERO);
-        let blob = match batch
-            .receiver
-            .as_ref()
-            .expect("staged receiver exists")
-            .recv_timeout(
-                remaining
-                    .min(Duration::from_millis(25))
-                    .max(Duration::from_millis(1)),
-            ) {
-            Ok(Ok(Some(blob))) => blob,
-            Ok(Ok(None)) => {
-                blobs_skipped += 1;
-                continue;
-            }
-            Ok(Err(error)) => return Err(failure(error)),
-            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-            Err(RecvTimeoutError::Timeout) => {
-                truncated_note.get_or_insert_with(|| "time budget reached".to_owned());
-                break;
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        let text = match String::from_utf8(blob.bytes) {
-            Ok(text) => text,
-            Err(_) => {
-                // Binary staged content carries no scannable secrets.
-                blobs_skipped += 1;
-                continue;
-            }
-        };
-        let byte_count = text.len() as u64;
-        if total_bytes
-            .checked_add(byte_count)
-            .is_none_or(|bytes| bytes > MAX_TOTAL_BYTES)
-        {
-            truncated_note.get_or_insert_with(|| "total scanned-bytes budget reached".to_owned());
-            break;
-        }
-        total_bytes += byte_count;
-        match crate::scanners::scan_text_for_secrets_with_raw(
-            &text,
-            &blob.path,
-            MAX_FINDINGS.saturating_sub(findings.len()),
-            false,
-        ) {
-            Some((mut found, _)) => {
-                blobs_scanned += 1;
-                findings.append(&mut found);
-                if findings.len() >= MAX_FINDINGS {
-                    truncated_note
-                        .get_or_insert_with(|| format!("finding budget of {MAX_FINDINGS} reached"));
-                    break;
-                }
-            }
-            // A single blob overflowing the per-content limit mirrors the
-            // working tree's per-file limit; keep earlier findings and say so.
-            None => {
-                blobs_skipped += 1;
-                truncated_note.get_or_insert_with(|| {
-                    "staged finding allowance exceeded; earlier evidence retained".into()
-                });
-                break;
-            }
-        }
-    }
-    if truncated_note.is_none() {
-        let status = batch.child.wait().map_err(|_| failure(UNAVAILABLE))?;
-        if !status.success() {
-            return Err(failure(UNAVAILABLE));
-        }
-    }
+    let scanned = scan_blobs(&root, &by_oid, &limits, started + limits.timeout)?;
 
     let elapsed = started.elapsed();
-    if !quiet {
+    if !quiet && !by_oid.is_empty() {
         eprintln!(
-            "Scanned {blobs_scanned} staged blob(s) ({blobs_skipped} skipped) in {} ms",
+            "Scanned {} staged blob(s) ({} skipped) in {} ms",
+            scanned.blobs_scanned,
+            scanned.blobs_skipped,
             elapsed.as_millis()
         );
-        if let Some(note) = &truncated_note {
-            eprintln!("Staged scan stopped early: {note}. Findings below are partial.");
-        }
+    }
+    if let Some(note) = &scanned.truncated_note {
+        // Printed under --quiet as well: progress is optional, an
+        // incomplete scan is not.
+        eprintln!("oxaudit: {}", incomplete(note));
     }
 
-    let summary = staged_summary(
-        &root,
-        &findings,
-        blobs_scanned,
-        blobs_skipped,
-        total_bytes,
-        elapsed,
-    );
+    let summary = staged_summary(&root, &scanned, elapsed);
     let rendered = match args.format {
-        OutputFormat::Text => render_scan_text(&summary, &findings),
+        OutputFormat::Text => {
+            let mut text = render_scan_text(&summary, &scanned.findings);
+            // A text report is often kept on its own; it must not read as a
+            // clean stage.
+            for warning in &summary.coverage_warnings {
+                text.extend_from_slice(format!("\n{warning}\n").as_bytes());
+            }
+            text
+        }
         OutputFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&serde_json::json!({
             "summary": summary,
-            "findings": findings,
+            "findings": scanned.findings,
         }))
         .map_err(|error| failure(error.to_string()))?,
         // Refused at the top of the function; unreachable by construction.
@@ -238,8 +228,11 @@ pub(super) fn run_staged(args: &ScanArgs, quiet: bool) -> CliResult {
     };
     write_output(args.output.as_deref(), &rendered)?;
 
-    emit_github_annotations(&findings, &root);
-    let mut step_summary = render_summary_markdown(&summary, &findings);
+    emit_github_annotations(&scanned.findings, &root);
+    let mut step_summary = render_summary_markdown(&summary, &scanned.findings);
+    for warning in &summary.coverage_warnings {
+        step_summary.push_str(&format!("\n{warning}\n"));
+    }
     if let Some(notice) = &notice {
         step_summary.push_str(&format!("\n{notice}\n"));
     }
@@ -247,35 +240,148 @@ pub(super) fn run_staged(args: &ScanArgs, quiet: bool) -> CliResult {
 
     // Secrets fire at high severity, so a staged scan gates on high unless
     // the caller (or the repository's config) deliberately asked otherwise.
-    let fail_on = merged.fail_on;
-    Ok(gate(
-        findings
+    let gated = gate(
+        scanned
+            .findings
             .iter()
             .map(|finding| severity_rank(&finding.severity)),
-        fail_on,
+        merged.fail_on,
         quiet,
-    ))
+    );
+    // A scan that stopped early is no verdict on the stage, whatever it
+    // kept: exit 3 outranks the clean and the findings exits alike.
+    Ok(if scanned.truncated_note.is_some() {
+        EXIT_FAILURE
+    } else {
+        gated
+    })
 }
 
-fn staged_summary(
+/// The sentence that says a staged scan did not evaluate the whole stage. It
+/// goes into the report's coverage warnings, the job summary and stderr.
+fn incomplete(note: &str) -> String {
+    format!("Staged scan stopped early: {note}. Findings are partial; the rest of the stage was not evaluated.")
+}
+
+/// Read every staged blob through one `cat-file --batch` and scan it for
+/// secrets, stopping at the first budget reached. What was collected by then
+/// is kept and reported as partial; a read the consumer cannot account for
+/// fails the scan instead.
+fn scan_blobs(
     root: &Path,
-    findings: &[Finding],
-    blobs_scanned: usize,
-    blobs_skipped: usize,
-    total_bytes: u64,
-    elapsed: Duration,
-) -> ScanSummary {
+    by_oid: &HashMap<String, String>,
+    limits: &Limits,
+    deadline: Instant,
+) -> Result<StagedScan, CliError> {
+    let mut scan = StagedScan {
+        findings: Vec::new(),
+        blobs_scanned: 0,
+        blobs_skipped: 0,
+        total_bytes: 0,
+        truncated_note: None,
+    };
+    if by_oid.is_empty() {
+        return Ok(scan);
+    }
+    let mut batch = spawn_batch_reader(root, by_oid, limits.max_blob_bytes)?;
+    loop {
+        // Nothing is evaluated once the wall clock has run out, not even a
+        // blob that is already queued.
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            scan.truncated_note
+                .get_or_insert_with(|| "time budget reached".to_owned());
+            break;
+        }
+        let blob = match batch
+            .receiver
+            .as_ref()
+            .expect("staged receiver exists")
+            .recv_timeout(remaining.min(Duration::from_millis(25)))
+        {
+            Ok(Ok(Some(blob))) => blob,
+            Ok(Ok(None)) => {
+                scan.blobs_skipped += 1;
+                continue;
+            }
+            Ok(Err(error)) => return Err(failure(error)),
+            // The deadline is rechecked at the top of the loop.
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let text = match String::from_utf8(blob.bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                // Binary staged content carries no scannable secrets.
+                scan.blobs_skipped += 1;
+                continue;
+            }
+        };
+        let byte_count = text.len() as u64;
+        if scan
+            .total_bytes
+            .checked_add(byte_count)
+            .is_none_or(|bytes| bytes > limits.max_total_bytes)
+        {
+            scan.truncated_note
+                .get_or_insert_with(|| "total scanned-bytes budget reached".to_owned());
+            break;
+        }
+        scan.total_bytes += byte_count;
+        match crate::scanners::scan_text_for_secrets_with_raw(
+            &text,
+            &blob.path,
+            MAX_FINDINGS.saturating_sub(scan.findings.len()),
+            false,
+        ) {
+            Some((mut found, _)) => {
+                scan.blobs_scanned += 1;
+                scan.findings.append(&mut found);
+                if scan.findings.len() >= MAX_FINDINGS {
+                    scan.truncated_note
+                        .get_or_insert_with(|| format!("finding budget of {MAX_FINDINGS} reached"));
+                    break;
+                }
+            }
+            // A single blob overflowing the per-content limit mirrors the
+            // working tree's per-file limit; keep earlier findings and say so.
+            None => {
+                scan.blobs_skipped += 1;
+                scan.truncated_note.get_or_insert_with(|| {
+                    "staged finding allowance exceeded; earlier evidence retained".into()
+                });
+                break;
+            }
+        }
+    }
+    if scan.truncated_note.is_none() {
+        let status = batch.child.wait().map_err(|_| failure(UNAVAILABLE))?;
+        if !status.success() {
+            return Err(failure(UNAVAILABLE));
+        }
+    }
+
+    Ok(scan)
+}
+
+fn staged_summary(root: &Path, scan: &StagedScan, elapsed: Duration) -> ScanSummary {
     let mut summary = ScanSummary {
-        coverage_warnings: Vec::new(),
+        coverage_warnings: scan
+            .truncated_note
+            .iter()
+            .map(|note| incomplete(note))
+            .collect(),
         git_context: None,
         path: root.to_string_lossy().into_owned(),
-        files_scanned: blobs_scanned,
-        files_skipped: blobs_skipped,
-        bytes_scanned: total_bytes,
+        files_scanned: scan.blobs_scanned,
+        files_skipped: scan.blobs_skipped,
+        bytes_scanned: scan.total_bytes,
         duration_ms: elapsed.as_millis() as u64,
-        secrets_found: findings.len(),
+        secrets_found: scan.findings.len(),
         vulnerabilities_found: 0,
-        total_findings: findings.len(),
+        total_findings: scan.findings.len(),
         critical: 0,
         high: 0,
         medium: 0,
@@ -283,7 +389,7 @@ fn staged_summary(
         info: 0,
         rules_fired: BTreeMap::new(),
     };
-    for finding in findings {
+    for finding in &scan.findings {
         match finding.severity.as_str() {
             "critical" => summary.critical += 1,
             "high" => summary.high += 1,
@@ -339,13 +445,14 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
     }
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
+    let mut non_utf8 = 0usize;
     for record in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        // A path git cannot quote to UTF-8 is skipped rather than failing the
-        // whole stage.
-        let Ok(text) = std::str::from_utf8(record) else {
-            continue;
+        // The header is ASCII and ends at the first tab; the path after it
+        // is raw bytes, which need not be UTF-8.
+        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+            return Err(failure(UNAVAILABLE));
         };
-        let Some((header, path)) = text.split_once('\t') else {
+        let Ok(header) = std::str::from_utf8(&record[..tab]) else {
             return Err(failure(UNAVAILABLE));
         };
         let fields: Vec<_> = header.split(' ').collect();
@@ -359,6 +466,16 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
         if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(failure(UNAVAILABLE));
         }
+        let path = match std::str::from_utf8(&record[tab + 1..]) {
+            Ok(path) => path,
+            // A staged path that is not UTF-8 can be neither scanned nor
+            // reported by name. Dropping it would pass a commit holding
+            // content nobody read, so it is counted and fails the listing.
+            Err(_) => {
+                non_utf8 += 1;
+                continue;
+            }
+        };
         if seen.insert(oid.to_owned()) {
             entries.push((oid.to_owned(), path.to_owned()));
         }
@@ -367,6 +484,11 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
                 "staged entry budget of {MAX_ENTRIES} reached; commit in smaller pieces"
             )));
         }
+    }
+    if non_utf8 > 0 {
+        return Err(failure(format!(
+            "{non_utf8} staged path(s) are not valid UTF-8 and were not evaluated"
+        )));
     }
     Ok(entries)
 }
@@ -408,6 +530,7 @@ impl Drop for BatchReader {
 fn spawn_batch_reader(
     root: &Path,
     by_oid: &HashMap<String, String>,
+    max_blob_bytes: u64,
 ) -> Result<BatchReader, CliError> {
     let mut command = hardened_git_command(root);
     command
@@ -433,72 +556,11 @@ fn spawn_batch_reader(
         // waiting for more requests.
     });
     let paths: HashMap<String, String> = by_oid.clone();
-    // At most two queued 1 MiB blobs plus the reader/consumer's current blob.
+    // At most two queued blobs, each within the per-blob cap, plus the
+    // reader/consumer's current blob.
     let (sender, receiver) = mpsc::sync_channel::<Result<Option<StagedBlob>, String>>(2);
     let reader = std::thread::spawn(move || {
-        let mut stdout = BufReader::new(stdout);
-        loop {
-            let mut header = String::new();
-            match stdout.read_line(&mut header) {
-                Ok(0) => break,
-                Err(_) => {
-                    let _ = sender.send(Err("Git index blob stream could not be read".into()));
-                    break;
-                }
-                Ok(_) => {}
-            }
-            let header = header.trim_end();
-            let Some((oid, rest)) = header.split_once(' ') else {
-                let _ = sender.send(Err("Malformed Git index blob header".into()));
-                break;
-            };
-            // `<oid> missing` has no body.
-            let Some((kind, size_text)) = rest.split_once(' ') else {
-                if sender.send(Ok(None)).is_err() {
-                    break;
-                }
-                continue;
-            };
-            let Ok(size) = size_text.parse::<u64>() else {
-                let _ = sender.send(Err("Malformed Git index blob size".into()));
-                break;
-            };
-            if kind != "blob" || size > MAX_BLOB_BYTES {
-                // Content plus the unconditional trailing LF, so the stream
-                // stays aligned on the next header.
-                if size
-                    .checked_add(1)
-                    .is_none_or(|size| !drain(&mut stdout, size))
-                {
-                    let _ = sender.send(Err("Incomplete Git index object body".into()));
-                    break;
-                }
-                if sender.send(Ok(None)).is_err() {
-                    break;
-                }
-                continue;
-            }
-            let mut bytes = vec![0u8; size as usize];
-            if stdout.read_exact(&mut bytes).is_err() {
-                let _ = sender.send(Err("Incomplete Git index blob body".into()));
-                break;
-            }
-            if !drain(&mut stdout, 1) {
-                let _ = sender.send(Err("Incomplete Git index blob terminator".into()));
-                break;
-            }
-            if let Some(path) = paths.get(oid) {
-                if sender
-                    .send(Ok(Some(StagedBlob {
-                        path: path.clone(),
-                        bytes,
-                    })))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }
+        read_batch(BufReader::new(stdout), &paths, max_blob_bytes, &sender)
     });
 
     Ok(BatchReader {
@@ -509,9 +571,91 @@ fn spawn_batch_reader(
     })
 }
 
+/// Parse a `cat-file --batch` response stream into whole blobs, in request
+/// order. `Ok(None)` is reserved for the one skip the consumer can account
+/// for, an object over the per-blob cap. Everything else — an object the
+/// database no longer holds, a malformed header, an object that is not a
+/// blob — is an error: the index then names content nobody evaluated.
+fn read_batch(
+    mut stdout: impl BufRead,
+    paths: &HashMap<String, String>,
+    max_blob_bytes: u64,
+    sender: &mpsc::SyncSender<Result<Option<StagedBlob>, String>>,
+) {
+    loop {
+        let mut header = String::new();
+        match stdout.read_line(&mut header) {
+            Ok(0) => break,
+            Err(_) => {
+                let _ = sender.send(Err("Git index blob stream could not be read".into()));
+                break;
+            }
+            Ok(_) => {}
+        }
+        let header = header.trim_end();
+        let Some((oid, rest)) = header.split_once(' ') else {
+            let _ = sender.send(Err("Malformed Git index blob header".into()));
+            break;
+        };
+        let Some((kind, size_text)) = rest.split_once(' ') else {
+            // `<oid> missing` has no body: the index names an object the
+            // database does not hold.
+            let _ = sender.send(Err(if rest == "missing" {
+                "Git index blob is missing from the object database".into()
+            } else {
+                "Malformed Git index blob header".into()
+            }));
+            break;
+        };
+        let Ok(size) = size_text.parse::<u64>() else {
+            let _ = sender.send(Err("Malformed Git index blob size".into()));
+            break;
+        };
+        if kind != "blob" {
+            let _ = sender.send(Err("Git index object is not a blob".into()));
+            break;
+        }
+        if size > max_blob_bytes {
+            // Content plus the unconditional trailing LF, so the stream
+            // stays aligned on the next header.
+            if size
+                .checked_add(1)
+                .is_none_or(|size| !drain(&mut stdout, size))
+            {
+                let _ = sender.send(Err("Incomplete Git index object body".into()));
+                break;
+            }
+            if sender.send(Ok(None)).is_err() {
+                break;
+            }
+            continue;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if stdout.read_exact(&mut bytes).is_err() {
+            let _ = sender.send(Err("Incomplete Git index blob body".into()));
+            break;
+        }
+        if !drain(&mut stdout, 1) {
+            let _ = sender.send(Err("Incomplete Git index blob terminator".into()));
+            break;
+        }
+        if let Some(path) = paths.get(oid) {
+            if sender
+                .send(Ok(Some(StagedBlob {
+                    path: path.clone(),
+                    bytes,
+                })))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
 /// Read and discard exactly `size` bytes so the stream stays aligned on the
 /// next object header.
-fn drain(reader: &mut BufReader<std::process::ChildStdout>, size: u64) -> bool {
+fn drain(reader: &mut impl BufRead, size: u64) -> bool {
     let mut remaining = size;
     let mut scratch = [0u8; 8192];
     while remaining > 0 {
@@ -533,8 +677,24 @@ const SHEBANG: &str = "#!/bin/sh";
 
 pub(super) fn run_hook(command: &HookCommand) -> CliResult {
     let cwd = std::env::current_dir().map_err(|error| failure(error.to_string()))?;
-    let root = crate::git_context::repo_root(&cwd).map_err(|_| {
-        failure("`oxaudit hook` must run inside a git repository; no checkout found from the current directory")
+    run_hook_in(command, &cwd)
+}
+
+fn run_hook_in(command: &HookCommand, cwd: &Path) -> CliResult {
+    // Unlike the scan, `hook` has nothing to do outside a checkout, so every
+    // discovery failure refuses it — each saying which of the three was
+    // missing.
+    let root = crate::git_context::repo_root(cwd).map_err(|error| match error {
+        DiscoveryError::NotRepository => failure(
+            "`oxaudit hook` must run inside a git repository; no checkout found from the current directory",
+        ),
+        DiscoveryError::InvalidTarget => failure(format!(
+            "`oxaudit hook` must run inside a git repository; the current directory {} is no longer usable",
+            cwd.display()
+        )),
+        DiscoveryError::GitUnavailable(reason) => failure(format!(
+            "`oxaudit hook` must run inside a git repository; cannot resolve the one containing the current directory: {reason}"
+        )),
     })?;
     match command {
         HookCommand::Install => {
@@ -884,6 +1044,63 @@ mod tests {
         root
     }
 
+    /// Stage `content` under `name`, as a commit would record it.
+    fn stage(root: &Path, name: &str, content: &str) {
+        std::fs::write(root.join(name), content).unwrap();
+        crate::git_context::tests::git(root, &["add", "--", name]);
+    }
+
+    /// `oxaudit scan <root> --staged --quiet <extra>` run in-process — the
+    /// installed hook's invocation.
+    fn staged_within(root: &Path, extra: &[&str], limits: Limits) -> CliResult {
+        let mut argv = vec![
+            "oxaudit",
+            "scan",
+            root.to_str().unwrap(),
+            "--staged",
+            "--quiet",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = super::super::Cli::try_parse_from(argv).expect("staged flags parse");
+        let super::super::Command::Scan(args) = &cli.command else {
+            panic!("scan command expected");
+        };
+        run_staged_within(args, true, limits)
+    }
+
+    fn staged(root: &Path, extra: &[&str]) -> CliResult {
+        staged_within(root, extra, Limits::default())
+    }
+
+    /// Run the scan with `--format json --output <report>` and parse the
+    /// document it wrote.
+    fn staged_report(
+        root: &Path,
+        report: &Path,
+        extra: &[&str],
+        limits: Limits,
+    ) -> (i32, serde_json::Value) {
+        let mut flags = vec!["--format", "json", "--output", report.to_str().unwrap()];
+        flags.extend_from_slice(extra);
+        let code = staged_within(root, &flags, limits).unwrap();
+        let document = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        (code, document)
+    }
+
+    /// The report's coverage warnings; an empty list is left out of the
+    /// document.
+    fn coverage_warnings(document: &serde_json::Value) -> Vec<String> {
+        document["summary"]["coverageWarnings"]
+            .as_array()
+            .map(|warnings| {
+                warnings
+                    .iter()
+                    .map(|warning| warning.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[test]
     fn a_staged_secret_is_found_and_gates_high_by_default() {
         let root = repository();
@@ -967,30 +1184,351 @@ mod tests {
     #[test]
     fn an_empty_stage_and_a_non_repository_pass_quietly() {
         let root = repository();
-        let cli = super::super::Cli::try_parse_from([
-            "oxaudit",
-            "scan",
-            root.path().to_str().unwrap(),
-            "--staged",
-        ])
-        .expect("staged flags parse");
-        let super::super::Command::Scan(args) = &cli.command else {
-            panic!("scan command expected");
-        };
-        assert_eq!(super::super::run_scan(args, true).unwrap(), EXIT_OK);
+        let path = root.path().join("staged.json");
+        // The empty stage still gets its document: a consumer of the report,
+        // or of the file --output names, sees a completed scan of nothing
+        // rather than no output at all.
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(document["findings"], serde_json::json!([]));
+        assert_eq!(document["summary"]["totalFindings"], 0);
+        assert_eq!(document["summary"]["filesScanned"], 0);
+        assert_eq!(coverage_warnings(&document), Vec::<String>::new());
 
         let plain = tempfile::tempdir().unwrap();
-        let cli = super::super::Cli::try_parse_from([
-            "oxaudit",
-            "scan",
-            plain.path().to_str().unwrap(),
-            "--staged",
-        ])
-        .expect("staged flags parse");
-        let super::super::Command::Scan(args) = &cli.command else {
-            panic!("scan command expected");
+        assert_eq!(staged(plain.path(), &[]).unwrap(), EXIT_OK);
+    }
+
+    #[test]
+    fn a_staged_scan_with_an_unusable_target_is_a_usage_error_and_a_checkout_git_refuses_is_a_failure(
+    ) {
+        let plain = tempfile::tempdir().unwrap();
+        let file = plain.path().join("notes.txt");
+        std::fs::write(&file, "not a directory").unwrap();
+        for target in [plain.path().join("missing"), file] {
+            let error = staged(&target, &[])
+                .expect_err("no repository can be located from a path that is not a directory");
+            assert_eq!(
+                error.exit_code,
+                super::super::EXIT_USAGE,
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("is not a directory"),
+                "{}",
+                error.message
+            );
+        }
+        // A bare repository is git refusing — "this operation must be run in
+        // a work tree" — not git saying there is no repository. The scan must
+        // not pass it as if the stage were empty.
+        let bare = tempfile::tempdir().unwrap();
+        crate::git_context::tests::git(bare.path(), &["init", "--bare"]);
+        let error = staged(bare.path(), &[])
+            .expect_err("a repository without a work tree has no stage to pass");
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_FAILURE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("must be run in a work tree"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_staged_object_missing_from_the_database_fails_the_scan() {
+        let root = repository();
+        stage(
+            root.path(),
+            ".env",
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        );
+        // Damage the object database: the index still names the blob, git
+        // can no longer serve it.
+        let oid = crate::git_context::tests::git(root.path(), &["rev-parse", ":.env"]);
+        std::fs::remove_file(
+            root.path()
+                .join(format!(".git/objects/{}/{}", &oid[..2], &oid[2..])),
+        )
+        .unwrap();
+        let error = staged(root.path(), &[])
+            .expect_err("a stage holding an object nobody read is not a pass");
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_FAILURE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("missing from the object database"),
+            "{}",
+            error.message
+        );
+    }
+
+    const BLOB: &str = "78cf405fa8c0ac99b055770f6db2ca88c480e88f";
+
+    /// One `cat-file --batch` response: `<oid> <kind> <size>`, the body, and
+    /// the terminator.
+    fn object(kind: &str, body: &[u8]) -> Vec<u8> {
+        let mut stream = format!("{BLOB} {kind} {}\n", body.len()).into_bytes();
+        stream.extend_from_slice(body);
+        stream.push(b'\n');
+        stream
+    }
+
+    /// Feed `stream` to the batch reader as `cat-file` would have written it
+    /// and collect what it handed the consumer.
+    fn read_stream(stream: &[u8], max_blob_bytes: u64) -> Vec<Result<Option<StagedBlob>, String>> {
+        let paths = HashMap::from([(BLOB.to_owned(), "staged.txt".to_owned())]);
+        let (sender, receiver) = mpsc::sync_channel(8);
+        read_batch(stream, &paths, max_blob_bytes, &sender);
+        drop(sender);
+        receiver.try_iter().collect()
+    }
+
+    #[test]
+    fn a_batch_stream_skips_only_an_oversized_blob_and_stays_aligned() {
+        // A blob within the cap, one over it, and another within it: the
+        // skip must drain exactly the oversized body and nothing else.
+        let mut stream = object("blob", b"first\n");
+        stream.extend(object("blob", &[b'x'; 200]));
+        stream.extend(object("blob", b"last\n"));
+        let read = read_stream(&stream, 100);
+        assert_eq!(read.len(), 3);
+        let content = |read: &Result<Option<StagedBlob>, String>| {
+            read.as_ref().unwrap().as_ref().unwrap().bytes.clone()
         };
-        assert_eq!(super::super::run_scan(args, true).unwrap(), EXIT_OK);
+        assert_eq!(content(&read[0]), b"first\n");
+        assert!(
+            read[1].as_ref().unwrap().is_none(),
+            "the oversized object is the one skip"
+        );
+        assert_eq!(content(&read[2]), b"last\n");
+    }
+
+    #[test]
+    fn a_batch_stream_fails_on_a_missing_malformed_or_non_blob_object() {
+        let mut unreadable = format!("{BLOB} ").into_bytes();
+        unreadable.extend_from_slice(b"\xff\n");
+        for (stream, expected) in [
+            (
+                format!("{BLOB} missing\n").into_bytes(),
+                "missing from the object database",
+            ),
+            (
+                format!("{BLOB}\n").into_bytes(),
+                "Malformed Git index blob header",
+            ),
+            (
+                format!("{BLOB} dangling\n").into_bytes(),
+                "Malformed Git index blob header",
+            ),
+            (
+                format!("{BLOB} blob big\n").into_bytes(),
+                "Malformed Git index blob size",
+            ),
+            (object("tree", b"unused"), "is not a blob"),
+            (unreadable, "could not be read"),
+            (
+                format!("{BLOB} blob 5\ncut").into_bytes(),
+                "Incomplete Git index blob body",
+            ),
+        ] {
+            let read = read_stream(&stream, 100);
+            let error = match read.as_slice() {
+                [Err(error)] => error.clone(),
+                _ => panic!("{stream:?} must fail the scan, not skip or pass"),
+            };
+            assert!(error.contains(expected), "{stream:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_index_path_that_is_not_utf8_fails_the_listing_instead_of_vanishing() {
+        let record = |mode: &str, index_stage: &str, path: &[u8]| -> Vec<u8> {
+            let mut record = format!("{mode} {BLOB} {index_stage}\t").into_bytes();
+            record.extend_from_slice(path);
+            record.push(0);
+            record
+        };
+        assert_eq!(
+            parse_index(&record("100644", "0", b"plain.txt"))
+                .unwrap()
+                .len(),
+            1
+        );
+        // Entries a commit would not record as content are not candidates,
+        // whatever bytes their names hold.
+        for (mode, index_stage) in [("120000", "0"), ("160000", "0"), ("100644", "2")] {
+            let listing = record(mode, index_stage, b"odd-\xff-name");
+            assert!(
+                parse_index(&listing).unwrap().is_empty(),
+                "{mode} {index_stage}"
+            );
+        }
+        let error = parse_index(&record("100644", "0", b"secret-\xff.env"))
+            .expect_err("a staged path the scan cannot name must not disappear");
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_FAILURE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("1 staged path(s) are not valid UTF-8 and were not evaluated"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_whose_name_is_not_utf8_fails_the_scan() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = repository();
+        let git = |args: &[&str]| crate::git_context::tests::git(root.path(), args);
+        let secret = "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n";
+        stage(root.path(), ".env", secret);
+        let name = std::ffi::OsString::from_vec(b"secret-\xff.env".to_vec());
+        if std::fs::write(root.path().join(&name), secret).is_ok() {
+            git(&["add", "--", "."]);
+        } else {
+            // macOS file systems refuse names that are not UTF-8. The index
+            // is what the scan reads, so there the entry goes straight into
+            // it, naming the blob the secret already stored.
+            let oid = git(&["rev-parse", ":.env"]);
+            let mut entry = format!("100644,{oid},").into_bytes();
+            entry.extend_from_slice(name.as_bytes());
+            let status = std::process::Command::new("git")
+                .current_dir(root.path())
+                .arg("update-index")
+                .arg("--add")
+                .arg("--cacheinfo")
+                .arg(std::ffi::OsString::from_vec(entry))
+                .status()
+                .unwrap();
+            assert!(status.success(), "index entry for the non-UTF-8 name");
+        }
+        let error = staged(root.path(), &[])
+            .expect_err("a stage holding a path the scan cannot name is not a pass");
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_FAILURE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("1 staged path(s) are not valid UTF-8 and were not evaluated"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_staged_scan_stopped_by_the_byte_budget_is_incomplete_rather_than_clean() {
+        let root = repository();
+        stage(root.path(), "notes.txt", "nothing to see here\n");
+        let path = root.path().join("staged.json");
+        // Room for less than the one staged blob: nothing is evaluated.
+        let limits = Limits {
+            max_total_bytes: 8,
+            ..Limits::default()
+        };
+        let (code, document) = staged_report(root.path(), &path, &[], limits);
+        assert_eq!(code, super::super::EXIT_FAILURE, "nothing was evaluated");
+        assert_eq!(document["findings"], serde_json::json!([]));
+        assert_eq!(document["summary"]["filesScanned"], 0);
+        let warnings = coverage_warnings(&document);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("total scanned-bytes budget reached"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("not evaluated"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_staged_scan_that_outlives_its_time_budget_is_incomplete_rather_than_clean() {
+        let root = repository();
+        stage(
+            root.path(),
+            ".env",
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        );
+        let path = root.path().join("staged.json");
+        // The clock has run out before the first blob, so the secret is
+        // never evaluated: neither the findings exit nor a pass may follow.
+        let limits = Limits {
+            timeout: Duration::ZERO,
+            ..Limits::default()
+        };
+        let (code, document) = staged_report(root.path(), &path, &[], limits);
+        assert_eq!(code, super::super::EXIT_FAILURE);
+        assert_eq!(document["findings"], serde_json::json!([]));
+        let warnings = coverage_warnings(&document);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("time budget reached"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_staged_blob_over_the_finding_allowance_is_incomplete_rather_than_skipped() {
+        let root = repository();
+        stage(
+            root.path(),
+            "keys.txt",
+            &"AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n".repeat(MAX_FINDINGS + 1),
+        );
+        let path = root.path().join("staged.json");
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(code, super::super::EXIT_FAILURE);
+        assert_eq!(document["summary"]["filesSkipped"], 1);
+        let warnings = coverage_warnings(&document);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("finding allowance exceeded"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn an_incomplete_staged_scan_exits_3_even_when_its_partial_findings_reach_the_gate() {
+        let root = repository();
+        stage(
+            root.path(),
+            "one.env",
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        );
+        stage(
+            root.path(),
+            "two.env",
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3QB\n",
+        );
+        let path = root.path().join("staged.json");
+        // Room for one of the two 39-byte blobs, whichever git serves first:
+        // one high finding is kept and the other blob is never read.
+        let limits = Limits {
+            max_total_bytes: 77,
+            ..Limits::default()
+        };
+        let (code, document) = staged_report(root.path(), &path, &[], limits);
+        assert_eq!(
+            code,
+            super::super::EXIT_FAILURE,
+            "exit 3 outranks the findings exit"
+        );
+        assert_eq!(document["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(document["summary"]["high"], 1);
+        assert_eq!(coverage_warnings(&document).len(), 1);
     }
 
     #[test]
@@ -1005,6 +1543,163 @@ mod tests {
         let error = super::super::run_scan(args, true).expect_err("sarif needs a stored run");
         assert_eq!(error.exit_code, super::super::EXIT_USAGE);
         assert!(error.message.contains("--staged"), "{}", error.message);
+    }
+
+    /// The refusal comes before any repository is looked for, so a directory
+    /// outside a checkout cannot turn it into a pass.
+    fn rule_pack_refusal(flags: &[&str]) -> CliError {
+        let plain = tempfile::tempdir().unwrap();
+        staged(plain.path(), flags).expect_err("rule packs do not run against the index")
+    }
+
+    #[test]
+    fn a_rule_pack_file_is_refused_in_staged_mode() {
+        let error = rule_pack_refusal(&["--rule-pack-file", "team-rules.toml"]);
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_USAGE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("--rule-pack-file"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("not applied to the index"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_rule_pack_id_is_refused_in_staged_mode() {
+        let error = rule_pack_refusal(&["--rule-pack", "team"]);
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_USAGE,
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("--rule-pack"), "{}", error.message);
+        assert!(
+            error.message.contains("not applied to the index"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_rule_pack_db_is_refused_in_staged_mode() {
+        let error = rule_pack_refusal(&["--rule-pack-db", "packs.db"]);
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_USAGE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("--rule-pack-db"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("not applied to the index"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn an_explicit_max_file_size_raises_the_staged_cap_and_the_config_s_does_not_reach_the_index() {
+        let root = repository();
+        // About 2 MiB of inert text with the secret at the end, past the
+        // default 1 MiB cap.
+        let filler = "inert fixture text\n".repeat(2 * 1024 * 1024 / 20);
+        stage(
+            root.path(),
+            "big.log",
+            &format!("{filler}AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n"),
+        );
+        let path = root.path().join("staged.json");
+        // Without the flag the blob is skipped as before: counted as skipped,
+        // never as scanned.
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(document["summary"]["filesSkipped"], 1);
+        assert_eq!(document["summary"]["filesScanned"], 0);
+        assert_eq!(document["findings"], serde_json::json!([]));
+        // An explicit flag admits it, and the secret past the old cap is found.
+        let (code, document) = staged_report(
+            root.path(),
+            &path,
+            &["--max-file-size", "4096"],
+            Limits::default(),
+        );
+        assert_eq!(code, super::super::EXIT_FINDINGS);
+        assert_eq!(document["summary"]["filesSkipped"], 0);
+        assert_eq!(document["summary"]["filesScanned"], 1);
+        assert_eq!(document["findings"].as_array().unwrap().len(), 1);
+        // A project config's max_file_size_kb applies to the working tree
+        // only: staged mode takes nothing but the gate from the config.
+        std::fs::create_dir_all(root.path().join(".oxaudit")).unwrap();
+        std::fs::write(
+            root.path().join(".oxaudit/config.toml"),
+            "version = 1\n[scan]\nmax_file_size_kb = 4096\n",
+        )
+        .unwrap();
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(document["summary"]["filesSkipped"], 1);
+        assert_eq!(document["summary"]["filesScanned"], 0);
+    }
+
+    #[test]
+    fn hook_commands_refuse_without_a_checkout_and_say_which_thing_is_missing() {
+        let plain = tempfile::tempdir().unwrap();
+        for command in [
+            HookCommand::Install,
+            HookCommand::Uninstall,
+            HookCommand::Status,
+        ] {
+            let error = run_hook_in(&command, plain.path())
+                .expect_err("there is no hook to manage outside a checkout");
+            assert_eq!(
+                error.exit_code,
+                super::super::EXIT_FAILURE,
+                "{}",
+                error.message
+            );
+            assert_eq!(
+                error.message,
+                "`oxaudit hook` must run inside a git repository; no checkout found from the current directory"
+            );
+        }
+        let missing = plain.path().join("gone");
+        let error = run_hook_in(&HookCommand::Status, &missing).unwrap_err();
+        assert!(
+            error.message.contains("no longer usable"),
+            "{}",
+            error.message
+        );
+        // A repository git refuses to serve is reported as that, with git's
+        // own reason, and nothing is installed into it.
+        let bare = tempfile::tempdir().unwrap();
+        crate::git_context::tests::git(bare.path(), &["init", "--bare"]);
+        let error = run_hook_in(&HookCommand::Install, bare.path()).unwrap_err();
+        assert_eq!(
+            error.exit_code,
+            super::super::EXIT_FAILURE,
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("must be run in a work tree"),
+            "{}",
+            error.message
+        );
+        assert!(!bare.path().join("hooks/pre-commit").exists());
     }
 
     /// Install as `hook install` does, ignoring the developer's own global

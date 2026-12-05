@@ -4851,7 +4851,6 @@ dependencies = [
  "hex",
  "liblzma",
  "memchr",
- "serde",
  "serde_json",
  "sha2 0.11.1",
  "tar",
@@ -4942,7 +4941,6 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "object 0.40.0",
- "oxaudit-application",
  "oxaudit-domain",
  "regex",
  "serde",

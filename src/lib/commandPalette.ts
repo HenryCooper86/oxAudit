@@ -201,7 +201,9 @@ export interface RecentProjectLike {
  */
 export function describeProjectState(project: RecentProjectLike): string {
   if (project.countsAvailable === false) return "counts unavailable";
-  if (project.openFindings === 0) return "clear";
+  // Zero open findings is a count, not a claim the project is clear: coverage
+  // may have been partial. Report the number neutrally.
+  if (project.openFindings === 0) return "0 open";
   const parts: string[] = [];
   if (project.critical > 0) parts.push(`${project.critical} critical`);
   if (project.high > 0) parts.push(`${project.high} high`);

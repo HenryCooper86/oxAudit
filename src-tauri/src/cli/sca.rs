@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{
     ci, combined, config_notice, execute_deps_scan, failure, gate, gating_ranks, load_config,
     open_repository, pick, usage, write_output, write_step_summary, CliResult, DepsScan,
-    DepsScanRequest, FailOn, GateSource, EXIT_FINDINGS, EXIT_OK,
+    DepsScanRequest, FailOn, GateSource, EXIT_FAILURE, EXIT_FINDINGS, EXIT_OK,
 };
 use crate::sca::{self as engine, PolicySource, PortfolioPolicy, ReleaseMode};
 
@@ -351,7 +351,7 @@ pub(super) fn run_sca(args: &ScaArgs, quiet: bool) -> CliResult {
         ScaFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&report)
             .map_err(|error| failure(error.to_string()))?,
         ScaFormat::Junit => {
-            let mut cases = ci::policy_cases(&report);
+            let mut cases = ci::policy_cases(&report, args.report_only);
             cases.extend(ci::advisory_cases(&result, &prefix, |vulnerability| {
                 vulnerability.review.is_none()
                     && threshold.is_some_and(|level| {
@@ -618,7 +618,10 @@ pub(super) fn run_portfolio(command: &PortfolioCommand) -> CliResult {
                 render_summary(&summary, &entries)
             };
             emit(source, &summary, text)?;
-            Ok(if *fail_on_deny && summary.totals.failing_projects > 0 {
+            Ok(if entries.is_empty() && *fail_on_deny {
+                // A gate over no evaluated projects is not a passing gate.
+                EXIT_FAILURE
+            } else if *fail_on_deny && summary.totals.failing_projects > 0 {
                 EXIT_FINDINGS
             } else {
                 EXIT_OK
@@ -850,12 +853,23 @@ mod tests {
     }
 
     #[test]
-    fn the_step_summary_escapes_table_cells() {
-        let markdown = render_markdown_summary(&report());
-        assert!(
-            markdown.contains("| WARN | license | mystery\\|pkg 1.0.0 |"),
-            "{markdown}"
-        );
-        assert!(markdown.contains("| DENY | license | readline 1.0.0 |"));
+    fn report_only_makes_deny_policy_cases_skipped_not_failed() {
+        let report = report();
+        let reporting = ci::policy_cases(&report, true);
+        let deny = reporting
+            .iter()
+            .find(|case| case.name.contains("readline"))
+            .expect("deny case");
+        assert!(matches!(
+            &deny.outcome,
+            ci::Outcome::Skipped { message } if message.contains("--report-only")
+        ));
+
+        let gating = ci::policy_cases(&report, false);
+        let deny = gating
+            .iter()
+            .find(|case| case.name.contains("readline"))
+            .expect("deny case");
+        assert!(matches!(&deny.outcome, ci::Outcome::Failed { .. }));
     }
 }

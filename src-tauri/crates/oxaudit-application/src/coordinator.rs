@@ -35,11 +35,6 @@ impl<'a> RunCoordinator<'a> {
         }
     }
 
-    pub fn with_persistence_attempts(mut self, attempts: usize) -> Self {
-        self.persistence_attempts = attempts.max(1);
-        self
-    }
-
     pub(crate) fn repository(&self) -> &'a dyn RunRepository {
         self.repository
     }

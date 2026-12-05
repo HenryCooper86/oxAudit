@@ -416,6 +416,29 @@ fn read_items(content: &str, item: &str, what: &str) -> Result<Vec<Item>, String
             Ok(Event::Text(content)) => {
                 text.push_str(&content.xml_content(XmlVersion::Implicit1_0))
             }
+            Ok(Event::CData(content)) => {
+                text.push_str(&content.xml_content(XmlVersion::Implicit1_0))
+            }
+            // `&amp;` and `&#49;` arrive as their own events. A decoded
+            // character joins the text; an entity defined in a DTD oxAudit
+            // does not read stays as written (`&bogus;`), and the `&` keeps
+            // the value from ever reading as an exact version.
+            Ok(Event::GeneralRef(reference)) => match reference.resolve_char_ref() {
+                Ok(Some(ch)) => text.push(ch),
+                Ok(None) => match quick_xml::escape::resolve_predefined_entity(&reference) {
+                    Some(resolved) => text.push_str(resolved),
+                    None => {
+                        text.push('&');
+                        text.push_str(&reference);
+                        text.push(';');
+                    }
+                },
+                Err(_) => {
+                    text.push('&');
+                    text.push_str(&reference);
+                    text.push(';');
+                }
+            },
             Ok(Event::End(_)) => {
                 let depth = stack.len();
                 let (name, child_conditional) = stack
@@ -579,6 +602,45 @@ mod tests {
         let inventory = parse_project(grouped, None).expect("project");
         assert_eq!(packages(&inventory), [("W", "1.0.0")]);
         assert!(inventory.unchecked.iter().any(|note| note.contains("W")));
+    }
+
+    #[test]
+    fn child_text_entities_and_cdata_are_decoded_not_dropped() {
+        // A predefined or numeric entity is decoded, so the version is read
+        // as written. An entity oxAudit cannot decode keeps its `&` and so is
+        // never read as an exact version; CDATA text is ordinary text.
+        let inventory = parse_project(
+            &project(
+                r#"    <PackageReference Include="Amp">
+      <Version>1.2&amp;.3</Version>
+    </PackageReference>
+    <PackageReference Include="CharRef">
+      <Version>1.0.0&#45;beta.2</Version>
+    </PackageReference>
+    <PackageReference Include="Bogus">
+      <Version>1.0.0&bogus;</Version>
+    </PackageReference>
+    <PackageReference Include="CData">
+      <Version><![CDATA[2.0.0]]></Version>
+    </PackageReference>"#,
+            ),
+            None,
+        )
+        .expect("child text is decoded, never dropped");
+        assert_eq!(
+            packages(&inventory),
+            [("CharRef", "1.0.0-beta.2"), ("CData", "2.0.0")]
+        );
+        for name in ["Amp", "Bogus"] {
+            assert!(
+                inventory
+                    .unchecked
+                    .iter()
+                    .any(|note| note.starts_with(&format!("{name} "))),
+                "{name}: {:?}",
+                inventory.unchecked
+            );
+        }
     }
 
     #[test]

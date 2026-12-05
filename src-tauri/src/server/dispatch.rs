@@ -43,9 +43,24 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
         "cancel_scan" => ok_st(crate::commands::cancel_scan_inner(&ctx.app)),
         "scan_work_status" => ok_st(ctx.app.scan_work.snapshot()),
         "cancel_scan_work" => {
-            let id = args.get("operationId").and_then(Value::as_str).ok_or_else(|| Value::String("operationId is required".into()))?;
-            let cancelled = ctx.app.scan_work.cancel(Some(id), &[]).map_err(Value::String)?;
-            if cancelled { let _ = ctx.events().emit("work://changed", serde_json::to_value(ctx.app.scan_work.snapshot().map_err(Value::String)?).map_err(|error| Value::String(error.to_string()))?); }
+            let id = args
+                .get("operationId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Value::String("operationId is required".into()))?;
+            let cancelled = ctx
+                .app
+                .scan_work
+                .cancel(Some(id), &[])
+                .map_err(Value::String)?;
+            // The cancel already took effect; a failed snapshot must not turn
+            // this into an error that invites a retry reporting `false`.
+            if cancelled {
+                if let Ok(snapshot) = ctx.app.scan_work.snapshot() {
+                    if let Ok(payload) = serde_json::to_value(snapshot) {
+                        let _ = ctx.events().emit("work://changed", payload);
+                    }
+                }
+            }
             Ok(Value::Bool(cancelled))
         }
         "recheck_source_run" => {
@@ -86,13 +101,13 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 #[serde(default = "default_u32_limit")]
                 limit: u32,
                 #[serde(default)]
-                offset: u32,
+                offset: Option<u32>,
             }
             let a: Args = from_args(&args)?;
             ok_ce(crate::commands::list_source_projects_page_inner(
                 &ctx.findings,
                 a.limit,
-                a.offset,
+                a.offset.unwrap_or(0),
             ))
         }
         "list_source_runs" => {
@@ -302,6 +317,13 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             Ok(Value::Null)
         }
         "refresh_binary_database" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                #[serde(default)]
+                operation_id: Option<String>,
+            }
+            let a: Args = from_args(&args)?;
             let scratch_dir = ctx.cache_dir.join("binscan");
             let progress: std::sync::Arc<dyn Fn(String) + Send + Sync> = {
                 let hub_events = ctx.events();
@@ -316,7 +338,7 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                     &ctx.cache_dir,
                     progress,
                     &ctx.events(),
-                    args.get("operationId").and_then(Value::as_str).map(str::to_owned),
+                    a.operation_id,
                 )
                 .await,
             )
@@ -928,12 +950,16 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             Ok(Value::Null)
         }
         "load_settings" => {
+            // Hold the settings lock across the durable load and the in-memory
+            // replacement so a load that read the older durable file can never
+            // overwrite a newer in-memory value left by a concurrent save.
+            let mut current = ctx.app.settings.lock().unwrap();
             let settings = crate::settings::load_secure_from_path(
                 &ctx.settings_path(),
                 ctx.app.credentials.as_ref(),
             )
             .map_err(ce_err)?;
-            *ctx.app.settings.lock().unwrap() = settings.clone();
+            *current = settings.clone();
             ok(settings)
         }
         "save_settings" => {
@@ -943,13 +969,17 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 request: crate::models::SaveSettingsRequest,
             }
             let a: Args = from_args(&args)?;
+            // Hold the settings lock across the durable save and the in-memory
+            // replacement so two concurrent saves cannot persist one value while
+            // leaving the other in memory.
+            let mut current = ctx.app.settings.lock().unwrap();
             let result = crate::settings::save_secure_to_path(
                 &ctx.settings_path(),
                 ctx.app.credentials.as_ref(),
                 a.request,
             )
             .map_err(ce_err)?;
-            *ctx.app.settings.lock().unwrap() = result.settings.clone();
+            *current = result.settings.clone();
             ok(result)
         }
         "collect_diagnostics" => {
@@ -1036,13 +1066,14 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct Args {
-                #[serde(default = "default_usize_limit")]
-                limit: usize,
+                // Omitted and `null` both mean the desktop's `None`.
+                #[serde(default)]
+                limit: Option<usize>,
             }
             let a: Args = from_args(&args)?;
             ok_st(crate::compliance::list_compliance_assessments_inner(
                 &ctx.findings,
-                Some(a.limit),
+                a.limit,
             ))
         }
         "load_compliance_assessment" => {
@@ -1190,10 +1221,6 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
 pub(crate) const LIVE_TARGETS_REFUSED: &str = "This server does not run template scans against live targets: it would send traffic from the server's network position. Start oxaudit-server with --allow-live-targets (or OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1) to allow it. Local-path template scans work without it.";
 
 fn default_u32_limit() -> u32 {
-    50
-}
-
-fn default_usize_limit() -> usize {
     50
 }
 
@@ -1377,6 +1404,188 @@ mod tests {
         assert!(
             !ctx.settings_path().exists(),
             "nothing was written for a refused save"
+        );
+    }
+
+    fn save_settings_args(theme: &str) -> serde_json::Value {
+        let mut settings = serde_json::to_value(crate::models::AppSettings::default()).unwrap();
+        settings["theme"] = serde_json::Value::String(theme.to_string());
+        serde_json::json!({
+            "request": {
+                "settings": settings,
+                "aiApiKey": {"action": "unchanged"},
+                "nvdApiKey": {"action": "unchanged"},
+            }
+        })
+    }
+
+    /// Credential store that pauses its first `get` so a test can interleave a
+    /// load (which reads the durable file before that `get`) with a save.
+    struct PausingCredentialStore {
+        arrived: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: std::sync::Arc<std::sync::Barrier>,
+        paused: std::sync::atomic::AtomicBool,
+        inner: crate::credentials::MemoryCredentialStore,
+    }
+
+    impl PausingCredentialStore {
+        fn new(
+            arrived: std::sync::mpsc::Sender<()>,
+            release: std::sync::Arc<std::sync::Barrier>,
+        ) -> Self {
+            PausingCredentialStore {
+                arrived: std::sync::Mutex::new(Some(arrived)),
+                release,
+                paused: std::sync::atomic::AtomicBool::new(false),
+                inner: crate::credentials::MemoryCredentialStore::default(),
+            }
+        }
+    }
+
+    impl crate::credentials::CredentialStore for PausingCredentialStore {
+        fn get(
+            &self,
+            kind: crate::credentials::CredentialKind,
+        ) -> Result<Option<zeroize::Zeroizing<String>>, crate::findings::error::CommandError>
+        {
+            if !self.paused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if let Some(tx) = self.arrived.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                self.release.wait();
+            }
+            self.inner.get(kind)
+        }
+
+        fn set(
+            &self,
+            kind: crate::credentials::CredentialKind,
+            value: &str,
+        ) -> Result<(), crate::findings::error::CommandError> {
+            self.inner.set(kind, value)
+        }
+
+        fn delete(
+            &self,
+            kind: crate::credentials::CredentialKind,
+        ) -> Result<(), crate::findings::error::CommandError> {
+            self.inner.delete(kind)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_load_and_save_leave_memory_equal_to_the_durable_file() {
+        let (mut ctx, _dir) = test_context();
+        let seed = crate::models::AppSettings {
+            theme: "before".into(),
+            ..crate::models::AppSettings::default()
+        };
+        crate::settings::save_to_path(&ctx.settings_path(), &seed).unwrap();
+        *ctx.app.settings.lock().unwrap() = seed.clone();
+
+        // Pause the load after it reads the durable file but before it
+        // publishes into memory, so the save interleaves deterministically.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        ctx.app.credentials =
+            std::sync::Arc::new(PausingCredentialStore::new(arrived_tx, release.clone()));
+
+        let ctx = std::sync::Arc::new(ctx);
+        let load_runtime = tokio::runtime::Handle::current();
+        let load_ctx = ctx.clone();
+        let load = std::thread::spawn(move || {
+            load_runtime.block_on(dispatch(&load_ctx, "load_settings", serde_json::json!({})))
+        });
+
+        // Wait for the load to have read the durable file and reached the
+        // pause, then run a save to completion.
+        arrived_rx.recv().unwrap();
+        let save_runtime = tokio::runtime::Handle::current();
+        let save_ctx = ctx.clone();
+        let save = std::thread::spawn(move || {
+            save_runtime.block_on(dispatch(
+                &save_ctx,
+                "save_settings",
+                save_settings_args("after"),
+            ))
+        });
+
+        release.wait();
+        load.join().unwrap().expect("load failed");
+        save.join().unwrap().expect("save failed");
+
+        let memory = ctx.app.settings.lock().unwrap().clone();
+        let durable = crate::settings::load_secure_from_path(
+            &ctx.settings_path(),
+            ctx.app.credentials.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&memory).unwrap(),
+            serde_json::to_value(&durable).unwrap(),
+            "memory must end equal to the durable file (the last writer)"
+        );
+        assert_eq!(durable.theme, "after");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_saves_cannot_advance_the_durable_file_ahead_of_memory() {
+        let (ctx, _dir) = test_context();
+        let seed = crate::models::AppSettings {
+            theme: "seed".into(),
+            ..crate::models::AppSettings::default()
+        };
+        crate::settings::save_to_path(&ctx.settings_path(), &seed).unwrap();
+        *ctx.app.settings.lock().unwrap() = seed;
+
+        let ctx = std::sync::Arc::new(ctx);
+        // Holding the settings lock must stop a save before its durable write:
+        // the durable write and the in-memory publish are one critical section.
+        let held = ctx.app.settings.lock().unwrap();
+
+        let runtime = tokio::runtime::Handle::current();
+        let threads: Vec<_> = ["one", "two"]
+            .iter()
+            .map(|theme| {
+                let ctx = ctx.clone();
+                let runtime = runtime.clone();
+                let args = save_settings_args(theme);
+                std::thread::spawn(move || runtime.block_on(dispatch(&ctx, "save_settings", args)))
+            })
+            .collect();
+
+        // The saves are synchronous; this wait only has to let them reach
+        // their commit attempt.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+
+        let durable = crate::settings::load_secure_from_path(
+            &ctx.settings_path(),
+            ctx.app.credentials.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            durable.theme, "seed",
+            "a save must not advance the durable file before the in-memory publish"
+        );
+
+        drop(held);
+        for thread in threads {
+            thread
+                .join()
+                .expect("save thread panicked")
+                .expect("save succeeded");
+        }
+
+        let memory = ctx.app.settings.lock().unwrap().clone();
+        let durable = crate::settings::load_secure_from_path(
+            &ctx.settings_path(),
+            ctx.app.credentials.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&memory).unwrap(),
+            serde_json::to_value(&durable).unwrap(),
+            "memory must end equal to the durable file (the last writer)"
         );
     }
 

@@ -1,4 +1,4 @@
-import { Bot, Calendar, ExternalLink, Loader2 } from "lucide-react";
+import { AlertTriangle, Bot, Calendar, ExternalLink, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState, type JSX } from "react";
 import { fmtDateTime } from "../lib/format";
 import type { AiReadinessStatus } from "../lib/settingsRequests";
@@ -10,6 +10,9 @@ import { InlineState } from "./workbench/InlineState";
 import { Button } from "./ui";
 import { errorMessage } from "../lib/commandError";
 import { newId } from "../lib/ids";
+
+/** Start of the warning `cve_detail` writes when the KEV catalog could not be checked. */
+const KEV_UNAVAILABLE = "Known-exploited (KEV) signal unavailable:";
 
 export function CveDossier({
   detail,
@@ -89,6 +92,12 @@ export function CveDossier({
 
   const { item } = detail;
 
+  // A source that could not be checked must not reach the assistant as
+  // "not in KEV": absence is only stated for a source that answered.
+  const kevAnswered =
+    item.knownExploited ||
+    !detail.enrichmentWarnings.some((warning) => warning.startsWith(KEV_UNAVAILABLE));
+
   const discussCve = () => {
     openAssistant({
       id: newId(),
@@ -100,12 +109,17 @@ export function CveDossier({
         `Exploitation: ${
           item.knownExploited
             ? `In CISA KEV — exploited in the wild${item.ransomware ? " (ransomware campaigns)" : ""}`
-            : "Not in CISA KEV"
+            : kevAnswered
+              ? "Not in CISA KEV"
+              : "CISA KEV not evaluated"
         }${item.epss !== null ? `; EPSS ${(item.epss * 100).toFixed(1)}%` : ""}`,
         `Description:\n${item.description}`,
         `Affected products:\n${item.affectedProducts.length ? item.affectedProducts.join("\n") : "None provided"}`,
         `CWEs:\n${item.cwes.length ? item.cwes.join("\n") : "None provided"}`,
         `Source references:\n${item.references.length ? item.references.join("\n") : "None provided"}`,
+        ...(detail.enrichmentWarnings.length > 0
+          ? [`Exploitation signals not evaluated:\n${detail.enrichmentWarnings.join("\n")}`]
+          : []),
       ].join("\n\n"),
       projectPath: null,
     });
@@ -162,6 +176,28 @@ export function CveDossier({
             Discuss in Assistant
           </Button>
         </div>
+        {detail.enrichmentWarnings.length > 0 && (
+          <div
+            role="status"
+            className="mt-3 flex items-start gap-2 rounded-md border border-warning-border bg-warning-subtle px-3 py-2 text-[12px] leading-relaxed text-text-secondary"
+          >
+            <AlertTriangle size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-warning" />
+            <div>
+              <p className="font-medium text-text-primary">
+                Exploitation signals not evaluated
+              </p>
+              <p className="mt-0.5">
+                These sources could not be checked, so a missing signal is
+                unknown rather than absent.
+              </p>
+              <ul className="mt-1 list-disc space-y-1 pl-4">
+                {detail.enrichmentWarnings.map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
         <p className="mt-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-text-muted">
           Overview
         </p>

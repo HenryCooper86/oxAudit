@@ -1,7 +1,13 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { SourceTargetPanel } from "./SourceTargetPanel";
-import { createSourceScanOptions } from "../../lib/sourceScanOptions";
+import {
+  createSourceScanOptions,
+  editSourceScanOption,
+  MAX_FILE_SIZE_KB_DEFAULT,
+  resolveSourceScanOptionsUnavailable,
+} from "../../lib/sourceScanOptions";
+import { projectContext } from "../../../tests/fixtures/projectHome";
 const dropped = vi.hoisted(() => ({ select: null as ((path: string) => void) | null }));
 vi.mock("./useProjectDrop", () => ({ useProjectDrop: (select: (path: string) => void) => { dropped.select = select; return { dropping: false }; } }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -37,4 +43,22 @@ test("selecting a recent source target only changes the path", () => {
   fireEvent.click(screen.getByRole("button", { name: /recent.*Counts unknown/i }));
   expect(onPathChange).toHaveBeenCalledWith("/recent");
   expect(onRun).not.toHaveBeenCalled();
+});
+
+test("a fractional max file size disables Run and clearing resets it to the default", () => {
+  const onOptionChange = vi.fn();
+  const options = editSourceScanOption(
+    resolveSourceScanOptionsUnavailable(createSourceScanOptions(null)),
+    "maxFileSizeKb",
+    1.5,
+  );
+  render(<SourceTargetPanel path="/repo" project={projectContext("/repo")} options={options} running={false} cancelling={false} dropping={false} progress={null} rulePackFiles="" onRulePackFilesChange={vi.fn()} onPathChange={vi.fn()} onOptionChange={onOptionChange} onRun={vi.fn()} onCancel={vi.fn()} recentProjects={[]} />);
+
+  // A non-integer cannot be deserialized into the backend's u64 field, so the
+  // scan is refused with a stated reason rather than failing during IPC.
+  expect(screen.getByRole("button", { name: /run scan/i })).toBeDisabled();
+  expect(screen.getByText(/whole number between 1 and 10240/)).toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText(/max file size/i), { target: { value: "" } });
+  expect(onOptionChange).toHaveBeenCalledWith("maxFileSizeKb", MAX_FILE_SIZE_KB_DEFAULT);
 });

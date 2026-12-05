@@ -211,10 +211,21 @@ pub fn load_expectations(root: &Path) -> Result<Vec<ExpectedCase>, ExternalError
                 fields[3]
             ))
         })?;
+        let vulnerable = match fields[2].to_ascii_lowercase().as_str() {
+            "true" => true,
+            "false" => false,
+            other => {
+                return Err(ExternalError::Malformed(format!(
+                    "{}:{}: {other:?} is not a true/false label",
+                    csv.display(),
+                    index + 1
+                )))
+            }
+        };
         cases.push(ExpectedCase {
             name: fields[0].to_string(),
             category: fields[1].to_string(),
-            vulnerable: fields[2].eq_ignore_ascii_case("true"),
+            vulnerable,
             cwe,
         });
     }
@@ -441,5 +452,33 @@ mod tests {
         let dir = tempfile::tempdir().expect("empty directory");
         let error = load_expectations(dir.path()).expect_err("no corpus");
         assert!(error.to_string().contains("fetch-external-benchmark"));
+    }
+
+    #[test]
+    fn a_corrupted_truth_label_is_malformed_not_a_safe_case() {
+        let dir = tempfile::tempdir().expect("corpus dir");
+        let csv = dir.path().join("expectedresults-1.2.csv");
+        // Anything but true or false used to score as a safe case, so a
+        // corrupted label turned real findings into false positives.
+        std::fs::write(
+            &csv,
+            "# suite version 1.2\nBenchmarkTest00001,cmdi,tru,78\n",
+        )
+        .expect("write expectations");
+        let error = load_expectations(dir.path()).expect_err("corrupted label");
+        assert!(
+            error.to_string().contains("not a true/false label"),
+            "{error}"
+        );
+
+        for (label, expected) in [("True", true), ("FALSE", false)] {
+            std::fs::write(
+                &csv,
+                format!("# suite version 1.2\nBenchmarkTest00001,cmdi,{label},78\n"),
+            )
+            .expect("write expectations");
+            let cases = load_expectations(dir.path()).expect("valid label");
+            assert_eq!(cases[0].vulnerable, expected, "{label}");
+        }
     }
 }

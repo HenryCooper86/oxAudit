@@ -198,20 +198,17 @@ pub fn osv_go_version(raw: &str) -> Option<String> {
     }
 }
 
-pub fn parse(content: &str, lockfile: &str) -> Result<Vec<Dependency>, String> {
-    parse_inventory(content, lockfile).map(|(dependencies, _)| dependencies)
-}
-
 /// The note for a go.mod whose only Go version is the `go` line.
 const GO_LINE_ONLY_NOTE: &str = "Go standard-library advisories need a toolchain directive in go.mod, or a scan of the built binary";
 
 /// The warning on the synthetic `stdlib` and `toolchain` packages.
 const TOOLCHAIN_WARNING: &str = "Go standard-library version comes from the go.mod toolchain directive; the Go that actually builds this module can be newer";
 
-/// [`parse`], plus inventory notes. A `toolchain goX.Y.Z` directive adds the
-/// `stdlib` and `toolchain` packages at that version. The `go` line alone
-/// adds nothing: it is a minimum language version, real builds almost always
-/// use a newer Go, and matching it would report long-fixed advisories.
+/// The go.mod requirements, plus inventory notes. A `toolchain goX.Y.Z`
+/// directive adds the `stdlib` and `toolchain` packages at that version. The
+/// `go` line alone adds nothing: it is a minimum language version, real
+/// builds almost always use a newer Go, and matching it would report
+/// long-fixed advisories.
 pub fn parse_inventory(
     content: &str,
     lockfile: &str,

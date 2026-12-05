@@ -201,8 +201,8 @@ describe("project commands", () => {
     expect(describeProjectState(project({ openFindings: 4, high: 1 }))).toBe("1 high of 4");
   });
 
-  test("a project with nothing open says so rather than showing a zero", () => {
-    expect(describeProjectState(project())).toBe("clear");
+  test("zero open findings report a neutral count, never a clear claim", () => {
+    expect(describeProjectState(project())).toBe("0 open");
   });
 
   test("open findings with no severity breakdown still report a count", () => {

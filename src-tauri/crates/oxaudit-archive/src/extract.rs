@@ -70,7 +70,6 @@ impl Default for ExtractBudget {
         }
     }
 }
-
 /// What one extraction actually did, for the notes a scan reports.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExtractStats {
@@ -89,15 +88,41 @@ pub struct ExtractStats {
     /// Set when a budget stopped extraction early. Members already pulled
     /// out remain valid; absence beyond the stop is not evidence of anything.
     pub stopped: Option<String>,
+    /// Container-layer whiteouts, in archive order. Never content, but an
+    /// image scan needs them to know what a later layer removed.
+    pub whiteouts: Vec<Whiteout>,
+    /// Entries that occupy a path without ever being visited: empty files,
+    /// links and devices, under the member paths they would have carried.
+    /// Nothing to scan, but in an image layer they still hide a lower
+    /// layer's copy of that path.
+    pub occupied: Vec<String>,
+    /// Set when [`Self::whiteouts`] and [`Self::occupied`] stopped being
+    /// recorded at [`MAX_LAYER_RECORDS`]: a merged view of the layers rebuilt
+    /// from them is partial.
+    pub layer_records_capped: bool,
+}
+
+/// A container-layer deletion marker, as a layer tar records it: `.wh.<name>`
+/// entries, the spelling AUFS defined and the one an overlayfs whiteout is
+/// written with too. The path is what the marker acts on, in the virtual
+/// member form the layer's content uses (`image.tar!/layer.tar!/bin/busybox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whiteout {
+    /// `.wh.<name>`: the file is gone — or the directory, with everything under it.
+    Delete(String),
+    /// `.wh..wh..opq`: everything lower layers put under the directory is hidden.
+    Opaque(String),
 }
 
 impl ExtractStats {
-    /// One user-facing line, or `None` when neither extraction nor skipped content needs reporting.
+    /// One user-facing line, or `None` when neither extraction nor skipped
+    /// content needs reporting.
     pub fn note(&self, container: &str) -> Option<String> {
         if self.entries == 0
             && self.skipped_oversized == 0
             && self.skipped_unreadable == 0
             && self.stopped.is_none()
+            && !self.layer_records_capped
         {
             return None;
         }
@@ -119,15 +144,32 @@ impl ExtractStats {
         }
         if self.skipped_markers > 0 {
             note.push_str(&format!(
-                ", skipped {} markers (directories, links, whiteouts)",
+                ", skipped {} markers (directories, links, devices)",
                 self.skipped_markers
             ));
         }
         if let Some(reason) = &self.stopped {
             note.push_str(&format!(", stopped early: {reason}"));
         }
+        if self.layer_records_capped {
+            note.push_str(&format!(
+                ", stopped recording whiteouts and unscanned entries at {MAX_LAYER_RECORDS}"
+            ));
+        }
         Some(note)
     }
+}
+
+/// Most whiteout and occupancy records one extraction keeps. Each costs a
+/// path and belongs to an entry that is never visited, so the member budget
+/// does not bound them: a tar of millions of empty files must not be able to
+/// trade its framing for memory.
+const MAX_LAYER_RECORDS: usize = 20_000;
+
+/// What an entry that is never visited as content leaves behind.
+enum LayerRecord {
+    Whiteout(Whiteout),
+    Occupied(String),
 }
 
 /// One extracted member: its path inside the container (POSIX-style, `/`
@@ -342,6 +384,17 @@ impl<'a> Extraction<'a> {
         }
     }
 
+    fn record(&mut self, record: LayerRecord) {
+        if self.stats.whiteouts.len() + self.stats.occupied.len() >= MAX_LAYER_RECORDS {
+            self.stats.layer_records_capped = true;
+            return;
+        }
+        match record {
+            LayerRecord::Whiteout(whiteout) => self.stats.whiteouts.push(whiteout),
+            LayerRecord::Occupied(path) => self.stats.occupied.push(path),
+        }
+    }
+
     fn observe_buffer(&mut self, bytes: usize) {
         self.stats.peak_retained_bytes = self
             .stats
@@ -449,6 +502,12 @@ fn dispatch_decompressed(
     total: &mut u64,
     out: &mut Extraction<'_>,
 ) {
+    if plain.is_empty() {
+        // Nothing was compressed, so the entry is an empty file under the
+        // name the archive gave it.
+        out.record(LayerRecord::Occupied(name.to_owned()));
+        return;
+    }
     if archive_kind(&plain[..plain.len().min(512)]).is_some() {
         let plain_name = strip_archive_suffix(name);
         let retained = plain.capacity();
@@ -1046,29 +1105,37 @@ fn extract_tar_reader(
             out.stats.skipped_unreadable += 1;
             continue;
         };
-        let header = entry.header();
-        let entry_type = header.entry_type();
-        if !entry_type.is_file() {
-            out.stats.skipped_markers += 1;
-            continue;
-        }
-        if budget_stop(budget, total, out) {
-            return;
-        }
-        if entry.size() > budget.max_entry_bytes {
-            out.stats.skipped_oversized += 1;
-            continue;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_file() {
+            if budget_stop(budget, total, out) {
+                return;
+            }
+            if entry.size() > budget.max_entry_bytes {
+                out.stats.skipped_oversized += 1;
+                continue;
+            }
         }
         let Ok(path) = entry.path() else {
             continue;
         };
-        let member = match member_path(&path.to_string_lossy()) {
-            Some(member) => member,
-            None => {
-                out.stats.skipped_markers += 1;
-                continue;
-            }
+        let name = path.to_string_lossy().into_owned();
+        if let Some(whiteout) = layer_whiteout(container, &name) {
+            out.record(LayerRecord::Whiteout(whiteout));
+            continue;
+        }
+        let Some(member) = member_path(&name) else {
+            out.stats.skipped_markers += 1;
+            continue;
         };
+        if !entry_type.is_file() {
+            out.stats.skipped_markers += 1;
+            // A directory merges with the lower layers' copy of itself;
+            // every other kind of entry takes its path over.
+            if entry_type != tar::EntryType::Directory {
+                out.record(LayerRecord::Occupied(format!("{container}!/{member}")));
+            }
+            continue;
+        }
         let expected = entry.size();
         read_member_sized(
             container,
@@ -1092,6 +1159,7 @@ fn extract_zip(
     out: &mut Extraction<'_>,
 ) {
     let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        out.stats.skipped_unreadable += 1;
         return;
     };
     for index in 0..archive.len() {
@@ -1355,7 +1423,13 @@ fn read_member_bytes(
         return;
     }
     *total += length;
-    let leaf = !bytes.is_empty() && archive_kind(&bytes[..bytes.len().min(512)]).is_none();
+    if bytes.is_empty() {
+        // Nothing to scan, but the file is there: an image layer's empty
+        // package database still replaces a lower layer's full one.
+        out.record(LayerRecord::Occupied(format!("{container}!/{member}")));
+        return;
+    }
+    let leaf = archive_kind(&bytes[..bytes.len().min(512)]).is_none();
     let retained = match &bytes {
         Cow::Owned(buffer) => buffer.capacity(),
         Cow::Borrowed(_) if leaf => bytes.len(),
@@ -1376,17 +1450,15 @@ fn read_member_bytes(
         }
     } else {
         // A nested container expands in place; its own members carry the
-        // combined path. An empty member is dropped — nothing to scan.
-        if !bytes.is_empty() {
-            extract_into(
-                &format!("{container}!/{member}"),
-                &bytes,
-                depth + 1,
-                budget,
-                total,
-                out,
-            );
-        }
+        // combined path.
+        extract_into(
+            &format!("{container}!/{member}"),
+            &bytes,
+            depth + 1,
+            budget,
+            total,
+            out,
+        );
     }
     out.release(retained);
 }
@@ -1418,29 +1490,57 @@ fn budget_stop(budget: &ExtractBudget, total: &mut u64, out: &mut Extraction<'_>
     false
 }
 
-/// Normalize a member path: no leading `/`, no `.` or `..` components, no
-/// empty components. Paths are display-only (nothing is written to disk), but
-/// a clean form keeps virtual paths readable and unambiguous.
-fn member_path(raw: &str) -> Option<String> {
+/// The path components of a member: no leading `/`, no `.` or `..`
+/// components, no empty components. `None` when nothing is left, or when the
+/// path tries to traverse upwards. Paths are display-only (nothing is written
+/// to disk), but a clean form keeps virtual paths readable and unambiguous.
+fn member_components(raw: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     for component in raw.split(['/', '\\']) {
         match component {
             "" | "." => continue,
             ".." => return None,
-            component => parts.push(component),
+            component => parts.push(component.to_string()),
         }
     }
-    // Container-layer whiteouts (`AUFS`-style `.wh.` markers) describe
-    // deletions, not content.
-    if let Some(last) = parts.last() {
-        if last.starts_with(".wh.") || *last == ".wh" {
-            return None;
-        }
-    }
-    if parts.is_empty() {
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The name a member is visited under, or `None` when it is not content: a
+/// traversal, or a container-layer whiteout (`AUFS`-style `.wh.` marker),
+/// which describes a deletion.
+fn member_path(raw: &str) -> Option<String> {
+    let parts = member_components(raw)?;
+    if is_whiteout_name(parts.last().expect("at least one component")) {
         return None;
     }
     Some(parts.join("/"))
+}
+
+fn is_whiteout_name(name: &str) -> bool {
+    name.starts_with(".wh.") || name == ".wh"
+}
+
+/// The deletion a `.wh.` marker records, with the path it acts on. Any entry
+/// type may carry one: AUFS writes whiteouts as empty files and overlayfs as
+/// character devices, under the same names.
+fn layer_whiteout(container: &str, raw: &str) -> Option<Whiteout> {
+    let parts = member_components(raw)?;
+    let (marker, directory) = parts.split_last()?;
+    let target = marker.strip_prefix(".wh.")?;
+    if target.is_empty() {
+        return None;
+    }
+    let mut path: Vec<&str> = directory.iter().map(String::as_str).collect();
+    // The opaque marker sits in the directory it empties; every other
+    // marker names a sibling it removes.
+    let whiteout = if target == ".wh..opq" {
+        Whiteout::Opaque(format!("{container}!/{path}", path = path.join("/")))
+    } else {
+        path.push(target);
+        Whiteout::Delete(format!("{container}!/{path}", path = path.join("/")))
+    };
+    Some(whiteout)
 }
 
 /// A reader that decompresses a gzip, bzip2, xz or zstd stream (told apart
@@ -1934,7 +2034,170 @@ mod tests {
         // The whiteout marker is a deletion record, not content — even though
         // it is a regular file carrying a recognizable binary.
         assert_eq!(paths(&extracted), Vec::<&str>::new());
-        assert_eq!(extracted.stats.skipped_markers, 3);
+        assert_eq!(extracted.stats.skipped_markers, 2);
+        assert_eq!(
+            extracted.stats.whiteouts,
+            vec![Whiteout::Delete("layer.tar!/bin/realfile".into())]
+        );
+    }
+
+    #[test]
+    fn whiteouts_are_recorded_as_the_deletions_they_stand_for() {
+        let tar = tar_with(&[
+            ("bin/.wh.busybox", Vec::new()),
+            ("etc/.wh..wh..opq", Vec::new()),
+            (".wh..wh..opq", Vec::new()),
+            ("usr/.wh.", Vec::new()),
+        ]);
+        let extracted = extract("image.tar!/layer.tar", &tar, &budget());
+        assert_eq!(paths(&extracted), Vec::<&str>::new());
+        assert_eq!(
+            extracted.stats.whiteouts,
+            vec![
+                Whiteout::Delete("image.tar!/layer.tar!/bin/busybox".into()),
+                Whiteout::Opaque("image.tar!/layer.tar!/etc".into()),
+                Whiteout::Opaque("image.tar!/layer.tar!/".into()),
+            ]
+        );
+        // A bare `.wh.` names nothing and is only a marker.
+        assert_eq!(extracted.stats.skipped_markers, 1);
+    }
+
+    #[test]
+    fn an_overlayfs_whiteout_is_a_character_device_under_the_same_name() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Char);
+        let _ = header.set_device_major(0);
+        let _ = header.set_device_minor(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "bin/.wh.busybox", std::io::empty())
+            .expect("overlay whiteout");
+        let tar = builder.into_inner().expect("tar bytes");
+        let extracted = extract("layer.tar", &tar, &budget());
+        assert_eq!(
+            extracted.stats.whiteouts,
+            vec![Whiteout::Delete("layer.tar!/bin/busybox".into())]
+        );
+    }
+
+    #[test]
+    fn empty_files_links_and_devices_occupy_their_paths_without_being_content() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, kind: tar::EntryType| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_entry_type(kind);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, std::io::empty())
+                .expect("entry");
+        };
+        add("var/lib/dpkg/status", tar::EntryType::Regular);
+        add("bin/", tar::EntryType::Directory);
+        add("bin/sh", tar::EntryType::Symlink);
+        add("bin/dd", tar::EntryType::Link);
+        add("dev/zero", tar::EntryType::Char);
+        let tar = builder.into_inner().expect("tar bytes");
+        let extracted = extract("layer.tar", &tar, &budget());
+        assert_eq!(paths(&extracted), Vec::<&str>::new());
+        assert_eq!(
+            extracted.stats.occupied,
+            vec![
+                "layer.tar!/var/lib/dpkg/status",
+                "layer.tar!/bin/sh",
+                "layer.tar!/bin/dd",
+                "layer.tar!/dev/zero",
+            ]
+        );
+    }
+
+    #[test]
+    fn layer_records_are_bounded() {
+        let members: Vec<(String, Vec<u8>)> = (0..MAX_LAYER_RECORDS + 5)
+            .map(|index| (format!("empty/{index}"), Vec::new()))
+            .collect();
+        let refs: Vec<(&str, Vec<u8>)> = members
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        let tar = tar_with(&refs);
+        let extracted = extract("layer.tar", &tar, &budget());
+        assert_eq!(extracted.stats.occupied.len(), MAX_LAYER_RECORDS);
+        assert!(extracted.stats.layer_records_capped);
+        assert!(extracted
+            .stats
+            .note("layer.tar")
+            .unwrap()
+            .contains("stopped recording"));
+    }
+
+    #[test]
+    fn a_record_inside_a_nested_layer_names_that_layer() {
+        let layer = tar_with(&[
+            ("bin/.wh.busybox", Vec::new()),
+            ("etc/.wh..wh..opq", Vec::new()),
+            ("var/lib/dpkg/status", Vec::new()),
+        ]);
+        let image = tar_with(&[("top/layer.tar", layer.clone())]);
+        let extracted = extract("image.tar", &image, &budget());
+        assert_eq!(
+            extracted.stats.whiteouts,
+            vec![
+                Whiteout::Delete("image.tar!/top/layer.tar!/bin/busybox".into()),
+                Whiteout::Opaque("image.tar!/top/layer.tar!/etc".into()),
+            ]
+        );
+        assert_eq!(
+            extracted.stats.occupied,
+            vec!["image.tar!/top/layer.tar!/var/lib/dpkg/status"]
+        );
+
+        let mut streamed = Vec::new();
+        let stats = extract_layer_visit(
+            "registry/app:1!layer-0000.tar",
+            &mut layer.as_slice(),
+            ArchiveKind::Tar,
+            &budget(),
+            &AtomicBool::new(false),
+            &mut |member| {
+                streamed.push(member.path);
+                true
+            },
+        );
+        assert!(streamed.is_empty());
+        assert_eq!(
+            stats.whiteouts,
+            vec![
+                Whiteout::Delete("registry/app:1!layer-0000.tar!/bin/busybox".into()),
+                Whiteout::Opaque("registry/app:1!layer-0000.tar!/etc".into()),
+            ]
+        );
+        assert_eq!(
+            stats.occupied,
+            vec!["registry/app:1!layer-0000.tar!/var/lib/dpkg/status"]
+        );
+    }
+
+    #[test]
+    fn an_empty_compressed_member_is_an_empty_file_under_its_own_name() {
+        let layer = tar_with(&[("etc/resolv.conf.gz", gzip(&[]))]);
+        let image = tar_with(&[("layer.tar", layer)]);
+        let extracted = extract("image.tar", &image, &budget());
+        assert_eq!(paths(&extracted), Vec::<&str>::new());
+        assert_eq!(
+            extracted.stats.occupied,
+            vec!["image.tar!/layer.tar!/etc/resolv.conf.gz"]
+        );
+    }
+
+    #[test]
+    fn a_zip_that_cannot_be_opened_is_an_unreadable_member() {
+        let stats = extract_visit("broken.zip", b"PK\x03\x04broken", &budget(), &mut |_| true);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.skipped_unreadable, 1);
     }
 
     #[test]
@@ -2280,11 +2543,10 @@ mod tests {
     fn the_note_names_the_container_and_its_limits() {
         let mut stats = ExtractStats {
             entries: 12,
-            peak_retained_bytes: 0,
             skipped_oversized: 1,
-            skipped_unreadable: 0,
             skipped_markers: 4,
             stopped: Some("nesting deeper than 3".into()),
+            ..ExtractStats::default()
         };
         let note = stats.note("fw.tar").expect("note");
         assert!(note.contains("fw.tar"), "{note}");

@@ -116,6 +116,65 @@ fn no_git_bad_refs_and_path_escapes_are_unavailable() {
     }
 }
 
+#[test]
+fn discovery_tells_no_repository_from_an_unusable_target_and_a_checkout_git_refuses() {
+    let temp = repository();
+    let root = temp.path().canonicalize().unwrap();
+    // The work-tree root, from the checkout and from any directory inside it.
+    assert_eq!(repo_root(temp.path()).unwrap(), root);
+    assert_eq!(repo_root(&root.join("src")).unwrap(), root);
+    // Git's own answer for a directory outside every checkout.
+    assert_eq!(
+        repo_root(tempfile::tempdir().unwrap().path()),
+        Err(DiscoveryError::NotRepository)
+    );
+    // A target that cannot be searched from at all.
+    for target in [root.join("missing"), root.join("src/app.js")] {
+        assert_eq!(
+            repo_root(&target),
+            Err(DiscoveryError::InvalidTarget),
+            "{}",
+            target.display()
+        );
+    }
+    // A repository without a work tree is git refusing, with its reason —
+    // not git saying that there is no repository.
+    let bare = tempfile::tempdir().unwrap();
+    git(bare.path(), &["init", "--bare"]);
+    let Err(DiscoveryError::GitUnavailable(reason)) = repo_root(bare.path()) else {
+        panic!("a bare repository has no work tree to report");
+    };
+    assert!(reason.contains("must be run in a work tree"), "{reason}");
+}
+
+#[test]
+fn context_inspection_reports_one_message_for_every_discovery_failure() {
+    let temp = repository();
+    let plain = tempfile::tempdir().unwrap();
+    let bare = tempfile::tempdir().unwrap();
+    git(bare.path(), &["init", "--bare"]);
+    for target in [
+        plain.path().to_path_buf(),
+        bare.path().to_path_buf(),
+        temp.path().join("missing"),
+    ] {
+        assert_eq!(
+            snapshot(&target).unwrap_err(),
+            UNAVAILABLE,
+            "{}",
+            target.display()
+        );
+        assert_eq!(
+            inspect(&target, "HEAD").unwrap_err(),
+            UNAVAILABLE,
+            "{}",
+            target.display()
+        );
+    }
+    assert!(inspect(temp.path(), "HEAD").is_ok());
+    assert!(snapshot(temp.path()).is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_escape_is_not_read_as_working_tree_content() {

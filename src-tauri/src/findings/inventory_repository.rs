@@ -138,6 +138,27 @@ fn validate(query: &ResultPageQuery) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Kinds whose completed runs hold a whole component inventory.
+const INVENTORY_RUN_KINDS: [&str; 5] = ["dependencies", "binary", "image", "firmware", "import"];
+
+/// Whether a run may be read as an inventory. A running or failed run has
+/// only the components it recorded so far and a source scan has none;
+/// neither may be read as an inventory, empty or otherwise.
+pub(crate) fn holds_inventory(run: &oxaudit_domain::Run) -> bool {
+    run.state == oxaudit_domain::RunState::Completed
+        && enum_name(&run.kind).is_ok_and(|kind| INVENTORY_RUN_KINDS.contains(&kind.as_str()))
+}
+
+/// The same rule, for the rows of `canonical_runs`.
+fn inventory_runs_sql() -> String {
+    let kinds = INVENTORY_RUN_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("state='completed' AND kind IN ({kinds})")
+}
+
 impl FindingsRepository {
     pub(crate) fn inventory_runs_page(
         &self,
@@ -148,16 +169,20 @@ impl FindingsRepository {
             return Err(CommandError::review_invalid());
         }
         let connection = self.connection.lock().map_err(persistence_error)?;
-        const FILTER: &str =
-            "state='completed' AND kind IN ('dependencies','binary','image','firmware','import')";
+        let filter = inventory_runs_sql();
         let total: usize = connection
             .query_row(
-                &format!("SELECT COUNT(*) FROM canonical_runs WHERE {FILTER}"),
+                &format!("SELECT COUNT(*) FROM canonical_runs WHERE {filter}"),
                 [],
                 |row| row.get::<_, i64>(0).map(|n| n as usize),
             )
             .map_err(persistence_error)?;
-        let mut statement = connection.prepare(&format!("SELECT payload_json FROM canonical_runs WHERE {FILTER} ORDER BY updated_at_ms DESC,id DESC LIMIT ?1 OFFSET ?2")).map_err(persistence_error)?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT payload_json FROM canonical_runs WHERE {filter} \
+                 ORDER BY updated_at_ms DESC,id DESC LIMIT ?1 OFFSET ?2"
+            ))
+            .map_err(persistence_error)?;
         let items = statement
             .query_map(params![query.limit, query.offset], |row| {
                 row.get::<_, String>(0)
@@ -182,9 +207,10 @@ impl FindingsRepository {
     ) -> Result<InventoryPage, CommandError> {
         validate(query)?;
         let connection = self.connection.lock().map_err(persistence_error)?;
+        let filter = inventory_runs_sql();
         let payload = connection
             .query_row(
-                "SELECT payload_json FROM canonical_runs WHERE id=?1",
+                &format!("SELECT payload_json FROM canonical_runs WHERE id=?1 AND {filter}"),
                 [run_id.as_str()],
                 |row| row.get::<_, String>(0),
             )

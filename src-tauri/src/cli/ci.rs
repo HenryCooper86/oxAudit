@@ -207,8 +207,9 @@ pub(super) fn advisory_cases(
         .collect()
 }
 
-/// One case per policy violation.
-pub(super) fn policy_cases(report: &ScaReport) -> Vec<Case> {
+/// One case per policy violation. `report_only` keeps deny violations visible
+/// without marking their cases failed, matching the command's exit contract.
+pub(super) fn policy_cases(report: &ScaReport, report_only: bool) -> Vec<Case> {
     report
         .violations
         .iter()
@@ -224,9 +225,12 @@ pub(super) fn policy_cases(report: &ScaReport) -> Vec<Case> {
                     (Some(waiver), _) => Outcome::Skipped {
                         message: format!("{message} — waived: {}", waiver.reason),
                     },
-                    (None, Action::Deny) => Outcome::Failed {
+                    (None, Action::Deny) if !report_only => Outcome::Failed {
                         message,
                         detail: String::new(),
+                    },
+                    (None, Action::Deny) => Outcome::Skipped {
+                        message: format!("{message} — reported, not gating (--report-only)"),
                     },
                     (None, _) => Outcome::Skipped {
                         message: format!("{message} — warning"),
@@ -294,11 +298,14 @@ fn quality_entry(
     })
 }
 
-/// Source findings as a GitLab Code Quality report.
+/// Source findings that still gate the build as a GitLab Code Quality report.
+/// Dismissed findings are left out, and fingerprints use the finding's stable
+/// identity rather than its per-run UUID.
 pub(super) fn code_quality_source(findings: &[Finding], prefix: &str) -> Value {
     Value::Array(
         findings
             .iter()
+            .filter(|finding| super::gates_the_build(finding))
             .map(|finding| {
                 quality_entry(
                     finding.title.clone(),
@@ -306,7 +313,7 @@ pub(super) fn code_quality_source(findings: &[Finding], prefix: &str) -> Value {
                     &finding.severity,
                     format!("{prefix}{}", finding.file_path),
                     finding.line,
-                    &["source", &finding.id],
+                    &["source", &finding.fingerprint],
                 )
             })
             .collect(),
@@ -728,6 +735,42 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("Upgrade to 4.17.21."));
+    }
+
+    #[test]
+    fn source_quality_fingerprints_ignore_run_ids_and_suppressed_findings_are_excluded() {
+        use crate::findings::domain::{ReviewOrigin, ReviewRecord, ReviewState};
+
+        let mut first = finding("high");
+        first.id = "run-specific-1".into();
+        first.fingerprint = "stable-fingerprint".into();
+        let mut second = first.clone();
+        second.id = "run-specific-2".into();
+        assert_eq!(
+            code_quality_source(&[first.clone()], "app/")[0]["fingerprint"],
+            code_quality_source(&[second], "app/")[0]["fingerprint"]
+        );
+
+        let mut suppressed = first;
+        suppressed.review = Some(ReviewRecord {
+            id: "review-1".into(),
+            project_id: "project".into(),
+            fingerprint_version: 1,
+            fingerprint: "stable-fingerprint".into(),
+            state: ReviewState::Suppressed,
+            reason: "reviewed".into(),
+            evidence: None,
+            entry_point: None,
+            data_flow: None,
+            gates: Vec::new(),
+            deciding_gate: None,
+            expires_at: None,
+            origin: ReviewOrigin::ProjectPolicy,
+            policy_hash: None,
+            updated_at: "2026-12-05T00:00:00Z".into(),
+            superseded_at: None,
+        });
+        assert_eq!(code_quality_source(&[suppressed], "app/"), json!([]));
     }
 
     #[test]

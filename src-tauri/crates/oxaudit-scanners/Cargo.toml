@@ -10,7 +10,6 @@ description = "Deterministic native scanners and declarative rule compilation fo
 
 [dependencies]
 hex = "0.4.3"
-oxaudit-application = { path = "../oxaudit-application" }
 oxaudit-domain = { path = "../oxaudit-domain" }
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }

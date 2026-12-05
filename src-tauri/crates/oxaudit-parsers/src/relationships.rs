@@ -63,25 +63,56 @@ fn string<'a>(value: &'a Value, field: &str, subject: &str) -> Result<Option<&'a
         )),
     }
 }
-fn workspace_declared(root: &Value, path: &str) -> bool {
-    root.get("workspaces")
-        .and_then(Value::as_array)
-        .is_some_and(|patterns| {
-            patterns.iter().any(|p| {
-                p.as_str().is_some_and(|pattern| {
-                    // Conservative common workspace syntax. Unsupported patterns are not evidence.
-                    if let Some((prefix, suffix)) = pattern.split_once('*') {
-                        !suffix.contains('*')
-                            && path
-                                .strip_prefix(prefix)
-                                .and_then(|p| p.strip_suffix(suffix))
-                                .is_some_and(|middle| !middle.is_empty() && !middle.contains('/'))
-                    } else {
-                        pattern == path
-                    }
-                })
-            })
-        })
+/// Where the code of a `packages` entry came from: `None` for a registry
+/// release, otherwise a source [`crate::models::is_queryable_dependency`]
+/// keeps out of the registry. npm records the location in `resolved` — the
+/// registry's tarball URL, or a file, link or workspace path, a git remote
+/// or a remote tarball — and a v1-shaped entry keeps its resolution in
+/// `version` instead.
+pub(crate) fn resolution_source(version: &str, resolved: Option<&str>) -> Option<&'static str> {
+    for text in [resolved, Some(version)].into_iter().flatten() {
+        if ["file:", "link:", "workspace:"]
+            .iter()
+            .any(|protocol| text.starts_with(protocol))
+        {
+            return Some("local");
+        }
+        if [
+            "git+",
+            "git:",
+            "git@",
+            "ssh:",
+            "github:",
+            "gitlab:",
+            "bitbucket:",
+        ]
+        .iter()
+        .any(|protocol| text.starts_with(protocol))
+        {
+            return Some("git");
+        }
+        if text.starts_with("http://") || text.starts_with("https://") {
+            let location = text.split(['#', '?']).next().unwrap_or("");
+            if location.ends_with(".git") {
+                return Some("git");
+            }
+            // Only the registry's own tarball location names a registry release.
+            if !location.contains("/-/") || !location.ends_with(".tgz") {
+                return Some("url");
+            }
+            return None;
+        }
+    }
+    None
+}
+/// The inventory warning every parser attaches to non-registry code, so a
+/// scan says out loud that it was inventoried but not asked about.
+fn source_warning(name: &str, version: &str, source: &str) -> String {
+    format!(
+        "{name} {version} is from a {source} source, not the npm registry; its declared \
+         version does not prove a registry release. Registry advisory lookup is skipped; \
+         review its source code."
+    )
 }
 fn link_target<'a>(packages: &'a Map<String, Value>, path: &'a str) -> Option<&'a str> {
     let mut current = path;
@@ -173,9 +204,9 @@ pub fn parse_packages(root: &Value) -> Result<Vec<Dependency>, String> {
                         .or_default()
                         .insert(name.into());
                 }
-                if workspace_declared(manifest, target) && !target.contains("node_modules/") {
-                    locals.insert(target.to_owned());
-                }
+                // A link always leads to project code: npm records workspace
+                // members and ordinary `file:` directories the same way.
+                locals.insert(target.to_owned());
             } else {
                 return Err(format!(
                     "invalid package-lock.json: unresolved, escaping or cyclic link: {path}"
@@ -190,7 +221,10 @@ pub fn parse_packages(root: &Value) -> Result<Vec<Dependency>, String> {
             continue;
         }
         let version = string(value, "version", &format!("package {path:?}"))?;
-        if version.is_none() && !locals.contains(path) {
+        // Registry code is only ever installed under a `node_modules/`
+        // directory: every other location is project code.
+        let local = locals.contains(path) || !path.contains("node_modules/");
+        if version.is_none() && !local {
             return Err(format!(
                 "invalid package-lock.json: package {path:?} has no version"
             ));
@@ -212,6 +246,12 @@ pub fn parse_packages(root: &Value) -> Result<Vec<Dependency>, String> {
             },
         };
         indices.insert(path.clone(), out.len());
+        let version = version.unwrap_or("");
+        let source = if local {
+            Some("local")
+        } else {
+            resolution_source(version, value.get("resolved").and_then(Value::as_str))
+        };
         // npm >=7 writes the resolved license beside the version; when it
         // is absent the license is simply unknown, never guessed.
         let license = value
@@ -223,15 +263,21 @@ pub fn parse_packages(root: &Value) -> Result<Vec<Dependency>, String> {
         out.push(Dependency {
             ecosystem: "npm".into(),
             name: name.into(),
-            version: version.unwrap_or("").into(),
+            version: version.into(),
             lockfile: String::new(),
             license,
             occurrence: DependencyOccurrence {
-                local_workspace: locals.contains(path),
+                // Code from anywhere but the registry merely shares a name and
+                // version with a registry release: inventoried, never queried.
+                source: source.map(str::to_owned),
+                local_workspace: source == Some("local"),
                 install_path: Some(path.clone()),
                 status: "unresolved".into(),
                 paths: Vec::new(),
-                warnings: Vec::new(),
+                warnings: source
+                    .map(|source| source_warning(name, version, source))
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             },
         });
@@ -242,8 +288,10 @@ pub fn parse_packages(root: &Value) -> Result<Vec<Dependency>, String> {
     ) {
         for dependency in &mut out {
             dependency.occurrence.status = "unavailable".into();
-            dependency.occurrence.warnings =
-                vec!["Relationship support requires npm package-lock v2/v3 metadata".into()];
+            dependency
+                .occurrence
+                .warnings
+                .push("Relationship support requires npm package-lock v2/v3 metadata".into());
         }
         return Ok(out);
     }
@@ -393,21 +441,22 @@ pub fn parse_packages(root: &Value) -> Result<Vec<Dependency>, String> {
             break;
         }
     }
+    let relationship_warning = (!warnings.is_empty()).then(|| {
+        warnings
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ")
+            .chars()
+            .take(1024)
+            .collect::<String>()
+    });
     for dependency in &mut out {
-        dependency.occurrence.warnings = if warnings.is_empty() {
-            Vec::new()
-        } else {
-            vec![warnings
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; ")
-                .chars()
-                .take(1024)
-                .collect()]
-        };
-        if !warnings.is_empty() && dependency.occurrence.status == "available" {
-            dependency.occurrence.status = "partial".into();
+        if let Some(message) = &relationship_warning {
+            dependency.occurrence.warnings.push(message.clone());
+            if dependency.occurrence.status == "available" {
+                dependency.occurrence.status = "partial".into();
+            }
         }
     }
     Ok(out)
@@ -431,6 +480,7 @@ mod tests {
                 assert_eq!(result[0].name, "@scope/a");
                 assert_eq!(result[0].version, declared_version.unwrap_or(""));
                 assert!(result[0].occurrence.local_workspace);
+                assert_eq!(result[0].occurrence.source.as_deref(), Some("local"));
                 assert_eq!(
                     result[0].occurrence.paths[0].chain[0].package_name,
                     "@scope/a"
@@ -538,5 +588,137 @@ mod tests {
         assert_eq!(marked.license.as_deref(), Some("MIT"));
         let silent = deps.iter().find(|d| d.name == "silent").unwrap();
         assert_eq!(silent.license, None, "absent stays unknown, never guessed");
+    }
+
+    #[test]
+    fn non_registry_resolutions_are_inventoried_but_never_queried() {
+        use crate::models::is_queryable_dependency;
+        const SHAPE: &str = "2fca6157fcca165438e0f9495cf0e5a4e6f71349";
+        for version in [2, 3] {
+            // npm records a `file:` directory the way it records a workspace
+            // member: a link whose target sits outside every `workspaces`
+            // pattern. An archive and a git checkout keep their resolution in
+            // `resolved` beside a version that only looks like a release.
+            let dependencies = parse_packages(&serde_json::json!({"lockfileVersion":version,"packages":{
+                "":{"dependencies":{
+                    "foo":"file:vendor/foo",
+                    "locdep":"file:vendor/locdep-1.0.0.tgz",
+                    "left-pad":format!("git+https://github.com/stevemao/left-pad.git#{SHAPE}"),
+                    "regular":"^1.2.3"}},
+                "node_modules/foo":{"link":true,"resolved":"vendor/foo"},
+                "vendor/foo":{"name":"foo","version":"1.0.0"},
+                "node_modules/locdep":{"version":"1.0.0","resolved":"file:vendor/locdep-1.0.0.tgz"},
+                "node_modules/left-pad":{"version":SHAPE,"resolved":format!("git+https://github.com/stevemao/left-pad.git#{SHAPE}")},
+                "node_modules/regular":{"version":"1.2.3","resolved":"https://registry.npmjs.org/regular/-/regular-1.2.3.tgz"}
+            }}))
+            .unwrap();
+            let dependency = |name: &str| {
+                dependencies
+                    .iter()
+                    .find(|d| d.name == name)
+                    .unwrap_or_else(|| panic!("{name} is inventoried"))
+            };
+            for (name, source, local, install_path) in [
+                ("foo", "local", true, "vendor/foo"),
+                ("locdep", "local", true, "node_modules/locdep"),
+                ("left-pad", "git", false, "node_modules/left-pad"),
+            ] {
+                let found = dependency(name);
+                assert_eq!(found.occurrence.source.as_deref(), Some(source), "{name}");
+                assert_eq!(found.occurrence.local_workspace, local, "{name}");
+                assert_eq!(found.occurrence.install_path.as_deref(), Some(install_path));
+                assert!(
+                    !is_queryable_dependency(found),
+                    "{name} must not be asked about as a registry release"
+                );
+                assert!(
+                    found
+                        .occurrence
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains(&format!(
+                            "{name} {} is from a {source} source",
+                            found.version
+                        ))),
+                    "{name}: {:?}",
+                    found.occurrence.warnings
+                );
+            }
+            // The link target is project code reached through the root's `file:` declaration.
+            assert_eq!(
+                dependency("foo").occurrence.paths[0].chain[0].declared,
+                "file:vendor/foo"
+            );
+            let regular = dependency("regular");
+            assert_eq!(regular.occurrence.source, None);
+            assert!(is_queryable_dependency(regular));
+            assert!(regular.occurrence.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn package_sources_follow_the_recorded_resolution() {
+        let source = |path: &str, entry: Value| {
+            let mut packages = serde_json::Map::new();
+            packages.insert("".into(), serde_json::json!({}));
+            packages.insert(path.into(), entry);
+            let dependencies =
+                parse_packages(&serde_json::json!({"lockfileVersion":3,"packages":packages}))
+                    .unwrap();
+            assert_eq!(dependencies.len(), 1, "{path}");
+            dependencies[0].occurrence.source.clone()
+        };
+        for (case, (entry, expected)) in [
+            // A registry release: the registry's own tarball location, or a
+            // dependency bundled inside one, which names no location.
+            (
+                serde_json::json!({"version":"1.0.0","resolved":"https://registry.npmjs.org/@scope/foo/-/foo-1.0.0.tgz"}),
+                None,
+            ),
+            (serde_json::json!({"version":"1.0.0","inBundle":true}), None),
+            // A remote tarball, a git remote and its `github:` shorthand.
+            (
+                serde_json::json!({"version":"1.0.0","resolved":"https://example.com/foo-1.0.0.tgz"}),
+                Some("url"),
+            ),
+            (
+                serde_json::json!({"version":"1.0.0","resolved":"https://example.com/foo.git#0123456789abcdef"}),
+                Some("git"),
+            ),
+            (
+                serde_json::json!({"version":"example/foo#0123456789abcdef","resolved":"github:example/foo#0123456789abcdef"}),
+                Some("git"),
+            ),
+            (
+                serde_json::json!({"version":"0123456789abcdef","resolved":"git+ssh://git@example/foo.git#0123456789abcdef"}),
+                Some("git"),
+            ),
+            (serde_json::json!({"version":"1.0.0","resolved":"workspace:*"}), Some("local")),
+            // A v1-shaped entry keeps its resolution in the version.
+            (serde_json::json!({"version":"file:vendor/foo"}), Some("local")),
+            (
+                serde_json::json!({"version":"git+https://example/foo.git#0123456789abcdef"}),
+                Some("git"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                source("node_modules/foo", entry).as_deref(),
+                expected,
+                "case {case}"
+            );
+        }
+        // Registry code is only ever installed under a `node_modules/`
+        // directory; every other location is project code.
+        assert_eq!(
+            source(
+                "packages/a",
+                serde_json::json!({"name":"a","version":"1.0.0"})
+            )
+            .as_deref(),
+            Some("local")
+        );
     }
 }

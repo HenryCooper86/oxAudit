@@ -70,7 +70,6 @@ pub(crate) async fn scan_history_secrets_engine(
             .service()
             .map_err(|error| error.to_string())?
             .repository(),
-        &state.http,
         path,
         validate_secrets.unwrap_or(false),
         &cancel,
@@ -116,7 +115,6 @@ fn save_projection(
 
 pub(crate) async fn scan_history_workflow(
     repository: &crate::findings::repository::FindingsRepository,
-    http: &reqwest::Client,
     path: String,
     validate_secrets: bool,
     cancel: &Arc<AtomicBool>,
@@ -160,7 +158,7 @@ pub(crate) async fn scan_history_workflow(
         let validation = if validate_secrets && !outcome.cancelled {
             managed.as_mut().expect("history run exists").transition(RunState::Enriching, epoch_millis()).map_err(|error| error.to_string())?;
             let raw = std::mem::take(&mut outcome.raw_secrets);
-            let future = crate::secrets_validation::validate_raw_secrets(&mut outcome.findings, raw, http);
+            let future = crate::secrets_validation::validate_raw_secrets(&mut outcome.findings, raw);
             tokio::select! {
                 biased;
                 _ = async { while !cancel.load(Ordering::SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(25)).await; } } => { outcome.cancelled = true; None },

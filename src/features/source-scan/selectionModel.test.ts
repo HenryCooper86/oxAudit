@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest";
 
 import {
+  BULK_REVIEW_BATCH_LIMIT,
   BULK_STATES,
   EMPTY_SELECTION,
   buildBulkRequests,
+  chunkBulkRequests,
   describeBulkAction,
   pruneToVisible,
   selectAll,
@@ -12,7 +14,7 @@ import {
   validateBulkDraft,
   type BulkDraft,
 } from "./selectionModel";
-import type { Finding } from "../../lib/types";
+import type { Finding, ReviewRequest } from "../../lib/types";
 
 function finding(fingerprint: string, overrides: Partial<Finding> = {}): Finding {
   return {
@@ -186,11 +188,81 @@ describe("buildBulkRequests", () => {
     expect(requests[0].expiresAt).toBeNull();
   });
 
+  test("resetting to candidate clears every dismissal-only field", () => {
+    const requests = buildBulkRequests(
+      "project-1",
+      visible,
+      selectAll(visible),
+      draft({ state: "candidate", reason: "should not be sent", expiresAt: "2027-01-01T00:00" }),
+    );
+    expect(requests).toHaveLength(4);
+    for (const request of requests) {
+      expect(request.state).toBe("candidate");
+      expect(request.reason).toBe("");
+      expect(request.expiresAt).toBeNull();
+      expect(request.evidence).toBeNull();
+      expect(request.entryPoint).toBeNull();
+      expect(request.dataFlow).toBeNull();
+      expect(request.gates).toEqual([]);
+      expect(request.decidingGate).toBeNull();
+    }
+  });
+
+  test("serializes the bulk expiry as an RFC 3339 instant", () => {
+    const requests = buildBulkRequests(
+      "project-1",
+      visible,
+      toggle(EMPTY_SELECTION, "a"),
+      draft({ expiresAt: "2027-01-01T00:00" }),
+    );
+    expect(requests[0].expiresAt).toBe(new Date(Date.parse("2027-01-01T00:00")).toISOString());
+  });
+
   test("records the decision as local rather than as project policy", () => {
     // Writing to the committed policy is a separate, deliberate act; a bulk
     // triage pass must not silently change what the repository asserts.
     const requests = buildBulkRequests("project-1", visible, selectAll(visible), draft());
     expect(requests.every((request) => request.origin === "local")).toBe(true);
+  });
+});
+
+describe("chunkBulkRequests", () => {
+  const request = (fingerprint: string): ReviewRequest => ({
+    projectId: "project-1",
+    fingerprintVersion: 1,
+    fingerprint,
+    category: "vulnerability",
+    state: "acceptedRisk",
+    reason: "Reviewed as a class.",
+    evidence: null,
+    entryPoint: null,
+    dataFlow: null,
+    gates: [],
+    decidingGate: null,
+    expiresAt: null,
+    origin: "local",
+  });
+
+  test("splits a large selection into backend-sized batches without dropping or reordering", () => {
+    const requests = Array.from(
+      { length: BULK_REVIEW_BATCH_LIMIT * 2 + 500 },
+      (_, index) => request(`fp-${index}`),
+    );
+    const batches = chunkBulkRequests(requests);
+    expect(batches).toHaveLength(3);
+    expect(batches.map((batch) => batch.length)).toEqual([
+      BULK_REVIEW_BATCH_LIMIT,
+      BULK_REVIEW_BATCH_LIMIT,
+      500,
+    ]);
+    expect(batches.flat().map((entry) => entry.fingerprint)).toEqual(
+      requests.map((entry) => entry.fingerprint),
+    );
+  });
+
+  test("a selection at the limit stays a single batch", () => {
+    const requests = Array.from({ length: BULK_REVIEW_BATCH_LIMIT }, (_, index) => request(`fp-${index}`));
+    expect(chunkBulkRequests(requests)).toHaveLength(1);
   });
 });
 

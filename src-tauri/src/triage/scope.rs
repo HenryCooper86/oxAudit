@@ -43,7 +43,7 @@ const VENDORED: [&str; 8] = [
     "external",
     "site-packages",
     "bower_components",
-    "Pods",
+    "pods",
 ];
 
 /// Directories that say a YAML file inside them describes deployed
@@ -143,17 +143,18 @@ fn segments(path: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Classify a path.
+/// Classify a path without a position signal: the shorthand the tests use.
+#[cfg(test)]
+pub(crate) fn classify(path: &str) -> ScopeDecision {
+    classify_at(path, false)
+}
+
+/// Classify a path, given what the scanner saw at the finding's position.
 ///
 /// Infrastructure is checked first and deliberately outranks every exclusion:
 /// an `nginx.conf` under `test/` is still a file whose contents describe who
 /// gets to be trusted, and a rule that hides it is a rule that hides real
 /// findings.
-pub fn classify(path: &str) -> ScopeDecision {
-    classify_at(path, false)
-}
-
-/// Classify a path, given what the scanner saw at the finding's position.
 ///
 /// `in_test_region` is true when the finding sits inside a construct the
 /// language marks as test-only — a Rust `#[cfg(test)]` module, a JUnit `@Test`
@@ -281,6 +282,19 @@ mod tests {
         );
         assert_eq!(
             classify("vendor/github.com/x/y/y.go").scope,
+            Scope::Vendored
+        );
+    }
+
+    #[test]
+    fn cocoapods_dependencies_are_vendored() {
+        // Segments are compared lowercased, so the entry has to be too.
+        assert_eq!(
+            classify("Pods/Alamofire/Source/Request.swift").scope,
+            Scope::Vendored
+        );
+        assert_eq!(
+            classify("Pods/Alamofire/Tests/RequestTests.swift").scope,
             Scope::Vendored
         );
     }
@@ -494,18 +508,6 @@ mod position_tests {
         let decision = classify_at("src/auth/login_test.go", true);
         assert_eq!(decision.scope, Scope::Test);
         assert_eq!(decision.reason, "test-name");
-    }
-
-    #[test]
-    fn classify_is_classify_at_without_the_signal() {
-        for path in [
-            "src/auth/login.rs",
-            "node_modules/x/index.js",
-            "docs/guide.md",
-            "deploy/nginx.conf",
-        ] {
-            assert_eq!(classify(path), classify_at(path, false));
-        }
     }
 }
 

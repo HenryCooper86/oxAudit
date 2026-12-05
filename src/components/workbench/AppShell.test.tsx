@@ -5,10 +5,7 @@ import { useMemo, useState } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "../../lib/api";
 import { useHeaderActions } from "../../lib/headerActions";
-import {
-  LEGACY_NAVIGATION_COLLAPSED_CACHE_KEY,
-  NAVIGATION_HIDDEN_CACHE_KEY,
-} from "../../lib/navigationPreference";
+import { NAVIGATION_HIDDEN_CACHE_KEY } from "../../lib/navigationPreference";
 import { useAppStore } from "../../lib/stores";
 import { useScanWorkStore } from "../../features/project-home/coordinator";
 import { AppShell } from "./AppShell";
@@ -18,6 +15,9 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/platform")>()),
   isMacDesktopHost: () => platform.macDesktop,
 }));
+
+/** The retired icon-rail key the old shell wrote; the new shell deliberately ignores it. */
+const LEGACY_NAVIGATION_COLLAPSED_CACHE_KEY = "oxaudit.navigationCollapsed.v1";
 
 beforeEach(() => {
   localStorage.clear();

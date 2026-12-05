@@ -208,10 +208,22 @@ export function detachScan(id: number): void {
 }
 export async function cancelActiveScan() {
   const active = useScanWorkStore.getState().active;
-  if (!active || active.cancelling) return;
+  // A terminal snapshot already published means the backend finished this work;
+  // flipping to `cancelling` now would discard the completed result that is
+  // about to land. Nothing to cancel.
+  if (!active || active.cancelling || active.terminalStatus) return;
   useScanWorkStore.setState({ active: { ...active, cancelling: true } });
   try {
-    await api.cancelScanWork(active.operationId);
+    const accepted = await api.cancelScanWork(active.operationId);
+    if (accepted === false) {
+      // The backend refused the cancel because the work already settled. Drop
+      // the pending-cancel flag and resync so the terminal result publishes
+      // instead of being thrown away as a cancelled run.
+      const current = useScanWorkStore.getState().active;
+      if (current?.id === active.id) useScanWorkStore.setState({ active: { ...current, cancelling: false } });
+      await refreshScanWork();
+      return;
+    }
     void refreshScanWork();
   } catch (error) {
     const current = useScanWorkStore.getState().active;

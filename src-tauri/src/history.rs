@@ -84,11 +84,7 @@ enum ScannedBlob {
     },
 }
 
-fn scan_blob(
-    message: Result<Option<HistoryBlob>, String>,
-    allowance: usize,
-    collect_raw_secrets: bool,
-) -> ScannedBlob {
+fn scan_blob(message: Result<Option<HistoryBlob>, String>, allowance: usize) -> ScannedBlob {
     let blob = match message {
         Ok(Some(blob)) => blob,
         Ok(None) => return ScannedBlob::Skipped,
@@ -101,12 +97,9 @@ fn scan_blob(
     ScannedBlob::Text {
         byte_count: text.len() as u64,
         content_sha256: hex::encode(sha2::Sha256::digest(text.as_bytes())),
-        result: crate::scanners::scan_text_for_secrets_with_raw(
-            &text,
-            &blob.path,
-            allowance,
-            collect_raw_secrets,
-        ),
+        // The raw values are always taken: they identify each credential
+        // when revisions are collapsed, whether or not a run validates them.
+        result: crate::scanners::scan_text_for_secrets_with_raw(&text, &blob.path, allowance, true),
         oid: blob.oid,
         path: blob.path,
     }
@@ -192,9 +185,11 @@ pub fn scan_history_secrets_cancellable(
     let deadline = Instant::now() + TIMEOUT;
 
     let (head_before, refs_before) = read_context(&target, deadline, cancel)?;
-    let mut outcome = scan_history_secrets_bounded(&target, deadline, collect_raw_secrets, cancel)?;
+    let (mut outcome, identities) =
+        scan_history_secrets_bounded(&target, deadline, collect_raw_secrets, cancel)?;
     let note = outcome.limit_note.take();
-    dedupe_revisions(&mut outcome.findings);
+    dedupe_revisions(&mut outcome.findings, &identities);
+    drop(identities);
     crate::findings::fingerprint::assign_fingerprints(&mut outcome.findings);
     let kept: HashSet<_> = outcome
         .findings
@@ -204,6 +199,11 @@ pub fn scan_history_secrets_cancellable(
     outcome
         .finding_blob_ids
         .retain(|id, _| kept.contains(id.as_str()));
+    // A validating run reports one raw secret per kept credential, not one
+    // per revision: the same key committed twice must be validated once.
+    outcome
+        .raw_secrets
+        .retain(|secret| kept.contains(secret.finding_id.as_str()));
     outcome.limit_note = note;
     let after = read_context(&target, deadline, cancel);
     let (head_after, refs_after, refs_complete_after, context_changed) = match after {
@@ -314,15 +314,44 @@ fn read_context(
 /// one leak, not several: the response is one rotation and one history purge.
 /// A different credential, or the same credential in a different file, stays
 /// distinct.
-fn dedupe_revisions(findings: &mut Vec<Finding>) {
-    let mut seen = HashSet::<(String, String, String)>::new();
+///
+/// Credentials are told apart by [`revision_identity`], never by the redacted
+/// text: two different keys of one rule in one file redact to the same
+/// string, and keying on that text reported the second as a revision of the
+/// first and dropped it.
+fn dedupe_revisions(findings: &mut Vec<Finding>, identities: &HashMap<String, [u8; 32]>) {
+    let mut seen = HashSet::<(String, String, [u8; 32])>::new();
     findings.retain(|finding| {
+        let identity = identities
+            .get(&finding.id)
+            .expect("every history finding names the credential it redacts");
         seen.insert((
             finding.rule_id.clone(),
             finding.file_path.clone(),
-            finding.match_text.clone(),
+            *identity,
         ))
     });
+}
+
+/// Identifies a credential across revisions without keeping it: SHA-256 over
+/// a random key that exists only in this process and the raw value. The same
+/// value gives the same identity for the whole scan, which is what lets one
+/// leak collapse into one finding; two different credentials never share one.
+/// The identity is used for that comparison and then dropped. It is never
+/// stored, serialized or logged.
+fn revision_identity(value: &str) -> [u8; 32] {
+    static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(first.as_bytes());
+        key[16..].copy_from_slice(second.as_bytes());
+        key
+    });
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    digest.update(*KEY);
+    digest.update(value.as_bytes());
+    digest.finalize().into()
 }
 
 fn scan_history_secrets_bounded(
@@ -330,7 +359,7 @@ fn scan_history_secrets_bounded(
     deadline: Instant,
     collect_raw_secrets: bool,
     cancel: &AtomicBool,
-) -> Result<HistoryScanOutcome, String> {
+) -> Result<(HistoryScanOutcome, HashMap<String, [u8; 32]>), String> {
     let candidates = enumerate_history_blobs(target, deadline, cancel)?;
     let mut truncated_note = candidates.truncation_note;
 
@@ -352,6 +381,7 @@ fn scan_history_secrets_bounded(
     let mut cancelled = false;
     let mut blobs = Vec::new();
     let mut finding_blob_ids = BTreeMap::new();
+    let mut identities = HashMap::<String, [u8; 32]>::new();
 
     // Blobs arrive in order from `cat-file`. They are taken a batch at a
     // time, scanned on every core, and then accounted for one by one in
@@ -402,9 +432,13 @@ fn scan_history_secrets_bounded(
         // each blob would be given singly; the exact allowance is applied
         // when the blob is accounted for below.
         let allowance = MAX_FINDINGS.saturating_sub(findings.len());
+        // Every finding's raw value is taken, not only a validating run's:
+        // it is what tells one credential from another when revisions are
+        // collapsed. A value that no validating run asked for is dropped as
+        // soon as that comparison has it.
         let scanned: Vec<ScannedBlob> = pending
             .into_par_iter()
-            .map(|message| scan_blob(message, allowance, collect_raw_secrets))
+            .map(|message| scan_blob(message, allowance))
             .collect();
         for blob in scanned {
             let (oid, path, byte_count, content_sha256, result) = match blob {
@@ -444,7 +478,14 @@ fn scan_history_secrets_bounded(
                         content_sha256,
                     });
                     findings.append(&mut found);
-                    raw_secrets.append(&mut raw);
+                    for secret in &raw {
+                        identities
+                            .insert(secret.finding_id.clone(), revision_identity(&secret.value));
+                    }
+                    // The values themselves stay only for a validating run.
+                    if collect_raw_secrets {
+                        raw_secrets.append(&mut raw);
+                    }
                     if findings.len() >= MAX_FINDINGS {
                         truncated_note.get_or_insert_with(|| {
                             format!("finding budget of {MAX_FINDINGS} reached")
@@ -473,18 +514,21 @@ fn scan_history_secrets_bounded(
         }
     }
 
-    Ok(HistoryScanOutcome {
-        findings,
-        blobs_scanned,
-        blobs_skipped,
-        truncated: truncated_note.is_some(),
-        limit_note: truncated_note,
-        raw_secrets,
-        cancelled,
-        blobs,
-        finding_blob_ids,
-        git_context: None,
-    })
+    Ok((
+        HistoryScanOutcome {
+            findings,
+            blobs_scanned,
+            blobs_skipped,
+            truncated: truncated_note.is_some(),
+            limit_note: truncated_note,
+            raw_secrets,
+            cancelled,
+            blobs,
+            finding_blob_ids,
+            git_context: None,
+        },
+        identities,
+    ))
 }
 
 struct Enumeration {
@@ -503,9 +547,20 @@ fn enumerate_history_blobs(
     cancel: &AtomicBool,
 ) -> Result<Enumeration, String> {
     let filter = format!("--filter=blob:limit={MAX_BLOB_BYTES}");
+    // Quoting is forced on. The parser below relies on Git C-quoting every
+    // name that is not straightforward UTF-8, and a repository's own
+    // `core.quotePath=false` would send those bytes raw instead, to be read
+    // as a path under replacement characters.
     let bytes = git_output(
         target,
-        &["rev-list", "--all", "--objects", &filter],
+        &[
+            "-c",
+            "core.quotePath=true",
+            "rev-list",
+            "--all",
+            "--objects",
+            &filter,
+        ],
         deadline,
         cancel,
     )?;
@@ -733,6 +788,9 @@ mod tests {
     // The AWS access-key rule has no entropy floor or keyword requirement, so
     // a synthetic key fires without fighting the placeholder filter.
     const LEAKED_KEY: &str = "AKIAZ9X8W7U6T5S4R3Q2";
+
+    // A second well-formed key of the same rule, distinct from the first.
+    const SECOND_KEY: &str = "AKIAZ9X8W7U6T5S4R3Q3";
 
     #[test]
     fn pre_cancelled_history_never_starts_git_work() {
@@ -1002,5 +1060,87 @@ mod tests {
         // The reported position comes from the first revision enumerated, so
         // the line is whichever blob git listed first — not asserted, because
         // it legitimately varies with traversal order.
+    }
+
+    #[test]
+    fn two_different_credentials_in_one_file_stay_two_findings() {
+        let temp = tempfile::tempdir().unwrap();
+        git(temp.path(), &["init", "-b", "main"]);
+        git(
+            temp.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(temp.path(), &["config", "user.name", "Test"]);
+        // Two keys of one rule in one file redact to the same text; only the
+        // credentials themselves tell the findings apart. Each needs its own
+        // rotation, so neither may be dropped as a revision of the other.
+        let keys = format!("first={LEAKED_KEY}\nsecond={SECOND_KEY}\n");
+        fs::write(temp.path().join("keys.env"), &keys).unwrap();
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "two keys"]);
+        // A later revision keeps both: still one finding per credential.
+        fs::write(temp.path().join("keys.env"), format!("# edited\n{keys}")).unwrap();
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "edit"]);
+        let outcome = scan_history_secrets_with_options(temp.path(), true).expect("history scan");
+        assert_eq!(
+            outcome.findings.len(),
+            2,
+            "{:?}",
+            outcome
+                .findings
+                .iter()
+                .map(|finding| &finding.line)
+                .collect::<Vec<_>>()
+        );
+        let mut validated = outcome
+            .raw_secrets
+            .iter()
+            .map(|secret| secret.value.as_str())
+            .collect::<Vec<_>>();
+        validated.sort();
+        let mut expected = vec![LEAKED_KEY, SECOND_KEY];
+        expected.sort();
+        assert_eq!(
+            validated, expected,
+            "each credential is validated in its own right"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_repository_that_disables_path_quoting_does_not_get_invented_paths() {
+        let temp = repository_with_leak();
+        // A repository-local setting that turns quoting off. Unless it is
+        // forced back on, the invalid bytes arrive raw and are read as a path
+        // under replacement characters.
+        git(temp.path(), &["config", "core.quotePath", "false"]);
+        let name = temp
+            .path()
+            .join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"keys-\xff.env"));
+        if let Err(error) = fs::write(&name, format!("key={LEAKED_KEY}\n")) {
+            // Filesystems such as APFS reject names that are not valid UTF-8
+            // (EILSEQ), so the raw-byte path this test pins cannot exist
+            // there; the Linux CI still exercises it for real.
+            if error.raw_os_error() == Some(92) {
+                return;
+            }
+            panic!("could not create the invalid-utf-8 fixture: {error}");
+        }
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "invalid utf-8 name"]);
+        let outcome = scan_history_secrets_with_options(temp.path(), false).expect("history scan");
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .all(|finding| finding.file_path == "src/deploy.sh"),
+            "{:?}",
+            outcome
+                .findings
+                .iter()
+                .map(|finding| &finding.file_path)
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -370,6 +370,10 @@ pub struct CveDetail {
     pub item: CveItem,
     pub raw: serde_json::Value,
     pub osv: Option<serde_json::Value>,
+    /// One line per exploitation-signal source (KEV, EPSS) that could not be
+    /// checked. Always present: empty means every source answered, so an
+    /// absent signal is known to be absent rather than merely unevaluated.
+    pub enrichment_warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

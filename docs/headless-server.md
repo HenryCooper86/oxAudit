@@ -21,7 +21,9 @@ cargo build --release --locked --features server \
 
 The first start generates an access token, prints it, and stores it
 (`data/server-token`, chmod 600) so restarts reuse it. Open the printed
-address in a browser and paste the token at the gate.
+address in a browser and paste the token at the gate. A stored token that
+other users can read is refused at startup, with the reason: it may have
+leaked, so delete it to generate a new one or restrict it with `chmod 600`.
 
 ### Container
 

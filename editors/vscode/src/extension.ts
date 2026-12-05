@@ -10,27 +10,11 @@ import * as vscode from 'vscode';
 import { execFile } from 'node:child_process';
 import { scanArguments, supportsCacheDir } from './cli';
 import { reportableFindings } from './findings';
+import { coverageIncomplete, describeCoverage, parseReport } from './report';
+import type { CliFinding } from './report';
 
 const INSTALL_URL = 'https://github.com/HenryCooper86/oxAudit#install';
 const DIAGNOSTIC_SOURCE = 'oxaudit';
-
-interface CliFinding {
-  filePath: string;
-  line: number;
-  column: number;
-  ruleId: string;
-  ruleName: string;
-  severity: string;
-  title: string;
-  description: string;
-  matchText: string;
-  review?: { state?: string } | null;
-}
-
-interface CliReport {
-  summary: unknown;
-  findings: CliFinding[];
-}
 
 let collection: vscode.DiagnosticCollection;
 let statusBar: vscode.StatusBarItem;
@@ -103,38 +87,6 @@ function toDiagnostic(finding: CliFinding): vscode.Diagnostic {
   diagnostic.source = DIAGNOSTIC_SOURCE;
   diagnostic.code = finding.ruleId;
   return diagnostic;
-}
-
-function isFinding(value: unknown): value is CliFinding {
-  if (!value || typeof value !== 'object') {
-    return false;
-  }
-  const f = value as Record<string, unknown>;
-  return (
-    typeof f.filePath === 'string' &&
-    typeof f.line === 'number' &&
-    typeof f.column === 'number' &&
-    typeof f.ruleId === 'string' &&
-    typeof f.severity === 'string' &&
-    typeof f.title === 'string'
-  );
-}
-
-function parseReport(stdout: string): CliReport {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    throw new Error('oxaudit-cli produced malformed output (expected JSON on stdout).');
-  }
-  if (!parsed || typeof parsed !== 'object' || !('findings' in parsed)) {
-    throw new Error('oxaudit-cli output is missing the "findings" array.');
-  }
-  const findings: unknown = parsed.findings;
-  if (!Array.isArray(findings) || !findings.every(isFinding)) {
-    throw new Error('oxaudit-cli output has an unexpected "findings" shape.');
-  }
-  return { summary: undefined, findings };
 }
 
 interface ScanResult {
@@ -235,10 +187,19 @@ async function scanWorkspace(): Promise<void> {
       collection.set(vscode.Uri.parse(key), diagnostics);
     }
 
-    statusBar.text = `$(shield) oxAudit: ${capped.length} findings`;
-    statusBar.tooltip = truncated
-      ? `oxAudit: showing the first ${capped.length} findings (capped by oxaudit.maxFindings). Click to re-scan.`
-      : 'oxAudit: click to re-scan';
+    // A count of findings alone reads as "this is all there is". A coverage
+    // warning — or a report that never stated what it skipped — changes the
+    // icon, and the tooltip says what was left out.
+    statusBar.text = `${
+      coverageIncomplete(report.coverage) ? '$(warning)' : '$(shield)'
+    } oxAudit: ${capped.length} findings`;
+    statusBar.tooltip = [
+      truncated
+        ? `oxAudit: showing the first ${capped.length} findings (capped by oxaudit.maxFindings).`
+        : `oxAudit: ${capped.length} findings.`,
+      ...describeCoverage(report.coverage),
+      'Click to re-scan.',
+    ].join('\n');
   } catch (error) {
     setIdleStatus();
     const message = error instanceof Error ? error.message : String(error);

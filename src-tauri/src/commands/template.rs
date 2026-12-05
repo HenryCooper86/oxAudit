@@ -662,6 +662,18 @@ mod engine {
                     "{not_evaluated_dropped} more not-evaluated rows were counted but not listed."
                 ));
             }
+            let skipped_total = executed.skipped.rows.len() as u64 + executed.skipped.dropped;
+            // A partial path scan that skipped some files is incomplete: the
+            // skipped files were never evaluated, so "no match over the
+            // rest" cannot be read as a clean statement about the whole
+            // target. (The nothing-evaluated branch above is separate.)
+            if skipped_total > 0 && executed.evaluated > 0 {
+                let message = format!(
+                    "{skipped_total} file(s) in the target were skipped and not scanned; the run is incomplete."
+                );
+                warn(&mut managed, "template_files_skipped", message.clone());
+                incomplete_reasons.push(message);
+            }
             let mut skipped = executed.skipped;
             if skipped.dropped > 0 {
                 notes.push(format!(
@@ -1065,6 +1077,38 @@ file:
         let req = h.adhoc(&[("version", VERSION)]);
         let result = h.scan(req).await.unwrap();
         assert_eq!(result.state, "incomplete");
+    }
+
+    #[tokio::test]
+    async fn a_partial_path_scan_with_skipped_files_is_incomplete() {
+        let h = Harness::new();
+        h.write("target/app.conf", "OXAUDIT-FIXTURE-MARKER");
+        h.write("target/big.conf", vec![b'x'; 1024 * 1024 + 1]);
+        let mut req = h.adhoc(&[("marker", WORD)]);
+        req.max_file_size_mb = Some(1);
+        let result = h.scan(req).await.unwrap();
+
+        assert_eq!(result.state, "incomplete");
+        assert_eq!(result.files_scanned, 1, "only app.conf was read");
+        assert_eq!(result.matches.len(), 1);
+        assert!(
+            result
+                .incomplete_reasons
+                .iter()
+                .any(|r| r.contains("were skipped and not scanned")),
+            "{:?}",
+            result.incomplete_reasons
+        );
+        assert_eq!(h.run_state(&result.run_id), RunState::Incomplete);
+        let run = h
+            .repository()
+            .canonical_load_run(&RunId::parse(result.run_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(run
+            .warnings
+            .iter()
+            .any(|w| w.code == "template_files_skipped"));
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ const detail: CveDetail = {
   },
   raw: {},
   osv: null,
+  enrichmentWarnings: [],
 };
 
 test("unsupported AI points to the desktop app, not the CLI", () => {
@@ -69,6 +70,7 @@ function makeDetail(item: Partial<CveItem> = {}, rest: Partial<Omit<CveDetail, "
     },
     raw: { id: item.id ?? "CVE-2024-3094" },
     osv: { id: item.id ?? "CVE-2024-3094" },
+    enrichmentWarnings: [],
     ...rest,
   };
 }
@@ -167,6 +169,44 @@ describe("CveDossier", () => {
     expect(handoff.content).toContain("In CISA KEV — exploited in the wild; EPSS 85.1%");
     expect(handoff.content).toContain("CVSS: 10.0");
     expect(handoff.content).toContain("https://www.openwall.com/lists/oss-security/2024/03/29/4");
+  });
+
+  test("a signal source that could not be checked is a notice, not a missing chip", () => {
+    renderDossier({
+      detail: makeDetail({ knownExploited: false, epss: null, epssPercentile: null }, {
+        enrichmentWarnings: [
+          "Known-exploited (KEV) signal unavailable: CISA KEV catalog returned 503 Service Unavailable",
+          "EPSS signal unavailable: EPSS lookup failed: connection refused",
+        ],
+      }),
+    });
+    const notice = screen.getByRole("status");
+    expect(notice).toHaveTextContent("Exploitation signals not evaluated");
+    expect(notice).toHaveTextContent("Known-exploited (KEV) signal unavailable");
+    expect(notice).toHaveTextContent("EPSS signal unavailable: EPSS lookup failed");
+    // The chips stay absent; the notice is what says why.
+    expect(screen.queryByTitle(/chance of exploitation/)).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/Known Exploited Vulnerabilities/)).not.toBeInTheDocument();
+  });
+
+  test("no notice is shown when every signal source was checked", () => {
+    renderDossier({ detail: makeDetail({ knownExploited: false, epss: null }) });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByText(/not evaluated/)).not.toBeInTheDocument();
+  });
+
+  test("Discuss in Assistant does not turn an unchecked source into 'not in KEV'", async () => {
+    const { user } = renderDossier({
+      detail: makeDetail({ knownExploited: false, epss: null, epssPercentile: null }, {
+        enrichmentWarnings: ["Known-exploited (KEV) signal unavailable: CISA KEV catalog returned 503 Service Unavailable"],
+      }),
+    });
+    await user.click(screen.getByRole("button", { name: "Discuss in Assistant" }));
+
+    const content = useAppStore.getState().assistantHandoff!.content;
+    expect(content).toContain("Exploitation: CISA KEV not evaluated");
+    expect(content).not.toContain("Not in CISA KEV");
+    expect(content).toContain("Known-exploited (KEV) signal unavailable: CISA KEV catalog returned 503 Service Unavailable");
   });
 
   test("Open NVD, references and Open OSV open the matching URLs", async () => {

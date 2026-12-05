@@ -32,7 +32,7 @@ export function DependencyHomeSummary({ run, revision, refreshing }: {
 
   return <section aria-label="Saved dependency summary" className="space-y-1">
     {refreshing ? <p role="status">Loading saved dependency summary…</p>
-      : !run ? <><p>No completed dependency scan is available.</p><p>Dependency findings: unknown.</p></>
+      : !run ? <><p>Dependency history not loaded.</p><p>Dependency findings: unknown.</p></>
       : settled?.data ? <div role="status">
         <p>{settled.data.total.toLocaleString()} vulnerabilities · {settled.data.critical.toLocaleString()} critical · {settled.data.high.toLocaleString()} high</p>
         <p>Advisory coverage: {settled.data.coverage} · {settled.data.packages.toLocaleString()} packages</p>

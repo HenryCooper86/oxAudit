@@ -6,7 +6,7 @@
 //! carrying its CVEs. This module does that inversion, and normalizes the parts
 //! that differ from our conventions — notably `paths`, which is a single
 //! comma-joined string rather than a list.
-
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -355,22 +355,37 @@ pub fn merge_results(results: Vec<BinaryScanResult>) -> BinaryScanResult {
                             None => existing.vulnerabilities.push(vulnerability),
                             Some(current) => {
                                 // Keep whichever scanner knew more.
-                                if current.score.is_none() {
-                                    current.score = vulnerability.score;
-                                }
                                 if current.fixed_in.is_none() {
                                     current.fixed_in = vulnerability.fixed_in.clone();
-                                }
-                                if current.cvss_vector.is_none() {
-                                    current.cvss_vector = vulnerability.cvss_vector.clone();
                                 }
                                 if current.epss_probability.is_none() {
                                     current.epss_probability = vulnerability.epss_probability;
                                 }
-                                if severity_rank(&vulnerability.severity)
-                                    > severity_rank(&current.severity)
+                                // A severity is a claim about a score and a vector,
+                                // so the three travel together. Taking the label from
+                                // one feed and the number from the other showed
+                                // `critical` beside a medium's 5.9; a feed that rates
+                                // without a CVSS entry gives a label and no number.
+                                match severity_rank(&vulnerability.severity)
+                                    .cmp(&severity_rank(&current.severity))
                                 {
-                                    current.severity = vulnerability.severity.clone();
+                                    Ordering::Greater => {
+                                        current.severity = vulnerability.severity.clone();
+                                        current.score = vulnerability.score;
+                                        current.cvss_version = vulnerability.cvss_version.clone();
+                                        current.cvss_vector = vulnerability.cvss_vector.clone();
+                                    }
+                                    Ordering::Equal => {
+                                        if current.score.is_none() {
+                                            current.score = vulnerability.score;
+                                            current.cvss_version =
+                                                vulnerability.cvss_version.clone();
+                                        }
+                                        if current.cvss_vector.is_none() {
+                                            current.cvss_vector = vulnerability.cvss_vector.clone();
+                                        }
+                                    }
+                                    Ordering::Less => {}
                                 }
                             }
                         }
@@ -805,6 +820,58 @@ mod tests {
         assert_eq!(merged.components[0].vulnerabilities[0].severity, "critical");
         assert_eq!(merged.summary.critical, 1);
         assert_eq!(merged.summary.medium, 0);
+    }
+
+    #[test]
+    fn severity_score_and_vector_always_come_from_the_same_feed() {
+        // The feeds disagree: NVD rates it medium on one vector, grype's feed
+        // critical on another. Borrowing the label from one and the number
+        // from the other put `critical` beside a medium's 5.9.
+        let mut nvd = component("curl", "8.7.1", CVE_BIN_TOOL, &[("CVE-1", "medium")]);
+        nvd.vulnerabilities[0].score = Some(5.9);
+        nvd.vulnerabilities[0].cvss_version = Some("3.1".into());
+        nvd.vulnerabilities[0].cvss_vector = Some("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N".into());
+        let mut grype = component("curl", "8.7.1", GRYPE, &[("CVE-1", "critical")]);
+        grype.vulnerabilities[0].score = Some(9.8);
+        grype.vulnerabilities[0].cvss_version = Some("4.0".into());
+        grype.vulnerabilities[0].cvss_vector = Some("CVSS:4.0/AV:N".into());
+
+        // Either scan order: the more severe feed brings its own numbers.
+        for grype_first in [false, true] {
+            let merged = if grype_first {
+                merge_results(vec![
+                    result(GRYPE, vec![grype.clone()]),
+                    result(CVE_BIN_TOOL, vec![nvd.clone()]),
+                ])
+            } else {
+                merge_results(vec![
+                    result(CVE_BIN_TOOL, vec![nvd.clone()]),
+                    result(GRYPE, vec![grype.clone()]),
+                ])
+            };
+            let cve = &merged.components[0].vulnerabilities[0];
+            assert_eq!(cve.severity, "critical");
+            assert_eq!(cve.score, Some(9.8), "grype first: {grype_first}");
+            assert_eq!(cve.cvss_version.as_deref(), Some("4.0"));
+            assert_eq!(cve.cvss_vector.as_deref(), Some("CVSS:4.0/AV:N"));
+        }
+    }
+
+    #[test]
+    fn a_more_severe_feed_without_a_score_leaves_the_number_empty_rather_than_borrowed() {
+        let mut nvd = component("curl", "8.7.1", CVE_BIN_TOOL, &[("CVE-1", "medium")]);
+        nvd.vulnerabilities[0].score = Some(5.9);
+        nvd.vulnerabilities[0].cvss_vector = Some("AV:N/AC:H".into());
+        let grype = component("curl", "8.7.1", GRYPE, &[("CVE-1", "critical")]);
+
+        let merged = merge_results(vec![
+            result(CVE_BIN_TOOL, vec![nvd]),
+            result(GRYPE, vec![grype]),
+        ]);
+        let cve = &merged.components[0].vulnerabilities[0];
+        assert_eq!(cve.severity, "critical");
+        assert_eq!(cve.score, None, "5.9 is the medium rating's number");
+        assert_eq!(cve.cvss_vector, None);
     }
 
     #[test]

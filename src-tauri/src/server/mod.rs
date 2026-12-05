@@ -264,8 +264,13 @@ fn provided_token(req: &Request<axum::body::Body>) -> Option<String> {
             }
         }
     }
-    // EventSource cannot set headers; the events stream also accepts the
-    // token as a query parameter.
+    // EventSource cannot set headers, so the events stream also accepts the
+    // token as a query parameter. Nothing else does: a URL is kept in
+    // browser history and proxy access logs, which is exactly where the
+    // bearer token must not end up.
+    if req.uri().path() != "/api/events" {
+        return None;
+    }
     let query = req.uri().query()?;
     for pair in query.split('&') {
         if let Some(token) = pair.strip_prefix("token=") {
@@ -567,6 +572,31 @@ mod tests {
 
     #[test]
     fn events_query_tokens_are_percent_decoded() {
+        let request = Request::builder()
+            .uri("/api/events?token=custom%2Btoken%2Fwith%3Dsymbols")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            provided_token(&request).as_deref(),
+            Some("custom+token/with=symbols")
+        );
+    }
+
+    #[test]
+    fn a_query_token_is_accepted_by_the_events_stream_only() {
+        // EventSource cannot set headers, so the stream takes the token from
+        // the query string. Every other route requires the header: a URL is
+        // logged by proxies and kept in browser history.
+        for uri in [
+            "/api/invoke/scan_project?token=custom%2Btoken%2Fwith%3Dsymbols",
+            "/api/invoke/list_source_projects?token=custom%2Btoken%2Fwith%3Dsymbols&limit=1",
+        ] {
+            let request = Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(provided_token(&request), None, "{uri}");
+        }
         let request = Request::builder()
             .uri("/api/events?token=custom%2Btoken%2Fwith%3Dsymbols")
             .body(axum::body::Body::empty())

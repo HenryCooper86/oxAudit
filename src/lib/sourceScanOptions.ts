@@ -16,12 +16,26 @@ export interface SourceScanOptionsState {
   resolved: boolean;
 }
 
+/** The backend stores `max_file_size_kb` as `u64`, so the scan needs a whole number. */
+export const MAX_FILE_SIZE_KB_MIN = 1;
+export const MAX_FILE_SIZE_KB_MAX = 10240;
+export const MAX_FILE_SIZE_KB_DEFAULT = 1024;
+
+/** A max file size the backend can deserialize without failing the scan. */
+export function isValidMaxFileSizeKb(value: number): boolean {
+  return (
+    Number.isSafeInteger(value) &&
+    value >= MAX_FILE_SIZE_KB_MIN &&
+    value <= MAX_FILE_SIZE_KB_MAX
+  );
+}
+
 const FALLBACK_VALUES: SourceScanOptionValues = {
   scanSecrets: true,
   scanVulnerabilities: true,
   includeGit: false,
   followSymlinks: false,
-  maxFileSizeKb: 1024,
+  maxFileSizeKb: MAX_FILE_SIZE_KB_DEFAULT,
 };
 
 const UNEDITED: Record<SourceScanOptionKey, boolean> = {

@@ -1,12 +1,12 @@
 [pack]
 schema_version = 1
 id = "oxaudit.native-binary-signatures"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["oxAudit contributors"]
 source = "Independently known-version binaries and repository-authored regression fixtures; see docs/binary-signatures.md"
 license = "Apache-2.0"
 creation_method = "independently-derived"
-signatures_sha256 = "2a7423fe8c360414f551ea011265aff884a884e752702bfda69a91c013e94d3f"
+signatures_sha256 = "e8291a70f244bf116b087d09d2978e3dcd1592df4ae278f60bbf7f086169aa48"
 architectures = ["architecture-independent strings", "x86-64", "aarch64", "mips16e2", "arm32"]
 
 [fixtures]
@@ -24,6 +24,7 @@ negative_suites = [
   "embedded:sshd-compatibility-list",
   "embedded:openvpn-minimum-version",
   "embedded:byte-pattern-without-identity",
+  "embedded:exported-symbol-importers",
 ]
 
 # Fixture status is explicit and exhaustive. `verified_products` have a
@@ -105,4 +106,4 @@ verified_products = [
   "zstandard",
 ]
 unverified_products = []
-unverified_reason = "No product remains unverified. The last two were re-derived 2026-09-24 from real builds after their original anchors were measured absent from every modern binary examined: ICU now identifies by its mangled C++ symbol namespace and versions from libicuuc's bare U_ICU_VERSION literal (Debian libicu 76.1 and 78.3, transcribed into REAL_BUILD_GROUND_TRUTH); libxml2 identifies by its link-mismatch fatal prose and deliberately reports no version, because the only version-shaped text in a stripped build is the LIBXML2_2.x symbol-tag history that authoring rule 1 forbids capturing (Debian bookworm and trixie 2.9.14 builds)."
+unverified_reason = "No product remains unverified. The last two were re-derived 2026-09-24 from real builds after their original anchors were measured absent from every modern binary examined: ICU now identifies by its library filename, with its mangled C++ symbol namespace kept as corroborating evidence only because a program that uses ICU carries the same names as imports, and versions from libicuuc's bare U_ICU_VERSION literal (Debian libicu 76.1 and 78.3, transcribed into REAL_BUILD_GROUND_TRUTH); libxml2 identifies by its link-mismatch fatal prose and deliberately reports no version, because the only version-shaped text in a stripped build is the LIBXML2_2.x symbol-tag history that authoring rule 1 forbids capturing (Debian bookworm and trixie 2.9.14 builds)."

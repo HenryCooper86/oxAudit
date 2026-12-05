@@ -161,6 +161,90 @@ async fn source_summary_counts_only_files_with_detector_coverage() {
 }
 
 #[tokio::test]
+async fn a_panicking_scanner_leaves_its_file_counted_and_warned() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("app.js"), "const value = 1;\n").unwrap();
+    std::fs::write(directory.path().join("crafted.js"), "const other = 2;\n").unwrap();
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    service.panic_scanner_for_test("crafted.js");
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    // Neither scanned nor forgotten: the file is one of the skipped, and the
+    // receipt names it.
+    assert_eq!(run.summary.files_scanned, 1);
+    assert_eq!(run.summary.files_skipped, 1);
+    assert!(
+        run.summary
+            .coverage_warnings
+            .iter()
+            .any(|warning| warning.contains("crafted.js: scanner panicked")),
+        "{:?}",
+        run.summary.coverage_warnings
+    );
+    let identity = oxaudit_domain::RunId::parse(run.run_id).unwrap();
+    let canonical = service
+        .repository()
+        .canonical_load_run(&identity)
+        .unwrap()
+        .unwrap();
+    assert!(canonical
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "source_file_panic"));
+}
+
+#[tokio::test]
+async fn a_canonical_run_that_cannot_be_created_leaves_no_running_legacy_row() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("app.js"), "const value = 1;\n").unwrap();
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    service.fail_next_canonical_begin_for_test();
+    let error = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::findings::error::ErrorCode::PersistenceUnavailable
+    );
+    let run_id = service
+        .started_run_ids
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        service.repository.load_run(&run_id).unwrap().status,
+        RunStatus::Incomplete
+    );
+}
+
+#[tokio::test]
 async fn scoped_source_inherits_root_configuration_policy_and_saved_coverage() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("project");
@@ -513,6 +597,63 @@ async fn load_run_returns_one_current_policy_and_review_projection() {
             transition.0
         );
     }
+}
+
+#[tokio::test]
+async fn an_unavailable_project_root_is_not_reconciled_as_a_deleted_policy() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join(".oxaudit")).unwrap();
+    std::fs::write(project.join("app.js"), "eval(input);\n").unwrap();
+    write_valid_policy(&project, "initial authority");
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let saved = service
+        .scan(
+            ScanOptions {
+                path: project.to_string_lossy().into_owned(),
+                scan_secrets: false,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    let is_suppressed = |detail: &crate::findings::domain::ScanRunDetail| {
+        detail.findings.iter().all(|finding| {
+            finding.review.as_ref().is_some_and(|review| {
+                review.origin == crate::findings::domain::ReviewOrigin::ProjectPolicy
+                    && review.state == crate::findings::domain::ReviewState::Suppressed
+            })
+        })
+    };
+    assert!(is_suppressed(&service.load_run(&saved.run_id).unwrap()));
+
+    // The checkout is gone — an unmounted volume, a renamed directory. That
+    // says nothing about its policy, so nothing on record may be withdrawn.
+    let parked = directory.path().join("parked");
+    std::fs::rename(&project, &parked).unwrap();
+    let unavailable = service.load_run(&saved.run_id).unwrap();
+    assert!(matches!(
+        unavailable.policy,
+        crate::findings::domain::PolicyStatus::Invalid { ref message }
+            if message.contains("cannot be read")
+    ));
+    assert!(!is_suppressed(&unavailable));
+
+    std::fs::rename(&parked, &project).unwrap();
+    let restored = service.load_run(&saved.run_id).unwrap();
+    assert!(matches!(
+        restored.policy,
+        crate::findings::domain::PolicyStatus::Valid { .. }
+    ));
+    assert!(
+        is_suppressed(&restored),
+        "the decision survived the directory's absence"
+    );
 }
 
 #[tokio::test]

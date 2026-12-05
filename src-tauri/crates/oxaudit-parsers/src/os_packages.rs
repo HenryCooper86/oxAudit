@@ -322,21 +322,66 @@ pub struct OsPackage {
     pub source_version: Option<String>,
 }
 
+/// Why an OS package database could not be read. A database that cannot be
+/// read is an error; it never passes for one that lists no packages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsPackageParseError {
+    /// The member's bytes are not valid UTF-8 text.
+    NotUtf8(std::str::Utf8Error),
+}
+
+impl std::fmt::Display for OsPackageParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::NotUtf8(error) = self;
+        write!(f, "package database is not valid UTF-8 text: {error}")
+    }
+}
+
+impl std::error::Error for OsPackageParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let Self::NotUtf8(error) = self;
+        Some(error)
+    }
+}
+
+/// The records of a package database: its lines grouped between blank lines.
+/// A record ends at the first line that is blank once trimmed, so LF, CRLF
+/// and whitespace-only separators all part records. Lines are borrowed from
+/// the database, never copied.
+struct Records<'a>(std::str::Lines<'a>);
+
+impl<'a> Iterator for Records<'a> {
+    type Item = Vec<&'a str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut record = Vec::new();
+        for line in self.0.by_ref() {
+            if line.trim().is_empty() {
+                if !record.is_empty() {
+                    return Some(record);
+                }
+            } else {
+                record.push(line);
+            }
+        }
+        (!record.is_empty()).then_some(record)
+    }
+}
+
 /// `/var/lib/dpkg/status`: Debian control stanzas. Only packages whose
 /// Status says `install ok installed` are installed; `deinstall ok
 /// config-files` is a leftover, not inventory. `Source:` is either `name` or
-/// `name (version)`; absent, the source is the package itself.
-pub fn parse_dpkg_status(bytes: &[u8]) -> Vec<OsPackage> {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
+/// `name (version)`; absent, the source is the package itself. A member that
+/// is not text is an error, never an empty inventory.
+pub fn parse_dpkg_status(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseError> {
+    let text = std::str::from_utf8(bytes).map_err(OsPackageParseError::NotUtf8)?;
     let mut packages = Vec::new();
-    for stanza in text.split("\n\n") {
+    for stanza in Records(text.lines()) {
         let mut name = None;
         let mut version = None;
         let mut source = None;
         let mut installed = false;
-        for line in stanza.lines() {
+        for line in stanza {
             if let Some(rest) = line.strip_prefix("Package:") {
                 name = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("Version:") {
@@ -345,9 +390,6 @@ pub fn parse_dpkg_status(bytes: &[u8]) -> Vec<OsPackage> {
                 source = dpkg_source(rest);
             } else if let Some(rest) = line.strip_prefix("Status:") {
                 installed = rest.trim() == "install ok installed";
-            }
-            if packages.len() >= MAX_PACKAGES_PER_DATABASE {
-                return packages;
             }
         }
         if let (Some(name), Some(version)) = (name, version) {
@@ -361,8 +403,11 @@ pub fn parse_dpkg_status(bytes: &[u8]) -> Vec<OsPackage> {
                 });
             }
         }
+        if packages.len() >= MAX_PACKAGES_PER_DATABASE {
+            break;
+        }
     }
-    packages
+    Ok(packages)
 }
 
 /// `glibc` or `glibc (2.36-9+deb12u4)`. A malformed value names no source,
@@ -386,17 +431,16 @@ fn dpkg_source(value: &str) -> Option<(String, Option<String>)> {
 
 /// `/lib/apk/db/installed`: one blank-line-separated block per package with
 /// single-letter keys — `P:` is the name, `V:` the version, `o:` the origin
-/// (source) package.
-pub fn parse_apk_installed(bytes: &[u8]) -> Vec<OsPackage> {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
+/// (source) package. A member that is not text is an error, never an empty
+/// inventory.
+pub fn parse_apk_installed(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseError> {
+    let text = std::str::from_utf8(bytes).map_err(OsPackageParseError::NotUtf8)?;
     let mut packages = Vec::new();
-    for block in text.split("\n\n") {
+    for block in Records(text.lines()) {
         let mut name = None;
         let mut version = None;
         let mut origin = None;
-        for line in block.lines() {
+        for line in block {
             if let Some(rest) = line.strip_prefix("P:") {
                 name = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("V:") {
@@ -414,12 +458,12 @@ pub fn parse_apk_installed(bytes: &[u8]) -> Vec<OsPackage> {
                     source_version: None,
                 });
                 if packages.len() >= MAX_PACKAGES_PER_DATABASE {
-                    return packages;
+                    break;
                 }
             }
         }
     }
-    packages
+    Ok(packages)
 }
 
 #[cfg(test)]
@@ -686,7 +730,7 @@ mod tests {
     #[test]
     fn dpkg_status_yields_only_installed_packages() {
         let status = b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\nArchitecture: amd64\n\nPackage: leftbehind\nVersion: 1.0-1\nStatus: deinstall ok config-files\n\nPackage: noversion\nStatus: install ok installed\n";
-        let packages = parse_dpkg_status(status);
+        let packages = parse_dpkg_status(status).unwrap();
         assert_eq!(packages, vec![pkg("libc6", "2.36-9+deb12u3", None, None)]);
     }
 
@@ -710,7 +754,7 @@ mod tests {
         // rebuild gives the binary a version the source never had.
         let status = b"Package: libc6\nSource: glibc (2.36-9+deb12u4)\nVersion: 2.36-9+deb12u4+b1\nStatus: install ok installed\n\nPackage: libssl3\nStatus: install ok installed\nSource: openssl\nVersion: 3.0.11-1~deb12u2\n\nPackage: bash\nVersion: 5.2.15-2+b2\nStatus: install ok installed\n";
         assert_eq!(
-            parse_dpkg_status(status),
+            parse_dpkg_status(status).unwrap(),
             vec![
                 pkg(
                     "libc6",
@@ -728,7 +772,7 @@ mod tests {
     fn apk_installed_reads_origins() {
         let db = b"P:libcrypto3\nV:3.1.4-r5\no:openssl\n\nP:musl\nV:1.2.5-r0\no:musl\n\nP:busybox\nV:1.36.1-r7\n";
         assert_eq!(
-            parse_apk_installed(db),
+            parse_apk_installed(db).unwrap(),
             vec![
                 pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None),
                 pkg("musl", "1.2.5-r0", Some("musl"), None),
@@ -740,7 +784,7 @@ mod tests {
     #[test]
     fn apk_installed_yields_name_version_pairs() {
         let db = b"P:musl\nV:1.2.5-r0\nI:1048576\nT:the musl c library\n\nP:busybox\nV:1.36.1-r7\n\nP:noversion\n";
-        let packages = parse_apk_installed(db);
+        let packages = parse_apk_installed(db).unwrap();
         assert_eq!(
             packages,
             vec![
@@ -755,8 +799,96 @@ mod tests {
         let stanza = "Package: p\nVersion: 1\nStatus: install ok installed\n\n";
         let huge = stanza.repeat(MAX_PACKAGES_PER_DATABASE + 50);
         assert_eq!(
-            parse_dpkg_status(huge.as_bytes()).len(),
+            parse_dpkg_status(huge.as_bytes()).unwrap().len(),
             MAX_PACKAGES_PER_DATABASE
         );
+        let installed = "P:p\nV:1\n\n".repeat(MAX_PACKAGES_PER_DATABASE + 50);
+        assert_eq!(
+            parse_apk_installed(installed.as_bytes()).unwrap().len(),
+            MAX_PACKAGES_PER_DATABASE
+        );
+    }
+
+    #[test]
+    fn unreadable_package_databases_are_errors_not_empty_inventories() {
+        // One byte that is not text, after valid records, used to discard
+        // every package and look exactly like a database holding none.
+        let status =
+            b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n\n\xff";
+        let error = parse_dpkg_status(status).unwrap_err();
+        assert!(matches!(error, OsPackageParseError::NotUtf8(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "package database is not valid UTF-8 text: invalid utf-8 sequence of 1 bytes from index 69"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        let installed = b"P:musl\nV:1.2.5-r0\n\n\xff";
+        assert!(matches!(
+            parse_apk_installed(installed),
+            Err(OsPackageParseError::NotUtf8(_))
+        ));
+        // A database that is text but lists no installed package is a real,
+        // empty inventory.
+        let leftover =
+            b"Package: leftbehind\nVersion: 1.0-1\nStatus: deinstall ok config-files\n\n";
+        assert_eq!(parse_dpkg_status(leftover).unwrap(), Vec::new());
+        assert_eq!(parse_apk_installed(b"").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn dpkg_status_separates_crlf_records() {
+        let status = "Package: libc6\r\nVersion: 2.36-9+deb12u3\r\nStatus: install ok installed\r\n\r\nPackage: bash\r\nVersion: 5.2.15-2+b2\r\nStatus: install ok installed\r\n";
+        assert_eq!(
+            parse_dpkg_status(status.as_bytes()).unwrap(),
+            vec![
+                pkg("libc6", "2.36-9+deb12u3", None, None),
+                pkg("bash", "5.2.15-2+b2", None, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn apk_installed_separates_crlf_records() {
+        let installed =
+            "P:libcrypto3\r\nV:3.1.4-r5\r\no:openssl\r\n\r\nP:musl\r\nV:1.2.5-r0\r\no:musl\r\n";
+        assert_eq!(
+            parse_apk_installed(installed.as_bytes()).unwrap(),
+            vec![
+                pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None),
+                pkg("musl", "1.2.5-r0", Some("musl"), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn package_records_end_on_any_blank_line() {
+        // eol, then the text between two records' last and first lines.
+        for (eol, between) in [
+            ("\n", "\n"),
+            ("\r\n", "\r\n"),
+            ("\n", " \t\n"),
+            ("\r\n", "  \r\n"),
+            ("\n", "\n\n\n"),
+        ] {
+            let separator = format!("{eol}{between}");
+            let status = format!("{separator}Package: libc6{eol}Version: 2.36-9+deb12u3{eol}Status: install ok installed{separator}Package: bash{eol}Version: 5.2.15-2+b2{eol}Status: install ok installed{separator}");
+            assert_eq!(
+                parse_dpkg_status(status.as_bytes()).unwrap(),
+                vec![
+                    pkg("libc6", "2.36-9+deb12u3", None, None),
+                    pkg("bash", "5.2.15-2+b2", None, None)
+                ],
+                "{separator:?}"
+            );
+            let installed = format!("{separator}P:libcrypto3{eol}V:3.1.4-r5{eol}o:openssl{separator}P:musl{eol}V:1.2.5-r0{separator}");
+            assert_eq!(
+                parse_apk_installed(installed.as_bytes()).unwrap(),
+                vec![
+                    pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None),
+                    pkg("musl", "1.2.5-r0", None, None)
+                ],
+                "{separator:?}"
+            );
+        }
     }
 }

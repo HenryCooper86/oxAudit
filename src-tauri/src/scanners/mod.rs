@@ -183,14 +183,18 @@ fn pattern_hit_stays_in_sink(parsed: &syntax::FileSyntax, hit: &patterns::Patter
 ///
 /// Only hardening that is *code* counts. A comment saying "use defusedxml"
 /// documents the problem; it does not fix it, and matching raw text cannot
-/// tell the difference.
+/// tell the difference. A string literal is prose too, with one exception the
+/// guard itself declares: `java-xxe`'s fix is a feature URI passed as a string
+/// argument, so for that rule the quoted text is the mitigation.
 fn hardening_present(rule_id: &str, content: &str, spans: &syntax::SyntaxSpans) -> bool {
-    let Some(pattern) = patterns::guard_pattern(rule_id) else {
+    let Some((pattern, in_string)) = patterns::guard(rule_id) else {
         return false;
     };
-    pattern
-        .find_iter(content)
-        .any(|found| spans.allows_hardening_match(found.start()))
+    pattern.find_iter(content).any(|found| {
+        let offset = found.start();
+        spans.allows_hardening_match(offset)
+            && (in_string || spans.context_at(offset) != syntax::Context::StringLiteral)
+    })
 }
 
 /// What the dataflow analysis concluded about one pattern match.
@@ -397,18 +401,11 @@ pub(crate) fn redact_secrets_in_text(text: &str) -> String {
 /// history scanning errs toward recall. Returns `None` when the content
 /// produced more than `max_findings` hits, mirroring the per-file limit a
 /// working-tree scan enforces.
-pub fn scan_text_for_secrets(
-    content: &str,
-    relative_path: &str,
-    max_findings: usize,
-) -> Option<Vec<Finding>> {
-    Some(scan_text_for_secrets_with_raw(content, relative_path, max_findings, false)?.0)
-}
-
-/// The same scan, optionally retaining the raw credential values so a caller
-/// can validate them against their providers. The values exist only for the
-/// validating run and never reach a finding, a report, or a log; everything a
-/// finding carries stays redacted.
+///
+/// `collect_raw` retains the raw credential values so a caller can validate
+/// them against their providers. The values exist only for the validating run
+/// and never reach a finding, a report, or a log; everything a finding carries
+/// stays redacted.
 pub fn scan_text_for_secrets_with_raw(
     content: &str,
     relative_path: &str,
@@ -1527,6 +1524,17 @@ mod tests {
         assert!(!rules.iter().any(|rule| rule == "py-xxe"), "{rules:?}");
     }
 
+    #[test]
+    fn a_docstring_naming_the_fix_does_not_count_as_the_fix() {
+        // Only java-xxe's fix is spelled as a string literal (a feature URI);
+        // for every other guarded rule a string is prose.
+        let rules = rules_firing(
+            "parse.py",
+            "\"\"\"Untrusted XML goes through defusedxml before release.\"\"\"\nimport xml.etree.ElementTree as ET\nET.parse(path)\n",
+        );
+        assert!(rules.iter().any(|rule| rule == "py-xxe"), "{rules:?}");
+    }
+
     // --------------------------------------------- newly grammared languages
 
     #[test]
@@ -2476,5 +2484,40 @@ mod tests {
             "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\n      - uses: ./local/action\n      - env:\n          TITLE: ${{ github.event.issue.title }}\n        run: echo \"$TITLE\"\n",
         );
         assert!(rules.is_empty(), "{rules:?}");
+    }
+
+    #[test]
+    fn line_anchored_infra_rules_see_past_a_trailing_comment() {
+        // A comment after the value is not part of it, and does not turn the
+        // line into a different shape.
+        let rules = rules_firing("Dockerfile", "FROM node AS build # runtime base\n");
+        assert!(
+            rules.iter().any(|rule| rule == "dockerfile-unpinned-base"),
+            "{rules:?}"
+        );
+
+        let rules = rules_firing(
+            "deployment.yaml",
+            "spec:\n  containers:\n    - name: app\n      securityContext:\n        privileged: true # the build needs the device\n  hostNetwork: true   # node exporter\n  volumes:\n    - name: sock\n      hostPath: # node socket\n        path: /var/run/docker.sock\n",
+        );
+        for expected in [
+            "k8s-privileged-container",
+            "k8s-host-network",
+            "k8s-host-path",
+        ] {
+            assert!(
+                rules.iter().any(|rule| rule == expected),
+                "missing {expected}: {rules:?}"
+            );
+        }
+
+        let rules = workflow_rules_firing(
+            "build.yml",
+            "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@main # pinned once the release settles\n",
+        );
+        assert!(
+            rules.iter().any(|rule| rule == "gha-unpinned-action"),
+            "{rules:?}"
+        );
     }
 }

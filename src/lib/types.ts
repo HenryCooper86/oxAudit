@@ -998,6 +998,8 @@ export interface CveDetail {
   item: CveItem;
   raw: unknown;
   osv: unknown | null;
+  /** One line per exploitation-signal source (KEV, EPSS) that could not be checked. Empty when every source answered. */
+  enrichmentWarnings: string[];
 }
 
 export interface AiSettings {
@@ -1537,8 +1539,11 @@ export interface YaraRuleSkip {
 export interface YaraScanResult {
   runId: string;
   target: string;
-  /** "incomplete" when a file timed out, a pack failed its integrity check, or a cap was hit. */
-  state: "completed" | "incomplete";
+  /**
+   * "incomplete" when a file timed out, a pack failed its integrity check, or a cap was hit;
+   * "cancelled" or "failed" when the run did not finish after its result was recorded.
+   */
+  state: "completed" | "incomplete" | "cancelled" | "failed";
   filesScanned: number;
   bytesScanned: number;
   matches: YaraMatchRow[];
@@ -1680,8 +1685,12 @@ export interface TemplateScanResult {
   runId: string;
   mode: "path" | "targets";
   target: string;
-  /** "incomplete" when a pack failed its integrity check or a cap was hit. Templates not evaluated do not make a run incomplete. */
-  state: "completed" | "incomplete";
+  /**
+   * "incomplete" when a pack failed its integrity check or a cap was hit (templates not evaluated
+   * do not make a run incomplete); "cancelled" or "failed" when the run did not finish after its
+   * result was recorded.
+   */
+  state: "completed" | "incomplete" | "cancelled" | "failed";
   matches: TemplateMatchRow[];
   matchesDropped: number;
   notEvaluated: TemplateNotEvaluatedRow[];

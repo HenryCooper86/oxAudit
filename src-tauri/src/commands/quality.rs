@@ -173,17 +173,9 @@ pub(crate) async fn refresh_data_source_inner(
                 format!("{} cache could not be persisted: {error}", definition.name)
             })?;
             let cache_path = crate::exploit::poc_cache_path(data_dir);
-            let temporary = cache_path.with_extension("csv.tmp");
-            std::fs::write(&temporary, &bytes).map_err(|error| {
+            crate::exploit::write_cache(&cache_path, &bytes).map_err(|error| {
                 format!("{} cache could not be persisted: {error}", definition.name)
             })?;
-            if let Err(error) = std::fs::rename(&temporary, &cache_path) {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(format!(
-                    "{} cache could not be persisted: {error}",
-                    definition.name
-                ));
-            }
         }
         Some(set.len() as u64)
     } else {

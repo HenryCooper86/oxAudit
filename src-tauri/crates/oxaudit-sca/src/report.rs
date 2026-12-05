@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::license::{self, LicenseAssessment};
 use crate::policy::{
-    severity_rank, Action, AdvisoryInput, ComponentPolicy, Subject, Violation, ViolationKind,
+    severity_rank, Action, AdvisoryInput, ComponentPolicy, Subject, Violation,
 };
 use crate::release::ReleaseInfo;
 
@@ -344,19 +344,12 @@ pub fn assess(
     }
 }
 
-/// Violations of one kind, for renderers that group them.
-pub fn violations_of(report: &ScaReport, kind: ViolationKind) -> Vec<&Violation> {
-    report
-        .violations
-        .iter()
-        .filter(|violation| violation.kind == kind)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    use crate::policy::ViolationKind;
 
     fn now() -> DateTime<Utc> {
         "2026-11-16T00:00:00Z".parse().unwrap()
@@ -492,7 +485,14 @@ mod tests {
         assert_eq!(report.summary.releases.components_without_facts, 2);
         assert_eq!(report.summary.releases.deprecated, 1);
         assert_eq!(report.summary.undeclared_licenses, 1);
-        assert_eq!(violations_of(&report, ViolationKind::License).len(), 2);
+        assert_eq!(
+            report
+                .violations
+                .iter()
+                .filter(|violation| violation.kind == ViolationKind::License)
+                .count(),
+            2
+        );
 
         // Without the deprecation fact nothing fails: warn and waived only.
         let report = assess(inputs, &[], &policy, now());

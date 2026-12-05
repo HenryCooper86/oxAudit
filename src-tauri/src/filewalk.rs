@@ -145,16 +145,41 @@ pub(crate) fn walk_capped(target: &Path, cancel: &AtomicBool, cap: usize) -> Res
 }
 
 pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
         // Never follow a link swapped in after the walk, and never block on
         // a pipe swapped in.
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.open(path)
     }
-    options.open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Never follow a link swapped in after the walk: open the reparse
+        // point itself, then reject the handle, so a file replaced by a
+        // symlink cannot be used to scan content outside the selected tree.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "symbolic link or reparse point; links are not followed",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::OpenOptions::new().read(true).open(path)
+    }
 }
 
 /// Upper bound on the bytes that file reads may hold at once across all
@@ -372,5 +397,31 @@ mod tests {
         let capped = walk_capped(dir.path(), &cancel, 2).unwrap();
         assert_eq!(capped.files.len(), 2);
         assert_eq!(capped.over_cap, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_no_follow_refuses_a_symlink_swapped_in_after_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.bin");
+        std::fs::write(&real, b"content").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // A file replaced by a symlink after the walk must not be followed:
+        // O_NOFOLLOW refuses the link itself.
+        let error = open_no_follow(&link).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ELOOP),
+            "O_NOFOLLOW must refuse a symlink with ELOOP"
+        );
+
+        // A regular file still opens and reads normally.
+        let mut handle = open_no_follow(&real).expect("a regular file opens");
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        handle.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"content");
     }
 }

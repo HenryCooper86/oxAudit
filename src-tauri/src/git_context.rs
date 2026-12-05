@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,41 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PATHS: usize = 100_000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const UNAVAILABLE: &str = "Git context unavailable: not a supported local checkout, invalid base, changed context, or inspection limit reached. Normal full scans remain available.";
+
+/// Why repository discovery could not answer. The staged scan and the hook
+/// installer report the three differently, so they must not share one
+/// message the way context inspection does.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryError {
+    /// Git's own answer: no repository contains the target.
+    NotRepository,
+    /// The target cannot be searched from: it does not exist, or is not a
+    /// directory.
+    InvalidTarget,
+    /// Git could not be run or failed in any other way — a timeout, a
+    /// dubious-ownership refusal, a repository without a work tree — with
+    /// the reason.
+    GitUnavailable(String),
+}
+
+impl DiscoveryError {
+    fn git_unavailable(reason: impl Into<String>) -> Self {
+        Self::GitUnavailable(format!("git {}", reason.into()))
+    }
+}
+
+/// One finished git command: its status and its bounded output.
+struct GitOutput {
+    status: Option<ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    fn success(&self) -> bool {
+        self.status.is_some_and(|status| status.success())
+    }
+}
 
 struct Git {
     root: PathBuf,
@@ -99,26 +134,28 @@ pub(crate) fn hardened_git_command(root: &Path) -> Command {
     command
 }
 impl Git {
-    fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+    /// One command run to completion, stdout and stderr captured within the
+    /// deadline. Git missing, a timeout or an unreadable pipe is
+    /// `GitUnavailable`; what a non-zero exit means is for the caller.
+    fn invoke(&self, args: &[&str]) -> Result<GitOutput, DiscoveryError> {
         if Instant::now() >= self.deadline {
-            return Err(UNAVAILABLE.into());
+            return Err(DiscoveryError::git_unavailable(
+                "did not answer before the deadline",
+            ));
         }
         let mut command = hardened_git_command(&self.root);
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|_| UNAVAILABLE.to_owned())?;
-        let stdout = child.stdout.take().ok_or(UNAVAILABLE)?;
-        // A bounded reader drains concurrently so pipe capacity cannot deadlock.
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take(MAX_OUTPUT + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            DiscoveryError::git_unavailable(format!("could not be run: {error}"))
+        })?;
+        // Draining starts before the wait: a stream nobody reads would fill
+        // the pipe and stall the child until the deadline killed it.
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -132,14 +169,33 @@ impl Git {
                 }
             }
         };
-        let bytes = reader
-            .join()
-            .map_err(|_| UNAVAILABLE)?
-            .map_err(|_| UNAVAILABLE)?;
-        if !status.is_some_and(|status| status.success()) || bytes.len() as u64 > MAX_OUTPUT {
+        let read = |stream: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+            stream
+                .join()
+                .map_err(|_| DiscoveryError::git_unavailable("output could not be read"))?
+                .map_err(|_| DiscoveryError::git_unavailable("output could not be read"))
+        };
+        let stdout = read(stdout)?;
+        let stderr = read(stderr)?;
+        if stdout.len() as u64 > MAX_OUTPUT || stderr.len() as u64 > MAX_OUTPUT {
+            return Err(DiscoveryError::git_unavailable(
+                "produced more output than the inspection limit",
+            ));
+        }
+        Ok(GitOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+    /// Success stdout. Every failure reads as the one message context
+    /// inspection reports: it has no use for the distinction.
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let output = self.invoke(args).map_err(|_| UNAVAILABLE.to_owned())?;
+        if !output.success() {
             return Err(UNAVAILABLE.into());
         }
-        Ok(bytes)
+        Ok(output.stdout)
     }
     fn text(&self, args: &[&str]) -> Result<String, String> {
         let bytes = self.run(args)?;
@@ -178,25 +234,6 @@ impl Git {
         })
     }
 }
-fn discover(target: &Path) -> Result<(Git, PathBuf), String> {
-    let target = target.canonicalize().map_err(|_| UNAVAILABLE)?;
-    if !target.is_dir() {
-        return Err(UNAVAILABLE.into());
-    }
-    let mut git = Git {
-        root: target.clone(),
-        deadline: Instant::now() + TIMEOUT,
-    };
-    let root = PathBuf::from(git.text(&["rev-parse", "--show-toplevel"])?)
-        .canonicalize()
-        .map_err(|_| UNAVAILABLE)?;
-    let prefix = target
-        .strip_prefix(&root)
-        .map_err(|_| UNAVAILABLE)?
-        .to_path_buf();
-    git.root = root;
-    Ok((git, prefix))
-}
 fn valid_oid(oid: &str) -> Result<(), String> {
     if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(())
@@ -215,6 +252,79 @@ fn relative_path(path: &str) -> Result<PathBuf, String> {
         return Err(UNAVAILABLE.into());
     }
     Ok(result)
+}
+
+/// Read a captured stream to its end, bounded, on its own thread. A stream
+/// that was not captured reads as empty.
+fn drain<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        match pipe {
+            Some(pipe) => pipe
+                .take(MAX_OUTPUT + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes),
+            None => Ok(bytes),
+        }
+    })
+}
+
+/// Git's first line of complaint, bounded; the exit code when it said
+/// nothing.
+fn complaint(output: &GitOutput) -> String {
+    if let Some(line) = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        return line.chars().take(400).collect();
+    }
+    match output.status.and_then(|status| status.code()) {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit status".into(),
+    }
+}
+
+fn discover(target: &Path) -> Result<(Git, PathBuf), DiscoveryError> {
+    let target = target
+        .canonicalize()
+        .map_err(|_| DiscoveryError::InvalidTarget)?;
+    if !target.is_dir() {
+        return Err(DiscoveryError::InvalidTarget);
+    }
+    let mut git = Git {
+        root: target.clone(),
+        deadline: Instant::now() + TIMEOUT,
+    };
+    let shown = git.invoke(&["rev-parse", "--show-toplevel"])?;
+    let unavailable = |reason: String| {
+        DiscoveryError::git_unavailable(format!("rev-parse --show-toplevel {reason}"))
+    };
+    if !shown.success() {
+        // Every fatal error exits 128, so only git's words separate "no
+        // repository here" from a checkout it refuses to serve. The cleared
+        // environment keeps them untranslated.
+        return Err(
+            if String::from_utf8_lossy(&shown.stderr).contains("not a git repository") {
+                DiscoveryError::NotRepository
+            } else {
+                unavailable(format!("failed: {}", complaint(&shown)))
+            },
+        );
+    }
+    let printed = String::from_utf8(shown.stdout)
+        .map_err(|_| unavailable("printed a work tree that is not UTF-8".into()))?;
+    let root = PathBuf::from(printed.strip_suffix('\n').unwrap_or(&printed))
+        .canonicalize()
+        .map_err(|_| unavailable("named a work tree that cannot be resolved".into()))?;
+    let prefix = target
+        .strip_prefix(&root)
+        .map_err(|_| unavailable("named a work tree that does not contain the target".into()))?
+        .to_path_buf();
+    git.root = root;
+    Ok((git, prefix))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
@@ -416,20 +526,24 @@ fn paths_overlap(left: &[String], right: &[String]) -> bool {
 }
 
 pub fn snapshot(target: &Path) -> Result<GitSnapshot, String> {
-    discover(target)?.0.snapshot()
+    // Context inspection reports one message for every discovery failure.
+    discover(target)
+        .map_err(|_| UNAVAILABLE.to_owned())?
+        .0
+        .snapshot()
 }
 
 /// Resolve the repository root containing `target`, with the same hardened
 /// discovery and cleared environment as context inspection. The staged-index
 /// scan and the hook installer need the checkout root without paying for a
-/// full context snapshot.
-pub(crate) fn repo_root(target: &Path) -> Result<PathBuf, String> {
+/// full context snapshot, and they act on why discovery failed.
+pub(crate) fn repo_root(target: &Path) -> Result<PathBuf, DiscoveryError> {
     let (git, _) = discover(target)?;
     Ok(git.root)
 }
 
 pub fn inspect(target: &Path, reference: &str) -> Result<GitContext, String> {
-    let (git, prefix) = discover(target)?;
+    let (git, prefix) = discover(target).map_err(|_| UNAVAILABLE.to_owned())?;
     let before = git.snapshot()?;
     let requested = git.resolve(reference)?;
     let base_commit = git.text(&["merge-base", &before.head, &requested])?;

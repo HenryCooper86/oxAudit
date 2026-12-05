@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  LEGACY_NAVIGATION_COLLAPSED_CACHE_KEY,
   NAVIGATION_HIDDEN_CACHE_KEY,
   parseNavigationHidden,
   resolveNavigationHidden,
@@ -10,6 +9,9 @@ import {
   panelCollapsedCacheKey,
   parsePanelCollapsed,
 } from "../src/lib/panelPreference";
+
+/** The retired icon-rail key the previous shell wrote, before the hidden-preference rename. */
+const LEGACY_NAVIGATION_COLLAPSED_CACHE_KEY = "oxaudit.navigationCollapsed.v1";
 
 test("sidebar visibility preferences accept only explicit booleans", () => {
   assert.equal(parseNavigationHidden("true"), true);

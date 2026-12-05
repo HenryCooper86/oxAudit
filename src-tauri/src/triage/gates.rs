@@ -41,29 +41,6 @@ pub const ALL_GATES: [Gate; 5] = [
 ];
 
 impl Gate {
-    pub fn question(self) -> &'static str {
-        match self {
-            Gate::Intended => "Is this the application doing what it was designed to do?",
-            Gate::Reachable => "Is this code reachable in a production build?",
-            Gate::AttackerControlled => "Is the input genuinely attacker-controlled?",
-            Gate::Sanitized => {
-                "Is there sanitization between source and sink whose scope matches the sink?"
-            }
-            Gate::NewCapability => "Does the attacker gain a capability they did not already have?",
-        }
-    }
-
-    /// What eliminating at this gate means, for the UI and the report.
-    pub fn eliminates(self) -> &'static str {
-        match self {
-            Gate::Intended => "a designed behaviour, not a defect",
-            Gate::Reachable => "unreachable in production",
-            Gate::AttackerControlled => "the input is not attacker-controlled",
-            Gate::Sanitized => "already defended on every path that reaches the sink",
-            Gate::NewCapability => "grants nothing the attacker could not already do",
-        }
-    }
-
     pub fn slug(self) -> &'static str {
         match self {
             Gate::Intended => "intended",
@@ -256,10 +233,6 @@ impl Triage {
             reviewed_at: reviewed_at.into(),
         })
     }
-
-    pub fn is_confirmed(&self) -> bool {
-        self.disposition == Disposition::Confirmed
-    }
 }
 
 #[cfg(test)]
@@ -285,7 +258,7 @@ mod tests {
     fn a_finding_that_survives_every_gate_can_be_confirmed() {
         let triage = Triage::new("F-1", Disposition::Confirmed, all_surviving(), "2026-08-20")
             .expect("confirms");
-        assert!(triage.is_confirmed());
+        assert_eq!(triage.disposition, Disposition::Confirmed);
     }
 
     #[test]
@@ -416,7 +389,12 @@ mod tests {
             "2026-08-20",
         )
         .expect("accepts");
-        assert!(!triage.is_confirmed());
+        assert_eq!(
+            triage.disposition,
+            Disposition::Eliminated {
+                gate: Gate::Reachable
+            }
+        );
     }
 
     #[test]

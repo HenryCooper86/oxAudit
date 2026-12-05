@@ -11,13 +11,15 @@
 //!
 //! - `Some(true)` — project source references this package. Direct usage is
 //!   *confirmed*, whatever else the graph does.
-//! - `Some(false)` — the ecosystem's import forms were scanned and none
-//!   reference this package. This does **not** mean the package is
-//!   unreachable: a transitive dependency can load it without any import in
-//!   this project.
-//! - `None` — the ecosystem's import forms are not mapped (Maven artifact ids
-//!   do not correspond to import statements, NuGet's do only loosely), so
-//!   nothing is said in either direction.
+//! - `Some(false)` — the ecosystem's import forms map exactly to package
+//!   names (npm, Go), the index is complete, and none reference this
+//!   package. This does **not** mean the package is unreachable: a
+//!   transitive dependency can load it without any import in this project.
+//! - `None` — nothing is said in either direction: the ecosystem's imports
+//!   do not map to package names (Maven, NuGet), or the mapping is not
+//!   authoritative (PyPI, RubyGems, crates.io and Packagist all allow a
+//!   distribution to import under a different name), or the index is
+//!   incomplete.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -49,6 +51,14 @@ pub fn mappable(ecosystem: &str) -> bool {
     )
 }
 
+/// Which ecosystems a "no reference found" can be stated for: only those
+/// where an import spells the package name itself. Everywhere else a package
+/// may import under a different name than it distributes as, so a miss is
+/// unknown, never absent.
+fn negative_sound(ecosystem: &str) -> bool {
+    matches!(ecosystem, "npm" | "Go")
+}
+
 /// One scanned project's worth of references, keyed `ecosystem \0 canonical-name`.
 #[derive(Default)]
 pub struct UsageIndex {
@@ -58,6 +68,11 @@ pub struct UsageIndex {
     /// matching (docs/reachability-scoping.md). Bounded with the same
     /// file-count/size budgets as the import index.
     rust_sources: Vec<String>,
+    /// Go module paths a `/vN` import cannot rule out: the segment is a module
+    /// boundary under semantic import versioning, but can also be an ordinary
+    /// sub-directory of the unversioned module. `lookup` reports these as
+    /// unknown, never as "not referenced".
+    go_ambiguous: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -88,7 +103,7 @@ impl UsageIndex {
             Ok(collection) => collection,
             Err(_) => return Self::default(),
         };
-        let mut complete = collection.files.len() <= MAX_FILES;
+        let mut complete = collection.skipped == 0 && collection.files.len() <= MAX_FILES;
         let mut entries = Vec::new();
         for file in collection.files.into_iter().take(MAX_FILES) {
             let Some(language) = crate::fs_utils::detect_language(&file.canonical_path) else {
@@ -138,7 +153,8 @@ impl UsageIndex {
             ..UsageIndex::default()
         };
         for (path, content) in entries {
-            for (ecosystem, references) in extract(content) {
+            let extracted = extract(content);
+            for (ecosystem, references) in extracted.references {
                 for reference in references {
                     index
                         .references
@@ -148,6 +164,7 @@ impl UsageIndex {
                         .insert(path.clone());
                 }
             }
+            index.go_ambiguous.extend(extracted.go_ambiguous);
         }
         index
     }
@@ -193,11 +210,25 @@ impl UsageIndex {
                 referenced_files: usage.files.len(),
                 example_file: usage.files.iter().next().cloned(),
             },
-            None => DirectUsage {
-                referenced: (self.complete && mappable(ecosystem)).then_some(false),
-                referenced_files: 0,
-                example_file: None,
-            },
+            None => {
+                // A Go name that is a parent of a `/vN` import is ambiguous:
+                // the `/vN` segment may be a module boundary (parent unused) or
+                // a plain sub-directory (parent used), and one import cannot
+                // tell them apart. Report unknown rather than not-referenced.
+                let ambiguous = canonical_candidates(ecosystem, package_name)
+                    .map(|candidates| {
+                        candidates
+                            .iter()
+                            .any(|candidate| self.go_ambiguous.contains(candidate))
+                    })
+                    .unwrap_or(false);
+                DirectUsage {
+                    referenced: (self.complete && negative_sound(ecosystem) && !ambiguous)
+                        .then_some(false),
+                    referenced_files: 0,
+                    example_file: None,
+                }
+            }
         }
     }
 }
@@ -247,17 +278,26 @@ fn canonical_candidates(ecosystem: &str, package_name: &str) -> Option<Vec<Strin
 // extraction
 // ---------------------------------------------------------------------------
 
-/// Extract every package reference in one file, per ecosystem, in canonical
-/// form. The canonical form is what `lookup` normalizes a package name to.
-fn extract(content: &str) -> Vec<(&'static str, Vec<String>)> {
-    vec![
-        ("npm", npm_references(content)),
-        ("PyPI", pypi_references(content)),
-        ("crates.io", cargo_references(content)),
-        ("Go", go_references(content)),
-        ("RubyGems", rubygems_references(content)),
-        ("Packagist", composer_references(content)),
-    ]
+/// Every package reference in one file, per ecosystem, in canonical form,
+/// plus the Go module paths that a `/vN` import leaves ambiguous.
+struct Extracted {
+    references: Vec<(&'static str, Vec<String>)>,
+    go_ambiguous: Vec<String>,
+}
+
+fn extract(content: &str) -> Extracted {
+    let (go_referenced, go_ambiguous) = go_references(content);
+    Extracted {
+        references: vec![
+            ("npm", npm_references(content)),
+            ("PyPI", pypi_references(content)),
+            ("crates.io", cargo_references(content)),
+            ("Go", go_referenced),
+            ("RubyGems", rubygems_references(content)),
+            ("Packagist", composer_references(content)),
+        ],
+        go_ambiguous,
+    }
 }
 
 static FROM_SPECIFIER: Lazy<Regex> =
@@ -369,11 +409,9 @@ static GO_IMPORT_BLOCK: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?s)\bimport\s*\(([^)]*)\)"#).expect("valid"));
 static GO_QUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#""([^"]+)""#).expect("valid"));
 
-/// Go module paths are matched by prefix: the module `github.com/gin-gonic/gin`
-/// is imported as itself or any sub-path of it. Prefixes are expanded at build
-/// time so lookup stays an exact-set test, and so `/v2` module suffixes work:
-/// the import `…/gin/v2/binding` contributes `…/gin/v2` as well.
-fn go_references(content: &str) -> Vec<String> {
+/// Every Go import path in one file, verbatim: `import "a/b"` and the quoted
+/// members of a parenthesised `import (...)` block.
+fn go_imports(content: &str) -> Vec<String> {
     let mut imports = Vec::new();
     for captures in GO_SINGLE_IMPORT.captures_iter(content) {
         if let Some(path) = captures.get(1) {
@@ -389,7 +427,30 @@ fn go_references(content: &str) -> Vec<String> {
             }
         }
     }
-    expand_prefixes(&imports, '/')
+    imports
+}
+
+fn go_references(content: &str) -> (Vec<String>, Vec<String>) {
+    let mut referenced = Vec::new();
+    let mut ambiguous = Vec::new();
+    for path in go_imports(content) {
+        // Prefixes start at the module root: for a `/vN` path that is the
+        // boundary itself, so nothing above it is credited. The parent
+        // prefixes are still recorded as ambiguous, because `/vN` is a module
+        // boundary only when the module is versioned that way; without go.mod
+        // evidence it can be an ordinary sub-directory of the unversioned
+        // module, so asserting the parent is unused would overstate the index.
+        match semantic_import_root_end(&path) {
+            Some(boundary) => {
+                referenced.extend(prefixes_from(&path, boundary));
+                let mut parents = prefixes_from(&path[..boundary], 0);
+                parents.pop();
+                ambiguous.extend(parents);
+            }
+            None => referenced.extend(prefixes_from(&path, 0)),
+        }
+    }
+    (referenced, ambiguous)
 }
 
 static RB_REQUIRE: Lazy<Regex> =
@@ -450,6 +511,47 @@ fn expand_prefixes(paths: &[String], separator: char) -> Vec<String> {
             }
         }
         out.push(path.clone());
+    }
+    out
+}
+
+/// The byte index just past the first `/vN` (N ≥ 2) segment of a Go import
+/// path, which is where the major-versioned module begins. `None` when the
+/// path carries no such suffix.
+fn semantic_import_root_end(path: &str) -> Option<usize> {
+    let mut end = 0;
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            if let Some(major) = segment
+                .strip_prefix('v')
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+            {
+                if major >= 2 {
+                    return Some(end + segment.len());
+                }
+            }
+        }
+        end += segment.len() + 1;
+    }
+    None
+}
+
+/// Every leading prefix of `path` at or after `min` bytes, excluding the
+/// separator itself: `a/b/c` from 0 contributes `a`, `a/b`, and the full
+/// path; from the `/v2` boundary, `a/b/v2/c` contributes `a/b/v2` and the
+/// full path, never `a` or `a/b`.
+fn prefixes_from(path: &str, min: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for (position, ch) in path.char_indices() {
+        if ch == '/' && position + 1 > min {
+            let segment = &path[..position];
+            if !segment.is_empty() {
+                out.push(segment.to_string());
+            }
+        }
+    }
+    if path.len() >= min {
+        out.push(path.to_string());
     }
     out
 }
@@ -524,9 +626,10 @@ mod tests {
             "the package spells it with a hyphen, the import with an underscore"
         );
         assert_eq!(usage(&idx, "PyPI", "django").referenced, Some(true));
-        // Only the module counts, not the thing imported from it.
-        assert_eq!(usage(&idx, "PyPI", "settings").referenced, Some(false));
-        assert_eq!(usage(&idx, "PyPI", "local").referenced, Some(false));
+        // Only the module counts, not the thing imported from it; a miss is
+        // unknown because the distribution and its import may differ.
+        assert_eq!(usage(&idx, "PyPI", "settings").referenced, None);
+        assert_eq!(usage(&idx, "PyPI", "local").referenced, None);
     }
 
     #[test]
@@ -537,8 +640,8 @@ mod tests {
         )]);
         assert_eq!(usage(&idx, "crates.io", "serde").referenced, Some(true));
         assert_eq!(usage(&idx, "crates.io", "rayon").referenced, Some(true));
-        assert_eq!(usage(&idx, "crates.io", "crate").referenced, Some(false));
-        assert_eq!(usage(&idx, "crates.io", "tokio").referenced, Some(false));
+        assert_eq!(usage(&idx, "crates.io", "crate").referenced, None);
+        assert_eq!(usage(&idx, "crates.io", "tokio").referenced, None);
     }
 
     #[test]
@@ -580,7 +683,7 @@ mod tests {
         )]);
         assert_eq!(usage(&idx, "RubyGems", "nokogiri").referenced, Some(true));
         assert_eq!(usage(&idx, "RubyGems", "rspec-core").referenced, Some(true));
-        assert_eq!(usage(&idx, "RubyGems", "helper").referenced, Some(false));
+        assert_eq!(usage(&idx, "RubyGems", "helper").referenced, None);
     }
 
     #[test]
@@ -600,6 +703,40 @@ mod tests {
         );
         assert_eq!(
             usage(&idx, "Packagist", "laravel/framework").referenced,
+            None
+        );
+    }
+
+    #[test]
+    fn distribution_names_that_differ_from_import_names_say_unknown_not_absent() {
+        // PyYAML imports as `yaml`, beautifulsoup4 as `bs4`: a miss on the
+        // distribution name is not evidence of absence.
+        let idx = index(&[("m.py", "import yaml\nfrom bs4 import BeautifulSoup\n")]);
+        assert_eq!(usage(&idx, "PyPI", "PyYAML").referenced, None);
+        assert_eq!(usage(&idx, "PyPI", "beautifulsoup4").referenced, None);
+        // Exact matches still confirm.
+        assert_eq!(usage(&idx, "PyPI", "yaml").referenced, Some(true));
+        assert_eq!(usage(&idx, "PyPI", "bs4").referenced, Some(true));
+        // And ecosystems whose import is the name itself keep their negative.
+        assert_eq!(usage(&idx, "npm", "yaml").referenced, Some(false));
+    }
+
+    #[test]
+    fn a_go_v2_import_is_not_credited_to_the_v1_module() {
+        let idx = index(&[(
+            "main.go",
+            "package main\nimport \"example.com/mod/v2/pkg\"\n",
+        )]);
+        assert_eq!(
+            usage(&idx, "Go", "example.com/mod/v2").referenced,
+            Some(true)
+        );
+        // The parent module is neither credited nor asserted unused: `/v2`
+        // could be a module boundary or a plain sub-directory.
+        assert_eq!(usage(&idx, "Go", "example.com/mod").referenced, None);
+        // An unrelated module is still confidently absent.
+        assert_eq!(
+            usage(&idx, "Go", "example.com/other").referenced,
             Some(false)
         );
     }
@@ -617,6 +754,7 @@ mod tests {
             rust_sources: Vec::new(),
             references: HashMap::new(),
             complete: false,
+            go_ambiguous: BTreeSet::new(),
         };
 
         assert_eq!(usage(&idx, "npm", "unseen-package").referenced, None);
@@ -628,6 +766,7 @@ mod tests {
             rust_sources: Vec::new(),
             references: HashMap::new(),
             complete: false,
+            go_ambiguous: BTreeSet::new(),
         };
         let serialized = serde_json::to_value(usage(&idx, "npm", "unseen-package"))
             .expect("serialize direct usage");

@@ -533,18 +533,45 @@ fn collect_evidence(
     let mut files = Vec::new();
     let mut hash_budget = 0u64;
     let mut truncated = false;
+    let mut failed = 0usize;
+    let mut failure_notes: Vec<String> = Vec::new();
+    // Failure notes are evidence that collection was partial; cap the detail
+    // but keep the count exact.
+    let mut note = |message: String| {
+        failed += 1;
+        if failure_notes.len() < 5 {
+            failure_notes.push(message);
+        }
+    };
+    // Sorting first makes the file cap and the hashing budget choose the
+    // same subset on every machine: directory iteration order must never
+    // decide which evidence is kept.
     for entry in WalkDir::new(root)
         .follow_links(false)
         .max_depth(MAX_WALK_DEPTH)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| !ignored_entry(root, entry.path()))
     {
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                note(format!("a directory entry could not be read: {error}"));
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(canonical_path) = entry.path().canonicalize() else {
-            continue;
+        let canonical_path = match entry.path().canonicalize() {
+            Ok(canonical_path) => canonical_path,
+            Err(error) => {
+                note(format!(
+                    "{} could not be resolved: {error}",
+                    entry.path().display()
+                ));
+                continue;
+            }
         };
         if !canonical_path.starts_with(root) {
             continue;
@@ -553,8 +580,15 @@ fn collect_evidence(
             truncated = true;
             break;
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                note(format!(
+                    "{} could not be statted: {error}",
+                    entry.path().display()
+                ));
+                continue;
+            }
         };
         let size_bytes = metadata.len();
         let relative_path = entry
@@ -568,7 +602,13 @@ fn collect_evidence(
             && likely_evidence_file(entry.path())
         {
             hash_budget += size_bytes;
-            hash_file(root, &canonical_path).ok()
+            match hash_file(root, &canonical_path, size_bytes) {
+                Ok(digest) => Some(digest),
+                Err(error) => {
+                    note(format!("{relative_path} could not be hashed: {error}"));
+                    None
+                }
+            }
         } else {
             None
         };
@@ -613,6 +653,13 @@ fn collect_evidence(
     )];
     if truncated {
         collection_limits.push("The file limit was reached; some paths were not evaluated.".into());
+    }
+    if failed > 0 {
+        collection_limits.push(format!(
+            "{failed} evidence entr{} could not be fully collected; the assessment is missing them.",
+            if failed == 1 { "y was" } else { "ies were" }
+        ));
+        collection_limits.extend(failure_notes);
     }
     Ok(EvidenceSnapshot {
         root_label: root.to_string_lossy().into_owned(),
@@ -667,7 +714,7 @@ fn likely_evidence_file(path: &Path) -> bool {
         })
 }
 
-fn hash_file(root: &Path, path: &Path) -> Result<String, std::io::Error> {
+fn hash_file(root: &Path, path: &Path, expected_len: u64) -> Result<String, std::io::Error> {
     let canonical_before = path.canonicalize()?;
     if !canonical_before.starts_with(root) {
         return Err(std::io::Error::new(
@@ -683,12 +730,32 @@ fn hash_file(root: &Path, path: &Path) -> Result<String, std::io::Error> {
             "evidence path is not a regular file",
         ));
     }
+    if opened_metadata.len() > MAX_HASH_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "evidence file exceeds the per-file hashing budget",
+        ));
+    }
+    if opened_metadata.len() != expected_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "evidence file changed before it could be hashed",
+        ));
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 32 * 1024];
+    let mut total = 0u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
+        }
+        total += count as u64;
+        if total > MAX_HASH_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "evidence file grew past the hashing budget while being read",
+            ));
         }
         hasher.update(&buffer[..count]);
     }
@@ -712,7 +779,10 @@ fn hash_file(root: &Path, path: &Path) -> Result<String, std::io::Error> {
 #[cfg(unix)]
 fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.len() == right.len()
+        && left.modified().ok() == right.modified().ok()
 }
 
 #[cfg(not(unix))]
@@ -785,5 +855,94 @@ mod tests {
         let root = Path::new("/project");
         assert!(ignored_entry(root, Path::new("/project/node_modules")));
         assert!(!ignored_entry(root, Path::new("/project/docs")));
+    }
+
+    #[test]
+    fn evidence_hashing_refuses_a_changed_or_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("notes.md");
+        std::fs::write(&file, "hello").unwrap();
+        // The walk recorded 5 bytes; the metadata now reports a different
+        // length, so the hash is refused rather than trusted.
+        let error = hash_file(&root, &file, 11).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        // A file over the per-file budget is refused before reading it all.
+        let big = root.join("big.md");
+        let big_data = vec![b'x'; MAX_HASH_FILE_BYTES as usize + 1];
+        std::fs::write(&big, &big_data).unwrap();
+        let error = hash_file(&root, &big, big_data.len() as u64).unwrap_err();
+        assert!(error.to_string().contains("budget"), "{error}");
+        // The matching-length file still hashes.
+        std::fs::write(&file, "hello").unwrap();
+        assert!(hash_file(&root, &file, 5).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_flags_a_same_inode_file_whose_content_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "short").unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        std::fs::write(&file, "a much longer body than before").unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert!(!same_file(&before, &after));
+    }
+
+    #[test]
+    fn the_hashing_budget_selects_the_same_files_regardless_of_creation_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // Sixteen files fill the 32 MiB budget exactly; the seventeenth, and
+        // the one that would sort last, then receives no hash. Created in
+        // reverse order, so the old unsorted walk would hash `z.md` and miss
+        // an early file instead.
+        let chunk = vec![0u8; MAX_HASH_FILE_BYTES as usize];
+        for name in (0..16).rev() {
+            std::fs::write(dir.path().join(format!("a{name:02}.md")), &chunk).unwrap();
+        }
+        std::fs::write(dir.path().join("z.md"), b"late").unwrap();
+
+        let root = dir.path().canonicalize().unwrap();
+        let repository = crate::findings::repository::FindingsRepository::open_in_memory().unwrap();
+        let snapshot = collect_evidence(&root, &repository).unwrap();
+        let hashed: Vec<&str> = snapshot
+            .files
+            .iter()
+            .filter(|file| file.content_sha256.is_some())
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(hashed.len(), 16, "{hashed:?}");
+        assert!(hashed.contains(&"a00.md"), "{hashed:?}");
+        assert!(!hashed.contains(&"z.md"), "{hashed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_collection_records_when_a_directory_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("notes.md"), "# notes\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root ignores mode bits, so the failure cannot be
+        // observed; the test then passes vacuously after restoring access.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let root = dir.path().canonicalize().unwrap();
+        let repository = crate::findings::repository::FindingsRepository::open_in_memory().unwrap();
+        let snapshot = collect_evidence(&root, &repository).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            snapshot
+                .collection_limits
+                .iter()
+                .any(|note| note.contains("could not be fully collected")),
+            "{:?}",
+            snapshot.collection_limits
+        );
     }
 }

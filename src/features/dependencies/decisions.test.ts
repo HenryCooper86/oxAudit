@@ -62,6 +62,15 @@ it('never replaces a local workspace link with a registry command or upgrades in
   expect(upgradeGroups([local])[0].command).toBeNull();
   expect(upgradeGroups([vuln([{introduced:'2.0.0'},{fixed:'2.0.1'}])])[0].candidate).toBeNull();
 });
+it('refuses an advisory fixed version that could break out of the quoted npm argument',()=>{
+  // `parseSemver` ignores build metadata after `+`, so the comparator accepts
+  // this while the raw string still reaches the shell. Shell validation must
+  // not borrow the comparator's leniency.
+  const hostile="1.0.1+build';printf PWNED;#";
+  const group=upgradeGroups([vuln([{introduced:'0'},{fixed:hostile}])])[0];
+  expect(group.candidate).toBe(hostile);
+  expect(group.command).toBeNull();
+});
 it('malformed raw ranges are unknown instead of crashing the decision view',()=>{
   const malformed=vuln(fixed);
   malformed.affectedEvidence!.records[0].ranges=[null] as unknown as NonNullable<typeof malformed.affectedEvidence>['records'][0]['ranges'];

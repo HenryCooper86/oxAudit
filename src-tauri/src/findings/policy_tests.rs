@@ -181,6 +181,22 @@ fn missing_policy_has_an_explicit_missing_status() {
 }
 
 #[test]
+fn a_project_directory_that_cannot_be_read_is_not_a_project_without_a_policy() {
+    // A checkout that is gone says nothing about its policy. Reported as
+    // missing, the decisions on record would be reconciled away as if the
+    // policy file had been deleted.
+    let root = tempfile::tempdir().unwrap();
+    let loaded = load_policy(root.path().join("gone")).unwrap();
+    assert_eq!(
+        loaded.status(),
+        &PolicyStatus::Invalid {
+            message: UNAVAILABLE_PROJECT_MESSAGE.to_owned()
+        }
+    );
+    assert!(loaded.policy().is_none());
+}
+
+#[test]
 fn valid_policy_hashes_the_exact_authoritative_bytes_and_is_stable_on_reload() {
     let root = tempfile::tempdir().unwrap();
     write_policy(root.path(), VALID_POLICY.as_bytes());

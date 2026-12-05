@@ -330,6 +330,9 @@ impl FileSyntax {
 pub struct SyntaxSpans {
     comments: Vec<Range<usize>>,
     strings: Vec<Range<usize>>,
+    /// The interpolations inside string literals: code that the enclosing
+    /// string's range must not swallow.
+    interpolations: Vec<Range<usize>>,
     /// False when no grammar covered this file, so nothing may be suppressed.
     analyzed: bool,
 }
@@ -364,10 +367,22 @@ impl SyntaxSpans {
         if self.comments.iter().any(|span| span.contains(&offset)) {
             return Context::Comment;
         }
-        if self.strings.iter().any(|span| span.contains(&offset)) {
-            return Context::StringLiteral;
+        // The innermost enclosing span decides: an interpolation is code even
+        // though it lies inside its string's range, and a string inside an
+        // interpolation is a string again.
+        let innermost = |spans: &[Range<usize>]| {
+            spans
+                .iter()
+                .filter(|span| span.contains(&offset))
+                .map(|span| span.start)
+                .max()
+        };
+        let string = innermost(&self.strings);
+        match innermost(&self.interpolations) {
+            Some(interpolation) if Some(interpolation) > string => Context::Code,
+            _ if string.is_some() => Context::StringLiteral,
+            _ => Context::Code,
         }
-        Context::Code
     }
 
     /// Should a source-pattern match at this offset be reported?
@@ -501,9 +516,9 @@ fn is_comment_kind(kind: &str) -> bool {
 
 /// Node kinds that are string-like across the supported grammars.
 ///
-/// Interpolated templates are included: the literal parts are text, and while
-/// an interpolation can contain real code, a source rule matching *inside* a
-/// template is far more often prose than a live sink.
+/// Interpolated templates are included, so their literal parts are text. The
+/// interpolations themselves are carved back out as code by [`collect`]:
+/// `` `${eval(x)}` `` is the same call as `eval(x)` written anywhere else.
 fn is_string_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -522,10 +537,12 @@ fn is_string_kind(kind: &str) -> bool {
             | "interpreted_string_literal_content"
             // PHP: `encapsed_string` is the double-quoted form, which is the
             // one that carries prose. Heredocs are marked whole so the body
-            // and its delimiters go together.
+            // and its delimiters go together. A nowdoc cannot interpolate, so
+            // its body is one literal.
             | "encapsed_string"
             | "heredoc"
             | "heredoc_body"
+            | "nowdoc_body"
             // Ruby: `%w[..]` word arrays, and a heredoc whose body the grammar
             // hangs beside the assignment rather than inside it.
             | "bare_string"
@@ -547,6 +564,22 @@ fn is_string_kind(kind: &str) -> bool {
             // Swift's ordinary "..." literal and its text.
             | "line_string_literal"
             | "line_str_text"
+    )
+}
+
+/// Node kinds that hold a string's interpolation: the expression between the
+/// braces, wrapped in its delimiters.
+fn is_interpolation_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        // JavaScript and TypeScript: `${…}`.
+        "template_substitution"
+            // Python, Ruby, C#, Kotlin.
+            | "interpolation"
+            // Swift.
+            | "interpolated_expression"
+            // Java.
+            | "string_interpolation"
     )
 }
 
@@ -604,9 +637,22 @@ fn collect(root: Node<'_>, spans: &mut SyntaxSpans) {
         }
         if is_string_kind(kind) {
             spans.strings.push(node.byte_range());
-            // Keep descending: a template literal's interpolations are code,
-            // and the enclosing span already covers the textual parts.
         }
+        if is_interpolation_kind(kind) {
+            spans.interpolations.push(node.byte_range());
+        } else if matches!(kind, "encapsed_string" | "heredoc_body") {
+            // PHP hangs the expressions of a double-quoted or heredoc string
+            // directly on the string, with no interpolation node of their own.
+            let mut cursor = node.walk();
+            for child in node
+                .children(&mut cursor)
+                .filter(|child| child.is_named() && !is_string_kind(child.kind()))
+            {
+                spans.interpolations.push(child.byte_range());
+            }
+        }
+        // Keep descending: what a string contains is classified again, and a
+        // nested string is still a string.
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             stack.push(child);
@@ -834,6 +880,80 @@ mod tests {
         assert_eq!(
             spans.context_at(offset_of(source, "exec.Command(")),
             Context::Comment
+        );
+    }
+
+    #[test]
+    fn code_inside_an_interpolation_is_code() {
+        // The expression between the braces is the same call written
+        // anywhere else; only the literal text around it is a string.
+        for (language, source, call) in [
+            (
+                "javascript",
+                "const r = `head ${eval(userInput)} tail`;\n",
+                "eval(",
+            ),
+            (
+                "typescript",
+                "const r = `head ${eval(userInput)} tail`;\n",
+                "eval(",
+            ),
+            ("python", "x = f\"head {eval(y)} tail\"\n", "eval("),
+            ("ruby", "x = \"head #{eval(a)} tail\"\n", "eval("),
+            (
+                "csharp",
+                "var x = $\"head {Process.Start(cmd)} tail\";\n",
+                "Process.Start(",
+            ),
+            (
+                "kotlin",
+                "val x = \"\"\"head ${exec(a)} tail\"\"\";\n",
+                "exec(",
+            ),
+            ("swift", "let x = \"head \\(eval(b)) tail\";\n", "eval("),
+            (
+                "java",
+                "class A { String s = STR.\"head \\{eval(x)} tail\"; }\n",
+                "eval(",
+            ),
+            (
+                "php",
+                "<?php\n$x = \"head {$obj->eval($a)} tail\";\n",
+                "eval(",
+            ),
+        ] {
+            let spans = analyze(source, language);
+            assert!(spans.analyzed(), "{language}");
+            let call = source.find(call).expect("call in fixture");
+            let literal = source.find("tail").expect("literal in fixture");
+            assert_eq!(
+                spans.context_at(call),
+                Context::Code,
+                "{language}: {source:?}"
+            );
+            assert_eq!(
+                spans.context_at(literal),
+                Context::StringLiteral,
+                "{language}: {source:?}"
+            );
+        }
+
+        // A string inside an interpolation is a string again.
+        let source = "const r = `${foo(\"bar eval(x)\")}`;\n";
+        let spans = analyze(source, "javascript");
+        assert_eq!(
+            spans.context_at(source.find("eval(x)").expect("nested call")),
+            Context::StringLiteral
+        );
+    }
+
+    #[test]
+    fn a_php_nowdoc_is_one_literal() {
+        let source = "<?php\n$x = <<<'EOT'\neval(x);\nEOT;\n";
+        let spans = analyze(source, "php");
+        assert_eq!(
+            spans.context_at(source.find("eval(x)").expect("body")),
+            Context::StringLiteral
         );
     }
 }

@@ -255,3 +255,71 @@ fn inventory_queries_reject_invalid_bounds_and_missing_runs() {
         )
         .is_err());
 }
+
+#[test]
+fn inventory_reads_agree_on_which_runs_hold_a_complete_inventory() {
+    let repository = FindingsRepository::open_in_memory().unwrap();
+    let mut eligible = 0;
+    for (n, kind) in [
+        RunKind::Source,
+        RunKind::Secrets,
+        RunKind::Dependencies,
+        RunKind::Binary,
+        RunKind::Firmware,
+        RunKind::Image,
+        RunKind::History,
+        RunKind::Import,
+        RunKind::ExternalEvidence,
+        RunKind::Verification,
+        RunKind::Yara,
+        RunKind::Template,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = saved_run(&repository, kind, n as u64 + 1);
+        let holds = holds_inventory(&run);
+        assert_eq!(
+            holds,
+            matches!(
+                kind,
+                RunKind::Dependencies
+                    | RunKind::Binary
+                    | RunKind::Image
+                    | RunKind::Firmware
+                    | RunKind::Import
+            ),
+            "{kind:?}"
+        );
+        assert_eq!(
+            repository
+                .inventory_page(&run.id, &ResultPageQuery::default())
+                .is_ok(),
+            holds,
+            "{kind:?}"
+        );
+        eligible += usize::from(holds);
+    }
+    for state in [
+        RunState::Queued,
+        RunState::Detecting,
+        RunState::Failed,
+        RunState::Cancelled,
+        RunState::Incomplete,
+    ] {
+        let mut run = Run::queued(RunKind::Dependencies, format!("/unfinished/{state:?}"), 2);
+        run.state = state;
+        repository.canonical_create_run(&run).unwrap();
+        assert!(!holds_inventory(&run), "{state:?}");
+        assert!(
+            repository
+                .inventory_page(&run.id, &ResultPageQuery::default())
+                .is_err(),
+            "{state:?}"
+        );
+    }
+    let page = repository
+        .inventory_runs_page(&ResultPageQuery::default())
+        .unwrap();
+    assert_eq!((page.total, page.items.len()), (eligible, eligible));
+}

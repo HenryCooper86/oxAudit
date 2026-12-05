@@ -431,18 +431,45 @@ fn the_benchmark_runs_the_committed_corpus() {
 
 #[test]
 fn the_benchmark_gate_fails_below_the_requested_floor() {
-    let corpus = corpus_root();
+    // The committed corpus now scores a perfect 100%: the gate needs an
+    // imperfection to trip, so build a one-fixture corpus whose expected
+    // secret is not present. Nothing fires, precision is undefined, and a
+    // perfect floor must refuse the run.
+    let corpus = tempfile::tempdir().unwrap();
+    std::fs::write(
+        corpus.path().join("probe.txt"),
+        "no secrets here, just prose\n",
+    )
+    .unwrap();
+    let suite = serde_json::json!({
+        "id": "oxaudit.gate-probe",
+        "version": "1.0.0",
+        "targets": [{
+            "id": "probe",
+            "inputPath": "probe.txt",
+            "inputSha256": "9beea5c567039cdaf99f2ed1b6b5d252c84fe22e37c8ea284a088bdb2a4d8288",
+            "language": null,
+            "scannerFamilies": ["secret"],
+            "ruleId": "generic-api-key",
+            "expected": [{"ruleId": "generic-api-key", "minimum": 1}],
+            "expectedAbsent": []
+        }]
+    });
+    std::fs::write(
+        corpus.path().join("suite.json"),
+        serde_json::to_string_pretty(&suite).unwrap(),
+    )
+    .unwrap();
+
     let output = run(&[
         "benchmark",
         "--corpus",
-        &corpus.to_string_lossy(),
-        // Unreachable by construction, so this asserts the gate fires rather
-        // than asserting a particular quality level.
+        &corpus.path().to_string_lossy(),
         "--min-precision",
-        "101",
+        "100",
         "-q",
     ]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 }
 
 #[test]
@@ -1378,7 +1405,7 @@ fn validation_is_opt_in_and_reports_unchecked_without_a_validator() {
     assert_eq!(code(&output), 0);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("validated 0 secret(s)"),
+        stderr.contains("attempted 0 secret(s)"),
         "the summary line reports what validation did: {stderr}"
     );
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -2391,7 +2418,7 @@ fn vex_claims_import_trust_and_suggest_from_the_command_line() {
     // Import an OpenVEX document marking the fixture advisory not affected
     // for exactly this package identity.
     let vex = serde_json::json!({
-        "@context": "https://openvex.dev/context",
+        "@context": "https://openvex.dev/ns/v0.2.0",
         "@id": "https://example.com/vex/e2e",
         "statements": [{
             "vulnerability": { "name": "CVE-2099-1234" },
@@ -3230,7 +3257,7 @@ fn offline_image_scan(
     dump: Vec<u8>,
     ecosystem: &str,
     image: &dyn Fn(&Path) -> PathBuf,
-) -> serde_json::Value {
+) -> (i32, serde_json::Value) {
     let server = DumpServer::start(dump);
     let workspace = tempfile::tempdir().expect("workspace");
     let db = workspace.path().join("advisories.sqlite3");
@@ -3260,13 +3287,8 @@ fn offline_image_scan(
         "--format",
         "json",
     ]);
-    assert_eq!(
-        code(&output),
-        0,
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let exit = code(&output);
+    (exit, serde_json::from_slice(&output.stdout).unwrap())
 }
 
 fn component<'a>(document: &'a serde_json::Value, product: &str) -> &'a serde_json::Value {
@@ -3282,7 +3304,7 @@ fn component<'a>(document: &'a serde_json::Value, product: &str) -> &'a serde_js
 fn image_scans_answer_rpm_packages_offline() {
     // Rocky files advisories under the source RPM (`openssl`); the image
     // installs the binary `openssl-libs` built from it.
-    let document = offline_image_scan(
+    let (exit, document) = offline_image_scan(
         rpm_dump_zip("Rocky Linux:9", "openssl"),
         "Rocky Linux:9",
         &|dir| {
@@ -3293,6 +3315,7 @@ fn image_scans_answer_rpm_packages_offline() {
             )
         },
     );
+    assert_eq!(exit, 0, "a complete image scan exits clean");
     let openssl = component(&document, "openssl-libs");
     let vulnerabilities = openssl["vulnerabilities"].as_array().unwrap();
     assert_eq!(vulnerabilities.len(), 1, "{openssl}");
@@ -3305,11 +3328,15 @@ fn a_rhel_image_with_one_stream_downloaded_is_incomplete_coverage() {
     // Red Hat names binary RPMs and splits releases into streams; with only
     // baseos downloaded the appstream half is named as uncovered, never
     // silently treated as clean.
-    let document = offline_image_scan(
+    let (exit, document) = offline_image_scan(
         rpm_dump_zip("Red Hat:enterprise_linux:9::baseos", "openssl-libs"),
         "Red Hat:enterprise_linux:9::baseos",
         &|dir| rpm_image_tar(dir, "ubi9.tar", b"ID=\"rhel\"\nVERSION_ID=\"9.4\"\n"),
     );
+    // Partial inventory is not a clean CI result: the incomplete run must exit
+    // non-zero (exit 3) even though the one stream it did see found nothing
+    // at or above the fail-on threshold.
+    assert_eq!(exit, 3, "an incomplete image scan exits 3, not 0");
     let openssl = component(&document, "openssl-libs");
     assert_eq!(
         openssl["vulnerabilities"].as_array().unwrap().len(),
@@ -3881,6 +3908,277 @@ fn an_invalid_config_stops_a_staged_scan_before_it_writes_anything() {
     );
 }
 
+#[test]
+fn an_empty_staged_scan_still_prints_its_report_and_honours_output() {
+    let repo = tempfile::tempdir().unwrap();
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let path = repo.path().to_string_lossy().into_owned();
+    // The document on stdout is what a pipeline parses: "nothing staged",
+    // not a silent success with no output.
+    let output = run(&["scan", &path, "--staged", "--quiet", "--format", "json"]);
+    assert_eq!(code(&output), 0);
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("a JSON document on stdout");
+    assert_eq!(document["findings"], serde_json::json!([]));
+    assert_eq!(document["summary"]["totalFindings"], 0);
+    let warnings = document["summary"]["coverageWarnings"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert_eq!(warnings, 0);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no staged files"));
+    // --output receives the same document instead of leaving no file behind.
+    let report = repo.path().join("staged.json");
+    let output = run(&[
+        "scan",
+        &path,
+        "--staged",
+        "--quiet",
+        "--format",
+        "json",
+        "--output",
+        report.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&output), 0);
+    assert!(stdout(&output).is_empty());
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).expect("--output writes the report"))
+            .unwrap();
+    assert_eq!(document["summary"]["totalFindings"], 0);
+    // The text report says the same.
+    let output = run(&["scan", &path, "--staged", "--quiet"]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(stdout(&output), "No findings in 0 file(s).\n");
+}
+
+#[test]
+fn a_staged_scan_stopped_by_the_byte_budget_exits_3_and_says_so_even_quietly() {
+    let repo = tempfile::tempdir().unwrap();
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let path = repo.path().to_string_lossy().into_owned();
+    // One blob past the 64 MiB scanned-bytes budget, admitted by an explicit
+    // cap: it is the budget, not the per-blob skip, that stops the scan.
+    let mut content = String::with_capacity(64 * 1024 * 1024 + 64);
+    while content.len() <= 64 * 1024 * 1024 {
+        content.push_str("inert generated fixture text\n");
+    }
+    std::fs::write(repo.path().join("generated.txt"), content).unwrap();
+    git_in(repo.path(), &["add", "generated.txt"]);
+    let report = repo.path().join("staged.json");
+    let output = run(&[
+        "scan",
+        &path,
+        "--staged",
+        "--quiet",
+        "--max-file-size",
+        "130560",
+        "--format",
+        "json",
+        "--output",
+        report.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code(&output),
+        3,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout(&output).is_empty());
+    // --quiet hides progress; it must not hide an incomplete scan.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Staged scan stopped early: total scanned-bytes budget reached"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not evaluated"), "{stderr}");
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    let warnings = document["summary"]["coverageWarnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("total scanned-bytes budget reached"),
+        "{warnings:?}"
+    );
+    assert_eq!(document["summary"]["totalFindings"], 0);
+}
+
+#[test]
+fn a_staged_scan_outside_a_checkout_passes_and_an_unusable_path_is_a_usage_error() {
+    // The hook runs wherever git was invoked; outside a checkout there is
+    // nothing to block.
+    let plain = tempfile::tempdir().unwrap();
+    let output = run(&[
+        "scan",
+        plain.path().to_str().unwrap(),
+        "--staged",
+        "--quiet",
+    ]);
+    assert_eq!(code(&output), 0);
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("not a git repository; nothing staged to scan"));
+    assert!(stdout(&output).is_empty());
+    // A path that cannot locate a repository is the caller's mistake.
+    let missing = plain.path().join("missing");
+    let output = run(&["scan", missing.to_str().unwrap(), "--staged", "--quiet"]);
+    assert_eq!(code(&output), 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is not a directory"));
+    let file = plain.path().join("notes.txt");
+    std::fs::write(&file, "not a directory").unwrap();
+    let output = run(&["scan", file.to_str().unwrap(), "--staged", "--quiet"]);
+    assert_eq!(code(&output), 2);
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn a_staged_object_missing_from_the_database_fails_the_scan() {
+    let repo = staged_repo();
+    let path = repo.path().to_string_lossy().into_owned();
+    // A damaged object database: the index still names the blob, but git can
+    // no longer serve it. The stage was not evaluated, so it cannot pass.
+    let oid = Command::new("git")
+        .current_dir(repo.path())
+        .args(["rev-parse", ":.env"])
+        .output()
+        .unwrap();
+    let oid = String::from_utf8(oid.stdout).unwrap().trim().to_owned();
+    std::fs::remove_file(
+        repo.path()
+            .join(format!(".git/objects/{}/{}", &oid[..2], &oid[2..])),
+    )
+    .unwrap();
+    let output = run(&["scan", &path, "--staged", "--quiet"]);
+    assert_eq!(code(&output), 3);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing from the object database"));
+    assert!(stdout(&output).is_empty());
+}
+
+/// Run the CLI from `dir` with `bin` as its whole `PATH`: the `git` that
+/// directory holds is the only git the hardened command can find.
+#[cfg(unix)]
+fn run_with_path(arguments: &[&str], dir: &Path, bin: &Path) -> Output {
+    cli()
+        .args(arguments)
+        .current_dir(dir)
+        .env("PATH", bin)
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_WORKSPACE")
+        .output()
+        .expect("cli runs")
+}
+
+/// A directory whose `git` fails with `complaint` on stderr and git's exit
+/// status for fatal errors, the way a checkout it refuses to serve makes the
+/// real one fail.
+#[cfg(unix)]
+fn failing_git(complaint: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let git = bin.path().join("git");
+    std::fs::write(
+        &git,
+        format!("#!/bin/sh\necho '{complaint}' >&2\nexit 128\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_scan_fails_when_git_is_missing_or_broken() {
+    let repo = staged_repo();
+    let path = repo.path().to_string_lossy().into_owned();
+    let scan = ["scan", &path, "--staged", "--quiet"];
+    // No git to run at all.
+    let nowhere = tempfile::tempdir().unwrap();
+    let output = run_with_path(&scan, repo.path(), nowhere.path());
+    assert_eq!(
+        code(&output),
+        3,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("git could not be run"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout(&output).is_empty());
+    // Git present and failing for another reason: exit 3, with git's own
+    // complaint, instead of a clean "not a repository".
+    let broken = failing_git("fatal: fixture: this checkout cannot be served");
+    let output = run_with_path(&scan, repo.path(), broken.path());
+    assert_eq!(
+        code(&output),
+        3,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot resolve the git repository containing"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("fatal: fixture: this checkout cannot be served"),
+        "{stderr}"
+    );
+    // Only git's own "not a git repository" is the answer that passes.
+    let outside =
+        failing_git("fatal: not a git repository (or any of the parent directories): .git");
+    let output = run_with_path(&scan, repo.path(), outside.path());
+    assert_eq!(code(&output), 0);
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("not a git repository; nothing staged to scan"));
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn hook_commands_refuse_outside_a_checkout() {
+    let plain = tempfile::tempdir().unwrap();
+    for subcommand in ["install", "uninstall", "status"] {
+        let output = cli()
+            .args(["hook", subcommand])
+            .current_dir(plain.path())
+            .env_remove("GITHUB_ACTIONS")
+            .output()
+            .unwrap();
+        assert_eq!(code(&output), 3, "{subcommand}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must run inside a git repository"),
+            "{subcommand}"
+        );
+        assert!(stdout(&output).is_empty(), "{subcommand}");
+    }
+    assert!(!plain.path().join(".git").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_commands_say_when_git_cannot_serve_the_checkout() {
+    let repo = staged_repo();
+    let broken = failing_git("fatal: fixture: this checkout cannot be served");
+    for subcommand in ["install", "status"] {
+        let output = run_with_path(&["hook", subcommand], repo.path(), broken.path());
+        assert_eq!(
+            code(&output),
+            3,
+            "{subcommand}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("fatal: fixture: this checkout cannot be served"),
+            "{subcommand}"
+        );
+        assert!(stdout(&output).is_empty(), "{subcommand}");
+    }
+    assert!(!repo.path().join(".git/hooks/pre-commit").exists());
+}
+
 fn go_stdlib_dump_zip() -> Vec<u8> {
     let advisory = serde_json::json!({
         "id": "GO-2099-0001",
@@ -3907,7 +4205,7 @@ fn go_stdlib_dump_zip() -> Vec<u8> {
 
 #[test]
 fn image_scans_answer_go_stdlib_offline() {
-    let document = offline_image_scan(go_stdlib_dump_zip(), "Go", &|dir| {
+    let (exit, document) = offline_image_scan(go_stdlib_dump_zip(), "Go", &|dir| {
         let binary = oxaudit_parsers::go_buildinfo::encode_for_tests(
             "go1.22.4",
             "path\texample.com/app\nmod\texample.com/app\t(devel)\t\ndep\tgolang.org/x/net\tv0.17.0\th1:a=\n",
@@ -3924,6 +4222,7 @@ fn image_scans_answer_go_stdlib_offline() {
         std::fs::write(&path, builder.into_inner().expect("image tar")).expect("write image");
         path
     });
+    assert_eq!(exit, 0, "a complete image scan exits clean");
     let stdlib = component(&document, "go-stdlib");
     let vulnerabilities = stdlib["vulnerabilities"].as_array().unwrap();
     assert_eq!(vulnerabilities.len(), 1, "{stdlib}");
@@ -6164,4 +6463,247 @@ http:
         assert_eq!(code(&listed), 0, "{}", stderr(&listed));
         assert!(stdout(&listed).contains(&run_id));
     }
+}
+
+// --- CLI core/ci/sca audit regressions
+
+#[test]
+fn audit_scan_json_contains_the_persistence_receipt() {
+    let project = project();
+    let output = run(&[
+        "scan",
+        project.path().to_str().unwrap(),
+        "--format",
+        "json",
+        "--quiet",
+    ]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["persistence"]["status"], "saved");
+    assert!(!report["findings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn audit_junit_fail_on_new_marks_introduced_cases_failed() {
+    let project = project();
+    let baseline = project.path().join("baseline.json");
+    std::fs::write(&baseline, r#"{"findings":[]}"#).unwrap();
+    let output = run(&[
+        "scan",
+        project.path().to_str().unwrap(),
+        "--baseline",
+        baseline.to_str().unwrap(),
+        "--fail-on-new",
+        "high",
+        "--format",
+        "junit",
+        "--quiet",
+    ]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(!report.contains("failures=\"0\""), "{report}");
+    assert!(report.contains("<failure message="), "{report}");
+}
+
+#[test]
+fn audit_equivalent_rule_pack_paths_are_applied_once() {
+    let packs = tempfile::tempdir().unwrap();
+    rule_pack_fixture(packs.path());
+    let project = rule_pack_project();
+    let output = cli()
+        .current_dir(packs.path())
+        .args([
+            "scan",
+            project.path().to_str().unwrap(),
+            "--rule-pack-file",
+            "pack.toml",
+            "--rule-pack-file",
+            "./pack.toml",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(stderr(&output).contains("Applying 1 rule pack(s)"));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let matches = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["ruleId"] == "rulepack.e2e/source.e2e-marker")
+        .count();
+    assert_eq!(matches, 1);
+}
+
+fn audit_external_corpus() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let sources = directory
+        .path()
+        .join("src/main/java/org/owasp/benchmark/testcode");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        sources.join("BenchmarkTest00002.java"),
+        "class T { void f() throws Exception { Runtime.getRuntime().exec(\"ls -la\"); } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("expectedresults-1.2.csv"),
+        "# test name, category, real vulnerability, cwe\nBenchmarkTest00002,cmdi,false,78\n",
+    )
+    .unwrap();
+    directory
+}
+
+#[test]
+fn audit_external_score_breach_is_a_findings_exit() {
+    let corpus = audit_external_corpus();
+    let output = run(&[
+        "external-benchmark",
+        "--path",
+        corpus.path().to_str().unwrap(),
+        "--min-score",
+        "1",
+        "--json",
+        "--quiet",
+    ]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["cases"], 1);
+}
+
+#[test]
+fn audit_non_finite_thresholds_are_rejected_before_loading_a_corpus() {
+    for arguments in [
+        vec![
+            "benchmark",
+            "--corpus",
+            "/definitely/not/here",
+            "--min-precision",
+            "NaN",
+        ],
+        vec![
+            "benchmark",
+            "--corpus",
+            "/definitely/not/here",
+            "--min-recall",
+            "inf",
+        ],
+        vec![
+            "external-benchmark",
+            "--path",
+            "/definitely/not/here",
+            "--min-score",
+            "NaN",
+        ],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(code(&output), 2, "{arguments:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains("finite"), "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn audit_monitor_validates_usage_before_creating_databases() {
+    let workspace = tempfile::tempdir().unwrap();
+    let findings = workspace.path().join("private/findings.sqlite");
+    let advisories = workspace.path().join("private/advisories.sqlite");
+    let output = run(&[
+        "monitor",
+        "--db",
+        findings.to_str().unwrap(),
+        "--advisory-db",
+        advisories.to_str().unwrap(),
+        "--format",
+        "junit",
+    ]);
+    assert_eq!(code(&output), 2);
+    assert!(!findings.exists());
+    assert!(!advisories.exists());
+
+    let output = run(&[
+        "monitor",
+        "--db",
+        findings.to_str().unwrap(),
+        "--advisory-db",
+        advisories.to_str().unwrap(),
+        "--output",
+        workspace
+            .path()
+            .join("missing/report.json")
+            .to_str()
+            .unwrap(),
+    ]);
+    assert_eq!(code(&output), 2);
+    assert!(!findings.exists());
+    assert!(!advisories.exists());
+}
+
+#[test]
+fn audit_monitor_empty_or_invalid_inputs_are_not_clean() {
+    let workspace = tempfile::tempdir().unwrap();
+    let findings = workspace.path().join("private/findings.sqlite");
+    let advisories = workspace.path().join("private/advisories.sqlite");
+    oxaudit_lib::findings::repository::FindingsRepository::open(&findings).unwrap();
+    oxaudit_lib::advisories::store::AdvisoryDb::open(&advisories).unwrap();
+    let output = run(&[
+        "monitor",
+        "--db",
+        findings.to_str().unwrap(),
+        "--advisory-db",
+        advisories.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code(&output), 3, "{}", stderr(&output));
+    assert!(stdout(&output).contains("No completed dependency runs"));
+
+    std::fs::write(&advisories, "not sqlite").unwrap();
+    let output = run(&[
+        "monitor",
+        "--db",
+        findings.to_str().unwrap(),
+        "--advisory-db",
+        advisories.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code(&output), 3);
+    assert!(
+        stderr(&output).contains("cannot open"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn audit_sca_report_only_junit_has_no_failed_policy_cases() {
+    let project = cargo_project(Some(DENY_UNKNOWN));
+    let output = run(&[
+        "sca",
+        project.path().to_str().unwrap(),
+        "--offline",
+        "--quiet",
+        "--report-only",
+        "--format",
+        "junit",
+    ]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(report.contains("failures=\"0\""), "{report}");
+    assert!(report.contains("--report-only"), "{report}");
+}
+
+#[test]
+fn audit_empty_portfolio_cannot_pass_the_deny_gate() {
+    let workspace = tempfile::tempdir().unwrap();
+    let db = workspace.path().join("private/findings.sqlite");
+    oxaudit_lib::findings::repository::FindingsRepository::open(&db).unwrap();
+    let output = run(&[
+        "portfolio",
+        "summary",
+        "--db",
+        db.to_str().unwrap(),
+        "--fail-on-deny",
+    ]);
+    assert_eq!(code(&output), 3, "{}", stderr(&output));
+    assert!(stdout(&output).contains("No completed dependency runs"));
 }

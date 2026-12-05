@@ -3,17 +3,6 @@ use serde::{Deserialize, Serialize};
 
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    RunStarted,
-    StageChanged,
-    ArtifactDiscovered,
-    ObservationEmitted,
-    Warning,
-    RunTerminal,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunEvent {
@@ -23,19 +12,6 @@ pub enum RunEvent {
     ObservationEmitted { observation_id: ObservationId },
     Warning { code: String, message: String },
     RunTerminal { state: RunState },
-}
-
-impl RunEvent {
-    pub fn event_kind(&self) -> EventKind {
-        match self {
-            Self::RunStarted => EventKind::RunStarted,
-            Self::StageChanged { .. } => EventKind::StageChanged,
-            Self::ArtifactDiscovered { .. } => EventKind::ArtifactDiscovered,
-            Self::ObservationEmitted { .. } => EventKind::ObservationEmitted,
-            Self::Warning { .. } => EventKind::Warning,
-            Self::RunTerminal { .. } => EventKind::RunTerminal,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

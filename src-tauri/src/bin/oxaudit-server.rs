@@ -83,34 +83,63 @@ fn resolve_token(args: &Args, data_dir: &std::path::Path) -> Result<String, Stri
     // the token up again after a restart without it ever appearing in a
     // shell history line.
     let token_path = data_dir.join("server-token");
-    if let Ok(existing) = std::fs::read_to_string(&token_path) {
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            eprintln!(
-                "Reusing the access token stored at {}",
-                token_path.display()
-            );
-            return Ok(trimmed.to_string());
-        }
+    if let Some(token) = stored_token(&token_path)? {
+        eprintln!(
+            "Reusing the access token stored at {}",
+            token_path.display()
+        );
+        return Ok(token);
     }
     let token = uuid::Uuid::new_v4().to_string();
-    if let Some(parent) = token_path.parent() {
-        oxaudit_lib::private_storage::ensure_private_dir(parent)
-            .map_err(|error| format!("cannot prepare the data directory: {error}"))?;
-    }
-    std::fs::write(&token_path, format!("{token}\n"))
+    // Written through a private temporary file that is owner-only before it
+    // holds the token, then renamed into place: there is no moment at which
+    // the secret exists with default permissions, and a failure to protect
+    // it stops the server instead of being dropped.
+    oxaudit_lib::private_storage::atomic_write(&token_path, format!("{token}\n").as_bytes())
         .map_err(|error| format!("cannot store the generated token: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let permissions = if cfg!(unix) { " (chmod 600)" } else { "" };
     eprintln!(
-        "Generated a new access token, stored at {} (chmod 600):\n\n  {}\n",
+        "Generated a new access token, stored at {}{permissions}:\n\n  {}\n",
         token_path.display(),
         token
     );
     Ok(token)
+}
+
+/// The token a previous start stored, when this start may rely on it.
+///
+/// On Unix the file must be readable by its owner alone — the standard the
+/// findings database is held to. A token other users can read has already
+/// leaked, so it is refused with the reason instead of being reused.
+fn stored_token(path: &std::path::Path) -> Result<Option<String>, String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Not a token anyone kept: replace it with a fresh one.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(format!("cannot read the stored access token: {error}")),
+    };
+    let trimmed = existing.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|error| format!("cannot inspect the stored access token: {error}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "the access token stored at {} is readable by other users (mode {:o}); it may \
+                 have leaked — delete it to generate a new one, or restrict it with chmod 600",
+                path.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn home_dir() -> std::path::PathBuf {
@@ -159,5 +188,32 @@ fn main() {
     if let Err(error) = oxaudit_lib::server::run(config) {
         eprintln!("oxaudit-server: {error}");
         std::process::exit(3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_stored_token_is_reused_only_when_it_is_private_to_its_owner() {
+        use super::stored_token;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("server-token");
+        assert_eq!(stored_token(&path), Ok(None), "nothing stored yet");
+
+        std::fs::write(&path, "first-token\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(stored_token(&path), Ok(Some("first-token".into())));
+
+        // What a create-then-chmod write leaves behind when the chmod fails:
+        // readable by others, so refused rather than reused.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let error = stored_token(&path).expect_err("a shared token is refused");
+        assert!(error.contains("chmod 600"), "{error}");
+
+        std::fs::write(&path, "   \n").expect("write");
+        assert_eq!(stored_token(&path), Ok(None), "a blank file holds no token");
     }
 }

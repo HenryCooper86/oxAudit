@@ -46,12 +46,17 @@ pub struct PackageNote {
 /// how a component silently fails to match any CVE at all — which is exactly
 /// the defect that makes grype's `mariadb 1:11.8.6-0+deb13u1` and
 /// cve-bin-tool's `11.8.6` fail to merge into one row.
+///
+/// The revision follows the final hyphen, as dpkg splits a version, because
+/// the upstream number may hold hyphens of its own: `1.0-rc1-1` is the
+/// pre-release `1.0-rc1`, not the later release `1.0`.
 pub fn upstream_version(raw: &str) -> String {
     let without_epoch = raw.split_once(':').map(|(_, rest)| rest).unwrap_or(raw);
-    let cut = without_epoch
-        .find(['-', '+'])
-        .unwrap_or(without_epoch.len());
-    let upstream = without_epoch[..cut].trim();
+    let without_revision = without_epoch
+        .rsplit_once('-')
+        .map_or(without_epoch, |(upstream, _)| upstream);
+    let cut = without_revision.find('+').unwrap_or(without_revision.len());
+    let upstream = without_revision[..cut].trim();
     // `~` sorts before the release. A pre-release after it (`1.0~rc1`) is
     // part of the upstream number and stays, so it never merges with `1.0`;
     // a repack or backport tag (`~dfsg`, `~ds1`, `~22.04`, `~bpo12`) is
@@ -174,7 +179,8 @@ pub fn read(bytes: &[u8]) -> Option<PackageNote> {
             )
         };
         let end = offset.checked_add(size)?;
-        let Some(segment) = bytes.get(offset..end.min(bytes.len())) else {
+        // A segment that runs past the file is truncated, not shorter.
+        let Some(segment) = bytes.get(offset..end) else {
             continue;
         };
         if let Some(note) = scan_notes(segment, little_endian) {
@@ -190,19 +196,19 @@ fn scan_notes(segment: &[u8], little_endian: bool) -> Option<PackageNote> {
         little_endian,
     };
     let mut cursor = 0usize;
-    while cursor + 12 <= segment.len() {
+    // Every declared extent, the padding included, must lie inside the
+    // segment. A note that runs past it is truncated, not shorter, and
+    // nothing after it can be located.
+    while segment.get(cursor..cursor.checked_add(12)?).is_some() {
         let name_size = reader.u32_at(cursor)? as usize;
         let desc_size = reader.u32_at(cursor + 4)? as usize;
         let note_type = reader.u32_at(cursor + 8)?;
-        cursor += 12;
-
-        let name_end = cursor.checked_add(name_size)?;
-        let name = segment.get(cursor..name_end.min(segment.len()))?;
-        cursor = cursor.checked_add(align4(name_size)?)?;
-
-        let desc_end = cursor.checked_add(desc_size)?;
-        let desc = segment.get(cursor..desc_end.min(segment.len()))?;
-        cursor = cursor.checked_add(align4(desc_size)?)?;
+        let body = &segment[cursor + 12..];
+        let name = body.get(..name_size)?;
+        let after_name = body.get(align4(name_size)?..)?;
+        let desc = after_name.get(..desc_size)?;
+        let after_desc = after_name.get(align4(desc_size)?..)?;
+        cursor = segment.len() - after_desc.len();
 
         let owner = name.split(|&b| b == 0).next().unwrap_or_default();
         if note_type == NOTE_TYPE_PACKAGE && owner == NOTE_OWNER {
@@ -290,13 +296,66 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_elf_yields_nothing_rather_than_panicking() {
-        // Firmware images are untrusted input; a malformed header must not be
-        // able to stop a scan.
+    fn a_truncated_elf_yields_nothing_rather_than_a_partial_note() {
+        // Firmware images are untrusted input. A file that stops anywhere
+        // inside a declared extent holds no complete note, and what is left
+        // must not be read as a shorter one: cutting only the padding after
+        // the JSON leaves a payload that still parses.
         let elf = elf_with_note(b"FDO", NOTE_TYPE_PACKAGE, REAL_PAYLOAD);
-        for cut in [4, 8, 0x20, 0x40, 0x50, elf.len() - 1] {
-            let _ = read(&elf[..cut.min(elf.len())]);
+        for cut in 0..elf.len() {
+            assert_eq!(read(&elf[..cut]), None, "truncated to {cut} bytes");
         }
+        assert_eq!(read(&elf).map(|note| note.name), Some("libzstd".into()));
+    }
+
+    /// One note entry whose header declares `name_size` and `desc_size`,
+    /// followed by exactly the bytes supplied.
+    fn note_entry(name_size: u32, desc_size: u32, body: &[u8]) -> Vec<u8> {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&name_size.to_le_bytes());
+        entry.extend_from_slice(&desc_size.to_le_bytes());
+        entry.extend_from_slice(&NOTE_TYPE_PACKAGE.to_le_bytes());
+        entry.extend_from_slice(body);
+        entry
+    }
+
+    #[test]
+    fn a_note_declaring_more_than_the_segment_holds_is_not_shortened_to_fit() {
+        // Clamping a declared extent to the bytes present would read an
+        // intact prefix as the whole payload.
+        let json = br#"{"type":"deb","name":"libzstd","version":"1.0-rc1-1"}"#;
+        let padding = (4 - json.len() % 4) % 4;
+        assert!(
+            padding > 0,
+            "the payload must need padding for this test to matter"
+        );
+        let mut complete = Vec::new();
+        complete.extend_from_slice(b"FDO\0");
+        complete.extend_from_slice(json);
+        complete.resize(complete.len() + padding, 0);
+        assert_eq!(
+            scan_notes(&note_entry(4, json.len() as u32, &complete), true).map(|note| note.version),
+            Some("1.0-rc1-1".into()),
+            "a note with its padding is read"
+        );
+        let mut unpadded = Vec::new();
+        unpadded.extend_from_slice(b"FDO\0");
+        unpadded.extend_from_slice(json);
+        assert_eq!(
+            scan_notes(&note_entry(4, json.len() as u32, &unpadded), true),
+            None,
+            "the descriptor's padding is missing"
+        );
+        assert_eq!(
+            scan_notes(&note_entry(4, json.len() as u32 + 4, &complete), true),
+            None,
+            "the descriptor declares more than the segment holds"
+        );
+        assert_eq!(
+            scan_notes(&note_entry(64, json.len() as u32, &complete), true),
+            None,
+            "the name declares more than the segment holds"
+        );
     }
 
     #[test]
@@ -349,6 +408,26 @@ mod tests {
         assert_eq!(upstream_version("1.2~22.04.1"), "1.2");
         assert_eq!(upstream_version("5.1~bpo12+1"), "5.1");
         assert_eq!(upstream_version("3.0~precise1"), "3.0");
+    }
+
+    #[test]
+    fn a_hyphenated_pre_release_is_not_collapsed_into_its_release() {
+        // dpkg splits at the final hyphen, so the upstream number may hold
+        // hyphens of its own. Cutting at the first one turned the installed
+        // pre-release `1.0-rc1` into the later release `1.0`.
+        assert_eq!(upstream_version("1.0-rc1-1"), "1.0-rc1");
+        assert_eq!(upstream_version("1.0-rc1-1~deb13u1"), "1.0-rc1");
+        assert_eq!(upstream_version("1.0-rc1+dfsg-1"), "1.0-rc1");
+        assert_eq!(upstream_version("1:1.0-RC1-1"), "1.0-RC1");
+        assert_eq!(upstream_version("1.0.0-alpha.2-3"), "1.0.0-alpha.2");
+        // A revision that is only a revision still goes.
+        assert_eq!(upstream_version("1.2.3-4"), "1.2.3");
+        assert_eq!(upstream_version("1.2.3-4.fc38"), "1.2.3");
+        // With no revision the whole version is upstream.
+        assert_eq!(upstream_version("1.2.3"), "1.2.3");
+        assert_eq!(upstream_version("1.0~rc1"), "1.0~rc1");
+        assert_eq!(upstream_version("1.2.3+dfsg1"), "1.2.3");
+        assert_eq!(upstream_version("1:2.0~beta2"), "2.0~beta2");
     }
 
     #[test]

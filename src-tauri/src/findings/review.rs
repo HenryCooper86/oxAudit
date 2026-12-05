@@ -15,13 +15,6 @@ use super::{
 };
 use crate::triage::gates::{Disposition, GateVerdict, Triage, ALL_GATES};
 
-pub fn validate_review(
-    request: &ReviewRequest,
-    authoritative_category: &str,
-) -> Result<(), CommandError> {
-    validate_review_at(request, authoritative_category, Utc::now())
-}
-
 fn validate_review_at(
     request: &ReviewRequest,
     authoritative_category: &str,

@@ -4,10 +4,14 @@ import { TargetInput } from "../../components/workbench/TargetInput";
 import { Button, Input, Switch } from "../../components/ui";
 import { InlineState } from "../../components/workbench/InlineState";
 import type { ProjectContext, RecentProject, ScanProgress } from "../../lib/types";
-import type {
-  SourceScanOptionKey,
-  SourceScanOptionsState,
-  SourceScanOptionValues,
+import {
+  isValidMaxFileSizeKb,
+  MAX_FILE_SIZE_KB_DEFAULT,
+  MAX_FILE_SIZE_KB_MAX,
+  MAX_FILE_SIZE_KB_MIN,
+  type SourceScanOptionKey,
+  type SourceScanOptionsState,
+  type SourceScanOptionValues,
 } from "../../lib/sourceScanOptions";
 import { fmtDateTime } from "../../lib/format";
 import { serverMode } from "../../lib/transport";
@@ -56,7 +60,8 @@ export function SourceTargetPanel(props: {
   const values = options.values;
   const noCategories = !values.scanSecrets && !values.scanVulnerabilities;
   const policyInvalid = project?.policy.status === "invalid";
-  const runDisabled = props.blocked || !path.trim() || !project || running || !options.resolved || noCategories || policyInvalid;
+  const maxFileSizeInvalid = !isValidMaxFileSizeKb(values.maxFileSizeKb);
+  const runDisabled = props.blocked || !path.trim() || !project || running || !options.resolved || noCategories || policyInvalid || maxFileSizeInvalid;
 
   return (
     <section aria-label="Source scan target" className={`rounded-md border bg-surface-secondary p-4 ${activeDrop ? "border-accent bg-accent-subtle" : "border-border"}`}>
@@ -107,15 +112,31 @@ export function SourceTargetPanel(props: {
                 <Input
                   type="number"
                   value={values.maxFileSizeKb}
-                  min={1}
-                  max={10240}
-                  onChange={(event) => onOptionChange("maxFileSizeKb", Number(event.target.value) || 1024)}
+                  min={MAX_FILE_SIZE_KB_MIN}
+                  max={MAX_FILE_SIZE_KB_MAX}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    // An empty field resets to the default; anything else keeps
+                    // what was typed so the control never desyncs, and the Run
+                    // gate rejects non-integers and out-of-range values.
+                    if (raw.trim() === "") {
+                      onOptionChange("maxFileSizeKb", MAX_FILE_SIZE_KB_DEFAULT);
+                      return;
+                    }
+                    onOptionChange("maxFileSizeKb", Number(raw));
+                  }}
                   disabled={running}
+                  aria-invalid={maxFileSizeInvalid || undefined}
                   className="h-7 w-24 text-right font-mono text-[12px] tabular-nums"
                 />
                 KB
               </label>
             </div>
+            {maxFileSizeInvalid && (
+              <p role="alert" className="mt-2 text-[11px] text-error">
+                Max file size must be a whole number between {MAX_FILE_SIZE_KB_MIN} and {MAX_FILE_SIZE_KB_MAX} KB.
+              </p>
+            )}
             <label className="mt-3 block text-[12px] text-text-secondary">
               Rule pack files (comma-separated paths, applied to this scan only)
               <Input

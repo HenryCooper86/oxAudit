@@ -65,7 +65,36 @@ pub(crate) fn open_private_append(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+/// Open an existing private file for append-only writes. Unlike
+/// `open_private_append` this never creates the file: appending to a session
+/// whose transcript is missing must fail loudly, not silently restart it.
+pub(crate) fn open_existing_private_append(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.append(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let file = options
+        .open(path)
+        .map_err(|error| format!("cannot open private file: {error}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("cannot protect private file: {error}"))?;
+    }
+
+    Ok(file)
+}
+
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "private file path has no parent directory".to_string())?;

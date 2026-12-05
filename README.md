@@ -1279,6 +1279,10 @@ your machine does not get to put your credentials on the wire casually:
   as HTTP 200 with `{"ok": false}` in the body, so for Slack exactly that
   one boolean is read and the rest of the body is discarded like everything
   else.
+- **No redirects, bounded waits.** Each check runs on a dedicated client that
+  never follows a redirect — so a provider answer cannot hand the credential
+  to another host — and that bounds every request in time and body size. A
+  check that cannot finish stays unverified rather than guessing.
 - **Honest verdicts.** `VERIFIED LIVE` means the provider authenticated it:
   rotate now. `rejected by provider` is **not** a licence to skip rotation —
   the credential may work elsewhere or be re-enabled. Unchecked stays

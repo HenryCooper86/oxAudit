@@ -45,7 +45,10 @@ export function BulkReviewBar(props: {
 
   const apply = () => {
     if (!validation.valid || saving) return;
-    void onApply(buildBulkRequests(projectId, visible, selection, draft));
+    const requests = buildBulkRequests(projectId, visible, selection, draft);
+    // The parent chunks a large Select all into the backend's per-save cap and
+    // aggregates the result, so `onApply` receives the full request once.
+    void onApply(requests);
   };
 
   return (

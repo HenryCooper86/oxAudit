@@ -36,6 +36,7 @@ import {
 } from "../features/source-scan/resultsModel";
 import {
   EMPTY_SELECTION,
+  chunkBulkRequests,
   pruneToVisible,
   selectAll,
   selectRange,
@@ -57,6 +58,9 @@ import {
   editSourceScanOption,
   hydrateSourceScanOptions,
   hydrateSourceScanOptionsFromProject,
+  isValidMaxFileSizeKb,
+  MAX_FILE_SIZE_KB_MAX,
+  MAX_FILE_SIZE_KB_MIN,
   resolveSourceScanOptionsUnavailable,
   type SourceScanOptionKey,
   type SourceScanOptionValues,
@@ -68,7 +72,9 @@ import type {
   FindingScope,
   ProjectContext,
   RecentProject,
+  ReviewRecord,
   ReviewRequest,
+  BulkReviewFailure,
   ScanProgress,
   ScanRunDetail,
   ScanRunSummary,
@@ -154,6 +160,7 @@ export function SourceScanPage(): JSX.Element {
   const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [targetError, setTargetError] = useState<CommandError | null>(null);
+  const [runLoadError, setRunLoadError] = useState<string | null>(null);
   const [operationError, setOperationError] = useState<CommandError | null>(null);
   const [operationRetry, setOperationRetry] = useState<
     | { kind: "scan" }
@@ -291,6 +298,7 @@ export function SourceScanPage(): JSX.Element {
           if (disposed || !loaded) return;
           setProject(loaded.context);
           setRuns(loaded.runs);
+          setRunLoadError(loaded.runLoadError);
           if (unsaved) { setRun(unsaved); setPagedRun(false); }
           else if (loaded.run) {
             // Automatic target/context hydration must not clobber the run the
@@ -359,6 +367,7 @@ export function SourceScanPage(): JSX.Element {
       setRuns([]);
       setRun(null);
       setTargetError(null);
+      setRunLoadError(null);
       setOperationError(null);
       setOperationRetry(null);
       setCancelled(false);
@@ -415,6 +424,21 @@ export function SourceScanPage(): JSX.Element {
     ) {
       return;
     }
+    // The Run button is disabled for an out-of-range max file size, but the
+    // invalid-policy override and the scan retry path both reach here without
+    // the button; enforce the bound centrally so a fractional or oversized
+    // value can never reach the backend from any entry point.
+    if (!isValidMaxFileSizeKb(values.maxFileSizeKb)) {
+      setOperationError(
+        normalizeCommandError(
+          new Error(
+            `Max file size must be a whole number between ${MAX_FILE_SIZE_KB_MIN} and ${MAX_FILE_SIZE_KB_MAX} KB.`,
+          ),
+          "Maximum file size is out of range.",
+        ),
+      );
+      return;
+    }
 
     const ownership = acquireScan("source", target, "Scanning source");
     if (ownership === null) return;
@@ -431,6 +455,7 @@ export function SourceScanPage(): JSX.Element {
     setOperationError(null);
     setOperationRetry(null);
     setCancelled(false);
+    setRunLoadError(null);
     setProgress(null);
     try {
       const runtime = await resolveRuntimeProject(target, api.setActiveProject);
@@ -616,8 +641,20 @@ export function SourceScanPage(): JSX.Element {
     setCancelling(true);
     try {
       await cancelActiveScan();
-      if (!useScanWorkStore.getState().active?.cancelling) throw new Error("Cancellation unavailable");
-      push("info", "Cancelling scan…");
+      const active = useScanWorkStore.getState().active;
+      if (active?.cancelling) {
+        push("info", "Cancelling scan…");
+        return;
+      }
+      // `cancelActiveScan` declined to cancel because the backend already
+      // settled this work; the in-flight scan promise publishes the settled
+      // result rather than a cancellation.
+      if (active?.terminalStatus) {
+        cancellingRef.current = false;
+        setCancelling(false);
+        return;
+      }
+      throw new Error("Cancellation unavailable");
     } catch {
       cancellingRef.current = false;
       setCancelling(false);
@@ -809,25 +846,34 @@ export function SourceScanPage(): JSX.Element {
     setBulkSaving(true);
     setBulkFailures(0);
     try {
-      const outcome = await api.saveFindingReviews(requests);
-      if (generation !== runLoadGenerationRef.current) return;
-      setBulkFailures(outcome.failures.length);
+      // The backend caps a single bulk save at 1,000 requests; run each batch
+      // in sequence and aggregate, so a large Select all records every finding
+      // and a failure in any batch is surfaced alongside the others.
+      const recorded: ReviewRecord[] = [];
+      const failures: BulkReviewFailure[] = [];
+      for (const batch of chunkBulkRequests(requests)) {
+        const outcome = await api.saveFindingReviews(batch);
+        if (generation !== runLoadGenerationRef.current) return;
+        recorded.push(...outcome.recorded);
+        failures.push(...outcome.failures);
+      }
+      setBulkFailures(failures.length);
       // The selection is cleared only on a clean run. After a partial one the
       // reviewer keeps their selection so they can see what they acted on.
-      if (outcome.failures.length === 0) {
+      if (failures.length === 0) {
         setSelection(EMPTY_SELECTION);
         bulkAnchor.current = null;
-        push("success", `${outcome.recorded.length} reviews recorded.`);
+        push("success", `${recorded.length} reviews recorded.`);
       } else {
         push(
           "info",
-          `${outcome.recorded.length} recorded, ${outcome.failures.length} not applied.`,
+          `${recorded.length} recorded, ${failures.length} not applied.`,
         );
       }
       const refreshed = await api.loadSourceRunMetadata(run.runId);
       if (generation !== runLoadGenerationRef.current || refreshed.runId !== requestedRunId) return;
       restoreMetadata(refreshed);
-      setReviewAnnouncement(`${outcome.recorded.length} reviews recorded.`);
+      setReviewAnnouncement(`${recorded.length} reviews recorded.`);
     } catch (error) {
       if (generation === runLoadGenerationRef.current) setReviewError(normalizeCommandError(error));
     } finally {
@@ -1009,9 +1055,16 @@ export function SourceScanPage(): JSX.Element {
         <div className="grid items-start gap-4 min-[980px]:grid-cols-[minmax(0,1fr)_20rem]">
           <div className="grid gap-4">
             <SeverityTrend runs={runs} />
-            {!run && (
+            {!run && runLoadError ? (
+              <InlineState
+                tone="unavailable"
+                title="Saved results unavailable"
+                description={runLoadError}
+                action={<Button variant="outline" onClick={() => { settledRevisionRef.current = null; setLoadVersion((value) => value + 1); }}>Retry loading saved results</Button>}
+              />
+            ) : !run ? (
               <InlineState tone="idle" title="Project ready" description="No completed source scan has been saved for this project yet." />
-            )}
+            ) : null}
           </div>
           <RunHistory
             runs={runs}

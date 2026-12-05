@@ -46,6 +46,7 @@ const vscode = __importStar(require("vscode"));
 const node_child_process_1 = require("node:child_process");
 const cli_1 = require("./cli");
 const findings_1 = require("./findings");
+const report_1 = require("./report");
 const INSTALL_URL = 'https://github.com/HenryCooper86/oxAudit#install';
 const DIAGNOSTIC_SOURCE = 'oxaudit';
 let collection;
@@ -104,35 +105,6 @@ function toDiagnostic(finding) {
     diagnostic.source = DIAGNOSTIC_SOURCE;
     diagnostic.code = finding.ruleId;
     return diagnostic;
-}
-function isFinding(value) {
-    if (!value || typeof value !== 'object') {
-        return false;
-    }
-    const f = value;
-    return (typeof f.filePath === 'string' &&
-        typeof f.line === 'number' &&
-        typeof f.column === 'number' &&
-        typeof f.ruleId === 'string' &&
-        typeof f.severity === 'string' &&
-        typeof f.title === 'string');
-}
-function parseReport(stdout) {
-    let parsed;
-    try {
-        parsed = JSON.parse(stdout);
-    }
-    catch {
-        throw new Error('oxaudit-cli produced malformed output (expected JSON on stdout).');
-    }
-    if (!parsed || typeof parsed !== 'object' || !('findings' in parsed)) {
-        throw new Error('oxaudit-cli output is missing the "findings" array.');
-    }
-    const findings = parsed.findings;
-    if (!Array.isArray(findings) || !findings.every(isFinding)) {
-        throw new Error('oxaudit-cli output has an unexpected "findings" shape.');
-    }
-    return { summary: undefined, findings };
 }
 function runCli(cliPath, args, cwd) {
     return new Promise((resolve, reject) => {
@@ -196,7 +168,7 @@ async function scanWorkspace() {
     statusBar.tooltip = 'oxAudit: scan in progress';
     try {
         const { stdout } = await runCli(cliPath, (0, cli_1.scanArguments)(folder.uri.fsPath, await cacheDirFor(cliPath, folder.uri.fsPath)), folder.uri.fsPath);
-        const report = parseReport(stdout);
+        const report = (0, report_1.parseReport)(stdout);
         // Findings the project's review policy dismissed are not diagnostics.
         const findings = (0, findings_1.reportableFindings)(report.findings);
         const truncated = findings.length > maxFindings;
@@ -214,10 +186,16 @@ async function scanWorkspace() {
         for (const [key, diagnostics] of byFile) {
             collection.set(vscode.Uri.parse(key), diagnostics);
         }
-        statusBar.text = `$(shield) oxAudit: ${capped.length} findings`;
-        statusBar.tooltip = truncated
-            ? `oxAudit: showing the first ${capped.length} findings (capped by oxaudit.maxFindings). Click to re-scan.`
-            : 'oxAudit: click to re-scan';
+        // A count of findings alone reads as "this is all there is". A coverage
+        // warning changes the icon, and the tooltip says what was left out.
+        statusBar.text = `${report.coverage.coverageWarnings.length > 0 ? '$(warning)' : '$(shield)'} oxAudit: ${capped.length} findings`;
+        statusBar.tooltip = [
+            truncated
+                ? `oxAudit: showing the first ${capped.length} findings (capped by oxaudit.maxFindings).`
+                : `oxAudit: ${capped.length} findings.`,
+            ...(0, report_1.describeCoverage)(report.coverage),
+            'Click to re-scan.',
+        ].join('\n');
     }
     catch (error) {
         setIdleStatus();

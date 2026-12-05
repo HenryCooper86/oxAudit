@@ -118,6 +118,7 @@ describe("AI markdown links", () => {
       },
       raw: {},
       osv: null,
+      enrichmentWarnings: [],
     };
     render(
       <CveDossier

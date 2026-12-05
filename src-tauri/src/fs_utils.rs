@@ -433,6 +433,7 @@ pub fn collect_source_files_bounded(
         match entry {
             Ok(entry) => {
                 let Some(canonical_path) = selection_resolved.resolve(entry.path()) else {
+                    skipped += 1;
                     continue;
                 };
                 if !canonical_path.is_file() {

@@ -38,6 +38,8 @@ use crate::{
 pub use super::domain::PolicyStatus;
 
 const INVALID_POLICY_MESSAGE: &str = "The project policy is invalid.";
+const UNAVAILABLE_PROJECT_MESSAGE: &str =
+    "The project directory cannot be read, so its policy was not evaluated.";
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -340,7 +342,16 @@ fn load_policy_with_hook(
 ) -> Result<LoadedPolicy, CommandError> {
     let (_, policy_dir, _) = match unix_fs::open_project_policy_dir(project_root, false) {
         Ok(handles) => handles,
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(missing_policy()),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+            // ENOENT answers for a project directory that is gone as well as
+            // for a project without a policy, and only the second says the
+            // policy decisions on record no longer apply.
+            return Ok(if unix_fs::project_root_is_openable(project_root) {
+                missing_policy()
+            } else {
+                unavailable_project_policy()
+            });
+        }
         Err(_) => return Ok(invalid_loaded_policy()),
     };
     load_policy_from_unix_dir(&policy_dir, hook)
@@ -371,11 +382,16 @@ fn load_policy_with_hook(
     mut hook: impl FnMut(IoStage),
 ) -> Result<LoadedPolicy, CommandError> {
     let policy_dir = project_root.join(".oxaudit");
+    if windows_fs::open_directory(project_root).is_err() {
+        return Ok(unavailable_project_policy());
+    }
     if windows_fs::open_directory(&policy_dir).is_err() {
-        return if policy_dir.exists() {
-            Ok(invalid_loaded_policy())
-        } else {
-            Ok(missing_policy())
+        return match std::fs::symlink_metadata(&policy_dir) {
+            // Present but not openable — a dangling link, a file: unreadable,
+            // not absent.
+            Ok(_) => Ok(invalid_loaded_policy()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(missing_policy()),
+            Err(_) => Ok(invalid_loaded_policy()),
         };
     }
     hook(IoStage::BeforePolicyOpen);
@@ -399,6 +415,9 @@ fn load_policy_with_hook(
 ) -> Result<LoadedPolicy, CommandError> {
     let policy_dir = project_root.as_ref().join(".oxaudit");
     let policy_path = policy_dir.join("policy.json");
+    if !fs::metadata(project_root).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(unavailable_project_policy());
+    }
 
     let directory_metadata = match fs::symlink_metadata(&policy_dir) {
         Ok(metadata) => metadata,
@@ -589,6 +608,7 @@ pub(crate) fn reproject_or_clear_orphaned_policy_review(
     ))
 }
 
+#[cfg(test)]
 pub fn update_policy_decision(
     project_root: impl AsRef<Path>,
     finding: &Finding,
@@ -635,6 +655,7 @@ fn update_policy_decision_with_test_hook(
     update_policy_decision_core(project_root, finding, request, now, failure, hook)
 }
 
+#[cfg(test)]
 fn update_policy_decision_core(
     project_root: &Path,
     finding: &Finding,
@@ -3145,6 +3166,16 @@ fn invalid_loaded_policy() -> LoadedPolicy {
     }
 }
 
+fn unavailable_project_policy() -> LoadedPolicy {
+    LoadedPolicy {
+        status: PolicyStatus::Invalid {
+            message: UNAVAILABLE_PROJECT_MESSAGE.to_owned(),
+        },
+        policy: None,
+        authoritative_bytes: None,
+    }
+}
+
 fn hash_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -3456,6 +3487,14 @@ mod unix_fs {
         } else {
             Ok(unsafe { File::from_raw_fd(fd) })
         }
+    }
+
+    /// Whether the project root is a directory that can be opened.
+    pub(super) fn project_root_is_openable(project_root: &Path) -> bool {
+        project_root
+            .canonicalize()
+            .and_then(|canonical| open_directory(&canonical))
+            .is_ok()
     }
 
     pub(super) fn open_project_policy_dir(

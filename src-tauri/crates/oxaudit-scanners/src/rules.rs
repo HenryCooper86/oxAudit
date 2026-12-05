@@ -366,28 +366,7 @@ impl CompiledRulePack {
             })
             .collect()
     }
-
-    pub fn scan_text(&self, engine: RuleEngine, text: &str) -> Vec<RuleMatch> {
-        self.pack
-            .rules
-            .iter()
-            .zip(&self.regexes)
-            .filter(|(rule, _)| rule.engine == engine)
-            .flat_map(|(rule, regex)| {
-                regex.captures_iter(text).filter_map(move |captures| {
-                    let matched = captures.get(0)?;
-                    Some(RuleMatch {
-                        rule_id: rule.id.clone(),
-                        start: matched.start(),
-                        end: matched.end(),
-                        captured_value: captures.get(1).map(|value| value.as_str().to_string()),
-                    })
-                })
-            })
-            .collect()
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use oxaudit_domain::CreationMethod;
@@ -455,7 +434,7 @@ mod tests {
     #[test]
     fn valid_pack_compiles_and_matches() {
         let compiled = CompiledRulePack::compile(pack(vec![rule()])).unwrap();
-        let hits = compiled.scan_text(RuleEngine::SourceRegex, "eval(userInput)");
+        let hits = compiled.scan_rule(0, "eval(userInput)");
         assert_eq!(hits[0].captured_value.as_deref(), Some("userInput"));
     }
 

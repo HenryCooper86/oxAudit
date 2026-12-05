@@ -28,9 +28,6 @@ fn repository_with_deleted_leak() -> tempfile::TempDir {
     git(&["commit", "-m", "delete historical fixture"]);
     temp
 }
-fn http() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().build().unwrap()
-}
 
 #[tokio::test]
 #[cfg(unix)]
@@ -42,7 +39,6 @@ async fn history_workflow_preserves_whitespace_in_the_existing_repository_direct
     let repository = crate::findings::repository::FindingsRepository::open_in_memory().unwrap();
     let outcome = scan_history_workflow(
         &repository,
-        &http(),
         target.to_string_lossy().into_owned(),
         false,
         &Arc::new(AtomicBool::new(false)),
@@ -75,7 +71,6 @@ async fn durable_history_reloads_and_exports_redacted_immutable_blob_locations()
     let repository = crate::findings::repository::FindingsRepository::open(&db_path).unwrap();
     let outcome = scan_history_workflow(
         &repository,
-        &http(),
         root.path().to_string_lossy().into_owned(),
         false,
         &Arc::new(AtomicBool::new(false)),
@@ -144,7 +139,6 @@ async fn failed_and_pre_cancelled_history_attempts_are_durable_not_completed_emp
         let repository = crate::findings::repository::FindingsRepository::open_in_memory().unwrap();
         let error = scan_history_workflow(
             &repository,
-            &http(),
             root.path().to_string_lossy().into_owned(),
             false,
             &Arc::new(AtomicBool::new(cancelled)),
@@ -184,7 +178,6 @@ async fn history_projection_save_failure_preserves_failed_attempt_and_prior_grap
     connection.execute_batch("CREATE TRIGGER reject_history_projection BEFORE INSERT ON canonical_projections BEGIN SELECT RAISE(ABORT,'history save rejected'); END;").unwrap();
     assert!(scan_history_workflow(
         &repository,
-        &http(),
         root.path().to_string_lossy().into_owned(),
         false,
         &Arc::new(AtomicBool::new(false)),
@@ -209,7 +202,6 @@ async fn terminal_history_save_failure_keeps_saved_evidence_but_never_claims_com
     connection.execute_batch("CREATE TRIGGER reject_history_completion BEFORE UPDATE ON canonical_runs WHEN NEW.state='completed' BEGIN SELECT RAISE(ABORT,'terminal save rejected'); END;").unwrap();
     assert!(scan_history_workflow(
         &repository,
-        &http(),
         root.path().to_string_lossy().into_owned(),
         false,
         &Arc::new(AtomicBool::new(false)),

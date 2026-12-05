@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -106,9 +108,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ImportAnalysis, String> {
     {
         return inspect_sarif(&value, content_sha256);
     }
-    if value.get("@context").is_some()
-        && value.get("statements").and_then(Value::as_array).is_some()
-    {
+    if declares_openvex(value.get("@context")) {
         return inspect_openvex(&value, content_sha256);
     }
     if value.get("schemaVersion").and_then(Value::as_u64) == Some(1)
@@ -117,7 +117,35 @@ pub fn inspect(bytes: &[u8]) -> Result<ImportAnalysis, String> {
     {
         return inspect_oxaudit(&value, content_sha256);
     }
+    if value.get("@context").is_some() && value.get("statements").is_some() {
+        return Err("the report is not a supported oxAudit JSON, SARIF 2.1.0, CycloneDX, SPDX 2.3, or OpenVEX document: a document with @context and statements is OpenVEX only when @context is https://openvex.dev/ns/v0.2.0".into());
+    }
     Err("the report is not a supported oxAudit JSON, SARIF 2.1.0, CycloneDX, SPDX 2.3, or OpenVEX document".into())
+}
+
+/// The JSON-LD contexts that make a document OpenVEX v0.2.0, the revision
+/// whose statement fields this importer maps. The specification's documents
+/// carry the first; the second is the same context named by its fragment.
+const OPENVEX_CONTEXTS: [&str; 2] = [
+    "https://openvex.dev/ns/v0.2.0",
+    "https://openvex.dev/ns/v0.2.0#",
+];
+
+/// Whether a `@context` declares OpenVEX. JSON-LD also allows a list of
+/// contexts, where the OpenVEX one must appear. Any other context makes the
+/// document something else: its `statements` are not VEX statements until
+/// the document says so.
+fn declares_openvex(context: Option<&Value>) -> bool {
+    fn is_openvex(context: &Value) -> bool {
+        context
+            .as_str()
+            .is_some_and(|context| OPENVEX_CONTEXTS.contains(&context))
+    }
+    match context {
+        Some(Value::Array(contexts)) => contexts.iter().any(is_openvex),
+        Some(context) => is_openvex(context),
+        None => false,
+    }
 }
 
 fn inspect_oxaudit(value: &Value, content_sha256: String) -> Result<ImportAnalysis, String> {
@@ -220,6 +248,17 @@ pub fn native_license_projection(document: &Value) -> Option<&Value> {
     .then_some(projection)
 }
 
+/// An optional array member of a document or component record: absent, an
+/// array, or present with another type. The last is a malformed section: it
+/// is counted by the caller and never read as empty.
+fn array_section<'a>(value: &'a Value, key: &str) -> Result<Option<&'a [Value]>, ()> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => Ok(Some(items.as_slice())),
+        Some(_) => Err(()),
+    }
+}
+
 fn inspect_cyclonedx(value: &Value, content_sha256: String) -> Result<ImportAnalysis, String> {
     let spec = value
         .get("specVersion")
@@ -231,11 +270,14 @@ fn inspect_cyclonedx(value: &Value, content_sha256: String) -> Result<ImportAnal
         ));
     }
     let mut unmapped = Vec::new();
-    let mut components = value
-        .get("components")
-        .and_then(Value::as_array)
-        .map(|items| parse_components(items, ComponentDialect::CycloneDx, &mut unmapped))
-        .unwrap_or_default();
+    let mut components = match array_section(value, "components") {
+        Ok(Some(items)) => parse_components(items, ComponentDialect::CycloneDx, &mut unmapped),
+        Ok(None) => Vec::new(),
+        Err(()) => {
+            unmapped.push("CycloneDX components is not an array".into());
+            Vec::new()
+        }
+    };
     if let Some(root) = value.pointer("/metadata/component") {
         components.extend(parse_components(
             std::slice::from_ref(root),
@@ -249,11 +291,14 @@ fn inspect_cyclonedx(value: &Value, content_sha256: String) -> Result<ImportAnal
         &mut components,
         &mut unmapped,
     );
-    let vulnerabilities = value
-        .get("vulnerabilities")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let vulnerabilities = match array_section(value, "vulnerabilities") {
+        Ok(Some(items)) => items,
+        Ok(None) => &[],
+        Err(()) => {
+            unmapped.push("CycloneDX vulnerabilities is not an array".into());
+            &[]
+        }
+    };
     let external_claims = map_cyclonedx_vex(value, vulnerabilities, &content_sha256, &mut unmapped);
     let review_records = external_claims.len();
     let format = if vulnerabilities.is_empty() {
@@ -502,8 +547,7 @@ fn map_cyclonedx_vex(
     content_sha256: &str,
     unmapped: &mut Vec<String>,
 ) -> Vec<ExternalClaim> {
-    let mut component_refs = std::collections::BTreeSet::new();
-    collect_cyclonedx_refs(document.get("components"), &mut component_refs);
+    let reference_counts = count_component_references(document, ComponentDialect::CycloneDx);
     let producer = document
         .pointer("/metadata/tools/components/0/name")
         .and_then(Value::as_str)
@@ -545,15 +589,20 @@ fn map_cyclonedx_vex(
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let subjects = affected_records
-                        .iter()
-                        .filter_map(|affected| affected.get("ref").and_then(Value::as_str))
-                        .filter_map(valid_subject_identifier)
-                        .collect::<Vec<_>>();
-            let subjects_are_known = !subjects.is_empty()
-                && subjects.len() == affected_records.len()
-                && subjects
-                    .iter()
-                    .all(|subject| component_refs.contains(subject));
+                .iter()
+                .filter_map(|affected| affected_subject(affected, &reference_counts))
+                .collect::<Vec<_>>();
+            let subjects_are_known =
+                !subjects.is_empty() && subjects.len() == affected_records.len();
+            // A reference several components declare describes none of them.
+            let ambiguous = affected_records
+                .iter()
+                .filter_map(|affected| affected.get("ref").and_then(Value::as_str))
+                .find(|reference| {
+                    reference_counts
+                        .get(*reference)
+                        .is_some_and(|count| *count > 1)
+                });
             let detail = vulnerability
                 .pointer("/analysis/detail")
                 .and_then(Value::as_str)
@@ -572,6 +621,12 @@ fn map_cyclonedx_vex(
                 ));
                 return None;
             };
+            if let Some(reference) = ambiguous {
+                unmapped.push(format!(
+                    "CycloneDX vulnerability {index} affects reference {reference:?} shared by several components; the claim names no single component and was not mapped"
+                ));
+                return None;
+            }
             if !subjects_are_known || !qualified {
                 unmapped.push(format!(
                     "CycloneDX vulnerability {index} lacks exact component refs or a qualified non-affected rationale"
@@ -605,23 +660,55 @@ fn map_cyclonedx_vex(
         .collect()
 }
 
-fn collect_cyclonedx_refs(
-    components: Option<&Value>,
-    collected: &mut std::collections::BTreeSet<String>,
-) {
-    let Some(components) = components.and_then(Value::as_array) else {
-        return;
-    };
-    for component in components {
-        if let Some(reference) = component
-            .get("bom-ref")
-            .and_then(Value::as_str)
-            .and_then(valid_subject_identifier)
-        {
-            collected.insert(reference);
+/// How many component records declare each source reference. CycloneDX's
+/// metadata root and nested components count, and a malformed record counts
+/// as much as a usable one: a reference names exactly one component only
+/// when its count is 1.
+fn count_component_references(
+    document: &Value,
+    dialect: ComponentDialect,
+) -> BTreeMap<String, usize> {
+    fn count(value: &Value, dialect: ComponentDialect, counts: &mut BTreeMap<String, usize>) {
+        if let Some(reference) = source_reference(value, dialect) {
+            *counts.entry(reference).or_default() += 1;
         }
-        collect_cyclonedx_refs(component.get("components"), collected);
+        if matches!(dialect, ComponentDialect::CycloneDx) {
+            if let Some(children) = value.get("components").and_then(Value::as_array) {
+                for child in children {
+                    count(child, dialect, counts);
+                }
+            }
+        }
     }
+    let mut counts = BTreeMap::new();
+    let component_key = if matches!(dialect, ComponentDialect::Spdx) {
+        "packages"
+    } else {
+        "components"
+    };
+    if let Some(values) = document.get(component_key).and_then(Value::as_array) {
+        for value in values {
+            count(value, dialect, &mut counts);
+        }
+    }
+    if matches!(dialect, ComponentDialect::CycloneDx) {
+        if let Some(root) = document.pointer("/metadata/component") {
+            count(root, dialect, &mut counts);
+        }
+    }
+    counts
+}
+
+/// The subject a CycloneDX `affects` ref stands for: a usable identifier
+/// that exactly one component declares. A shared ref is ambiguous and an
+/// unknown one dangling; neither is a statement about a component.
+fn affected_subject(
+    affected: &Value,
+    reference_counts: &BTreeMap<String, usize>,
+) -> Option<String> {
+    let reference = affected.get("ref").and_then(Value::as_str)?;
+    let subject = valid_subject_identifier(reference)?;
+    (reference_counts.get(reference) == Some(&1)).then_some(subject)
 }
 
 fn map_sarif_location(result: &Value) -> Option<ExternalClaimLocation> {
@@ -721,8 +808,14 @@ fn parse_components(
         // A CycloneDX component may contain a complete nested inventory. A
         // malformed parent must not hide independently usable descendants.
         if matches!(dialect, ComponentDialect::CycloneDx) {
-            if let Some(children) = value.get("components").and_then(Value::as_array) {
-                components.extend(parse_components(children, dialect, unmapped));
+            match array_section(value, "components") {
+                Ok(Some(children)) => {
+                    components.extend(parse_components(children, dialect, unmapped))
+                }
+                Ok(None) => (),
+                Err(()) => unmapped.push(format!(
+                    "component/package {index} has a components field that is not an array; its nested components were not mapped"
+                )),
             }
         }
     }
@@ -800,8 +893,11 @@ fn parse_component(value: &Value, dialect: ComponentDialect) -> Option<ImportedC
                         property
                             .get("value")
                             .and_then(Value::as_str)?
+                            // A confidence is a finite number: anything
+                            // else is no statement and falls to the default.
                             .parse::<f32>()
                             .ok()
+                            .filter(|confidence| confidence.is_finite())
                     })
                     .flatten()
             })
@@ -883,36 +979,7 @@ fn map_dependencies(
     unmapped: &mut Vec<String>,
 ) {
     use std::collections::{BTreeMap, BTreeSet};
-    // Count source references before filtering malformed components: even an
-    // unusable record makes a duplicate reference ambiguous.
-    fn count_refs(value: &Value, dialect: ComponentDialect, counts: &mut BTreeMap<String, usize>) {
-        if let Some(reference) = source_reference(value, dialect) {
-            *counts.entry(reference).or_default() += 1;
-        }
-        if matches!(dialect, ComponentDialect::CycloneDx) {
-            if let Some(children) = value.get("components").and_then(Value::as_array) {
-                for child in children {
-                    count_refs(child, dialect, counts);
-                }
-            }
-        }
-    }
-    let mut counts = BTreeMap::new();
-    let component_key = if matches!(dialect, ComponentDialect::Spdx) {
-        "packages"
-    } else {
-        "components"
-    };
-    if let Some(values) = document.get(component_key).and_then(Value::as_array) {
-        for value in values {
-            count_refs(value, dialect, &mut counts);
-        }
-    }
-    if matches!(dialect, ComponentDialect::CycloneDx) {
-        if let Some(root) = document.pointer("/metadata/component") {
-            count_refs(root, dialect, &mut counts);
-        }
-    }
+    let counts = count_component_references(document, dialect);
     for (reference, count) in &counts {
         if *count > 1 {
             unmapped.push(format!("duplicate component reference {reference:?}; dependent relationships are ambiguous and were not mapped"));
@@ -1218,6 +1285,174 @@ mod tests {
     #[test]
     fn unsupported_documents_fail_closed() {
         assert!(inspect(br#"{"hello":"world"}"#).is_err());
+    }
+
+    #[test]
+    fn cyclonedx_vex_never_becomes_a_claim_about_an_ambiguous_component() {
+        // Several components answer to one bom-ref, so a vulnerability naming
+        // it describes none of them in particular and must not be filed
+        // against a single subject.
+        let analysis = inspect(br#"{
+            "bomFormat":"CycloneDX","specVersion":"1.6",
+            "metadata":{"component":{"bom-ref":"shared","name":"root"}},
+            "components":[
+                {"bom-ref":"dup","name":"a","components":[{"bom-ref":"nested-dup","name":"a.1"},{"bom-ref":"nested-dup"}]},
+                {"bom-ref":"dup","name":"b"},
+                {"bom-ref":"shared","name":"c"},
+                {"bom-ref":"unique","name":"d"}
+            ],
+            "vulnerabilities":[
+                {"id":"CVE-2024-1001","affects":[{"ref":"dup"}],"analysis":{"state":"exploitable"}},
+                {"id":"CVE-2024-1002","affects":[{"ref":"nested-dup"}],"analysis":{"state":"exploitable"}},
+                {"id":"CVE-2024-1003","affects":[{"ref":"shared"}],"analysis":{"state":"in_triage"}},
+                {"id":"CVE-2024-1004","affects":[{"ref":"unique"}],"analysis":{"state":"resolved"}},
+                {"id":"CVE-2024-1005","affects":[{"ref":"missing"}],"analysis":{"state":"resolved"}}
+            ]
+        }"#).unwrap();
+        assert_eq!(analysis.format, "cyclonedx-vex");
+        assert_eq!(analysis.review_records, 1);
+        assert_eq!(
+            analysis.external_claims[0].vulnerability_id.as_deref(),
+            Some("CVE-2024-1004")
+        );
+        for (index, reference) in [(0, "dup"), (1, "nested-dup"), (2, "shared")] {
+            assert!(
+                analysis.unmapped_records.iter().any(|record| record.contains(&format!(
+                    "CycloneDX vulnerability {index} affects reference {reference:?} shared by several components"
+                ))),
+                "{:?}",
+                analysis.unmapped_records
+            );
+        }
+        assert!(analysis
+            .unmapped_records
+            .iter()
+            .any(|record| record.contains("CycloneDX vulnerability 4 lacks")));
+    }
+
+    #[test]
+    fn cyclonedx_vex_on_the_metadata_root_component_is_a_claim_about_it() {
+        // The metadata root is a component like any other: dependency and VEX
+        // mapping must resolve references against the same set of records.
+        let analysis = inspect(br#"{
+            "bomFormat":"CycloneDX","specVersion":"1.6",
+            "metadata":{"component":{"bom-ref":"pkg:generic/app@1","name":"app","version":"1"}},
+            "vulnerabilities":[{"id":"CVE-2024-1000","affects":[{"ref":"pkg:generic/app@1"}],"analysis":{"state":"not_affected","justification":"vulnerable_code_not_present"}}]
+        }"#).unwrap();
+        assert_eq!(analysis.review_records, 1);
+        assert_eq!(
+            analysis.external_claims[0].subject_ids,
+            ["pkg:generic/app@1"]
+        );
+        assert!(
+            analysis.unmapped_records.is_empty(),
+            "{:?}",
+            analysis.unmapped_records
+        );
+    }
+
+    #[test]
+    fn identity_confidence_is_a_finite_number_or_the_default() {
+        let confidence = |value: &str| {
+            let document = format!(
+                r#"{{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{{"name":"a","properties":[{{"name":"oxaudit:identityConfidence","value":"{value}"}}]}}]}}"#
+            );
+            inspect(document.as_bytes()).unwrap().components[0].confidence
+        };
+        // `NaN` is unchanged by the clamp and would be persisted as null; an
+        // infinity would be clamped into a certainty the document never gave.
+        for value in [
+            "NaN",
+            "-nan",
+            "inf",
+            "+inf",
+            "-inf",
+            "Infinity",
+            "-infinity",
+        ] {
+            assert_eq!(confidence(value), 0.7, "{value}");
+        }
+        assert_eq!(confidence("0.9"), 0.9);
+        assert_eq!(confidence("2"), 1.0);
+        assert_eq!(confidence("-1"), 0.0);
+    }
+
+    #[test]
+    fn cyclonedx_sections_of_the_wrong_type_are_counted_never_read_as_empty() {
+        let analysis = inspect(
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":{},"vulnerabilities":null}"#,
+        )
+        .unwrap();
+        assert!(analysis.components.is_empty());
+        assert_eq!(
+            analysis.unmapped_records,
+            [
+                "CycloneDX components is not an array",
+                "CycloneDX vulnerabilities is not an array"
+            ]
+        );
+        assert_eq!(analysis.format, "cyclonedx");
+        assert_eq!(analysis.review_records, 0);
+
+        let analysis = inspect(
+            br#"{
+            "bomFormat":"CycloneDX","specVersion":"1.6",
+            "components":[{"name":"parent","components":{"name":"child"}}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(analysis.components.len(), 1);
+        assert_eq!(
+            analysis.unmapped_records,
+            ["component/package 0 has a components field that is not an array; its nested components were not mapped"]
+        );
+
+        // An absent optional section is not a malformed one.
+        let analysis = inspect(
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"root"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(analysis.components.len(), 1);
+        assert!(analysis.unmapped_records.is_empty());
+    }
+
+    #[test]
+    fn statements_are_vex_only_under_the_openvex_context() {
+        // Any JSON-LD document can carry a `statements` list. The context is
+        // what makes the entries VEX statements, and only v0.2.0 has the
+        // fields this importer maps.
+        let document = |context: &str| {
+            format!(
+                r#"{{"@context":{context},"statements":[{{"vulnerability":{{"name":"CVE-2024-1000"}},"products":[{{"@id":"pkg:generic/app@1"}}],"status":"affected"}}]}}"#
+            )
+        };
+        for context in [
+            r#""https://openvex.dev/context""#,
+            r#""https://openvex.dev/ns/v0.0.0""#,
+            r#""https://openvex.dev/ns""#,
+            r#"["https://w3id.org/security/v1"]"#,
+            r#"[]"#,
+            r#"{"name":"https://openvex.dev/ns/v0.2.0"}"#,
+            "42",
+        ] {
+            assert!(inspect(document(context).as_bytes()).is_err(), "{context}");
+        }
+        for context in [
+            r#""https://openvex.dev/ns/v0.2.0""#,
+            r#""https://openvex.dev/ns/v0.2.0#""#,
+            r#"["https://openvex.dev/ns/v0.2.0", "https://w3id.org/security/v1"]"#,
+            r#"["https://w3id.org/security/v1", {"sig":"https://w3id.org/security#signature"}, "https://openvex.dev/ns/v0.2.0"]"#,
+        ] {
+            let analysis = inspect(document(context).as_bytes()).unwrap();
+            assert_eq!(analysis.format, "openvex", "{context}");
+            assert_eq!(analysis.review_records, 1, "{context}");
+        }
+        // A document that declares OpenVEX is held to its shape.
+        assert_eq!(
+            inspect(br#"{"@context":"https://openvex.dev/ns/v0.2.0","statements":{}}"#)
+                .unwrap_err(),
+            "OpenVEX statements must be an array"
+        );
     }
 }
 

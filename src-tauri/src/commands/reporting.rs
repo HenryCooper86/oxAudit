@@ -478,6 +478,21 @@ pub(crate) fn load_inventory_inner(
         findings.service().map_err(|error| error.to_string())?,
         &run_id,
     )?;
+    if !crate::findings::repository::holds_inventory(&data.run) {
+        fn name(value: &impl serde::Serialize) -> String {
+            serde_json::to_value(value)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".into())
+        }
+        return Err(format!(
+            "run {} is not a completed inventory run ({} {}); only a completed \
+             dependencies, binary, image, firmware or import run holds one",
+            run_id,
+            name(&data.run.state),
+            name(&data.run.kind)
+        ));
+    }
     let artifact_paths = data
         .artifacts
         .iter()
@@ -879,6 +894,47 @@ mod import_fidelity_tests {
         )
         .unwrap();
         (directory, findings, run)
+    }
+
+    #[test]
+    fn an_inventory_is_read_only_from_a_completed_run_that_holds_components() {
+        let findings = FindingsState::available(crate::findings::service::FindingsService::new(
+            crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+        ));
+        let repository = findings.service().unwrap().repository();
+        let mut history =
+            oxaudit_domain::Run::queued(oxaudit_domain::RunKind::History, "/project", 1);
+        history.state = oxaudit_domain::RunState::Completed;
+        repository.canonical_create_run(&history).unwrap();
+        let running =
+            oxaudit_domain::Run::queued(oxaudit_domain::RunKind::Dependencies, "/unfinished", 2);
+        repository.canonical_create_run(&running).unwrap();
+        let (_directory, imported, imported_run) = import_fixture(serde_json::json!({
+            "bomFormat":"CycloneDX", "specVersion":"1.6", "version":1,
+            "components":[{"type":"library","bom-ref":"a","name":"a","version":"1.0.0"}]
+        }));
+
+        // A completed history scan holds no components and a running scan
+        // holds some; neither is an inventory, and neither may read as an
+        // empty one.
+        for (label, run) in [("history scan", &history), ("running scan", &running)] {
+            let error = load_inventory_inner(&findings, run.id.to_string()).unwrap_err();
+            assert!(
+                error.contains("not a completed inventory run"),
+                "{label}: {error}"
+            );
+            assert!(
+                load_inventory_page_inner(&findings, run.id.to_string(), Default::default())
+                    .is_err(),
+                "{label}"
+            );
+        }
+        let view = load_inventory_inner(&imported, imported_run.id.to_string()).unwrap();
+        assert_eq!(view.components.len(), 1);
+        let page =
+            load_inventory_page_inner(&imported, imported_run.id.to_string(), Default::default())
+                .unwrap();
+        assert_eq!((page.page.total, page.page.items.len()), (1, 1));
     }
 
     #[test]

@@ -203,7 +203,7 @@ pub static SOURCE_RULES: Lazy<Vec<SourceRule>> = Lazy::new(|| {
         // Dockerfile builds a different image tomorrow. Pinned tags and
         // digests do not match, and `FROM scratch` is excluded below because
         // the empty base image is exactly what it claims to be.
-        srule!("dockerfile-unpinned-base", "Unpinned base image", &["dockerfile"], "low", "CWE-1357", r"(?im)^\s*FROM\s+(?:--platform\s*=\s*\S+\s+)?([A-Za-z0-9._/-]+)(?::latest)?(?:\s+AS\s+\S+)?\s*$", "The base image is referenced without a version tag, or with the mutable `latest`, so rebuilding produces a different image than the one reviewed — new vulnerabilities and new behavior arrive without a code change.", "Pin the base image to an exact tag, and prefer a content digest (`image@sha256:…`) so the reference names one immutable image."),
+        srule!("dockerfile-unpinned-base", "Unpinned base image", &["dockerfile"], "low", "CWE-1357", r"(?im)^\s*FROM\s+(?:--platform\s*=\s*\S+\s+)?([A-Za-z0-9._/-]+)(?::latest)?(?:\s+AS\s+\S+)?(?:[ \t]*(?:#.*)?)?\s*$", "The base image is referenced without a version tag, or with the mutable `latest`, so rebuilding produces a different image than the one reviewed — new vulnerabilities and new behavior arrive without a code change.", "Pin the base image to an exact tag, and prefer a content digest (`image@sha256:…`) so the reference names one immutable image."),
         srule!("dockerfile-curl-pipe-shell", "Remote script piped to a shell", &["dockerfile"], "high", "CWE-494", r"(?i)\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", "Downloading a script and piping it straight into a shell executes whatever the network returned, with no integrity check and no record of what ran — a compromised mirror or a hijacked redirect turns the build into an attacker's shell.", "Fetch the script first, verify a checksum or signature, then run it — and copy the verified artifact in rather than re-fetching at build time."),
         srule!("dockerfile-add-url", "ADD fetches from a URL", &["dockerfile"], "low", "CWE-494", r"(?im)^\s*ADD\s+(?:--\S+\s+)?https?://", "ADD with a URL downloads a remote artifact straight into an image layer. The bytes that land are whatever the server serves that build, so the layer is not reproducible and can change without a code change.", "Download outside the build, verify a checksum, and COPY the verified local file. COPY — not ADD — is the right instruction for local artifacts."),
         srule!("dockerfile-secret-copy", "Credential material copied into the image", &["dockerfile"], "medium", "CWE-312", r"(?im)^\s*(?:COPY|ADD)\s+(?:--\S+\s+)?\S*(?:\.env|secret|credential|password|id_rsa|\.pem|\.key)\S*\s+", "A credentials file — `.env`, a private key, a secrets directory — is copied into an image layer. Layers are handed to every stage and every registry mirror that touches the image, and they are not reliably erasable.", "Keep credentials out of images: pass them as environment or mounted secrets at run time. If a build-time secret is unavoidable, use a secrets-capable build (`--secret=…` with BuildKit) rather than COPY."),
@@ -215,18 +215,17 @@ pub static SOURCE_RULES: Lazy<Vec<SourceRule>> = Lazy::new(|| {
         srule!("tf-sg-open-cidr", "Security group open to the internet", &["terraform"], "medium", "CWE-284", r"(?is)\bingress\s*\{[^}]{0,400}?cidr_blocks\s*=\s*\[[^\]]*(?:0\.0\.0\.0|::)\/0", "An ingress rule accepts connections from 0.0.0.0/0 (or ::/0), i.e. from the entire internet — management ports, databases, and unauthenticated services should never be reachable this way.", "Restrict cidr_blocks to the networks that actually need access (a VPN range, the office egress IP), and split admin access onto a separate, narrower rule."),
 
         // ------------------------------------------------ Kubernetes
-        srule!("k8s-privileged-container", "Container runs privileged", &["yaml"], "high", "CWE-250", r"(?im)^\s*privileged\s*:\s*true\s*$", "A privileged container gets every device and capability on the host and runs outside most of the container isolation — a compromise of the workload is a compromise of the node.", "Remove `privileged: true`; grant the specific capabilities (add: [...]) or devices the workload actually needs, and prefer non-root with a read-only root filesystem."),
-        srule!("k8s-host-path", "hostPath volume mounted", &["yaml"], "high", "CWE-668", r"(?im)^\s*hostPath\s*:\s*$", "A hostPath volume binds the container to the node's filesystem, so the workload can read or write host files (Docker socket, ssh keys, kubelet state) and can only ever schedule where that path exists.", "Use a PVC, ConfigMap, Secret, or emptyDir instead of the node filesystem. If hostPath is genuinely required, scope it with an admission policy that allow-lists the path."),
-        srule!("k8s-host-network", "Pod attached to the host network", &["yaml"], "medium", "CWE-668", r"(?im)^\s*hostNetwork\s*:\s*true\s*$", "With hostNetwork the pod shares the node's network namespace, so it can bind the node's ports and reach loopback services that were never meant to be visible from the cluster network.", "Remove hostNetwork: true and expose the workload through a Service. The rare legitimate uses (CNI components, node exporters) belong in namespaces with the tightest admission policy."),
-        srule!("k8s-allow-privilege-escalation", "Privilege escalation allowed", &["yaml"], "high", "CWE-250", r"(?im)^\s*allowPrivilegeEscalation\s*:\s*true\s*$", "allowPrivilegeEscalation: true lets a process in the container gain more privileges than its parent — the no_new_privs guarantee is switched off, undoing part of the container boundary.", "Set allowPrivilegeEscalation: false and runAsNonRoot: true, and enforce both at the namespace level with a Pod Security admission policy so no manifest can forget."),
+        srule!("k8s-privileged-container", "Container runs privileged", &["yaml"], "high", "CWE-250", r"(?im)^\s*privileged\s*:\s*true(?:[ \t]*(?:#.*)?)?\s*$", "A privileged container gets every device and capability on the host and runs outside most of the container isolation — a compromise of the workload is a compromise of the node.", "Remove `privileged: true`; grant the specific capabilities (add: [...]) or devices the workload actually needs, and prefer non-root with a read-only root filesystem."),
+        srule!("k8s-host-path", "hostPath volume mounted", &["yaml"], "high", "CWE-668", r"(?im)^\s*hostPath\s*:(?:[ \t]*(?:#.*)?)?\s*$", "A hostPath volume binds the container to the node's filesystem, so the workload can read or write host files (Docker socket, ssh keys, kubelet state) and can only ever schedule where that path exists.", "Use a PVC, ConfigMap, Secret, or emptyDir instead of the node filesystem. If hostPath is genuinely required, scope it with an admission policy that allow-lists the path."),
+        srule!("k8s-host-network", "Pod attached to the host network", &["yaml"], "medium", "CWE-668", r"(?im)^\s*hostNetwork\s*:\s*true(?:[ \t]*(?:#.*)?)?\s*$", "With hostNetwork the pod shares the node's network namespace, so it can bind the node's ports and reach loopback services that were never meant to be visible from the cluster network.", "Remove hostNetwork: true and expose the workload through a Service. The rare legitimate uses (CNI components, node exporters) belong in namespaces with the tightest admission policy."),
+        srule!("k8s-allow-privilege-escalation", "Privilege escalation allowed", &["yaml"], "high", "CWE-250", r"(?im)^\s*allowPrivilegeEscalation\s*:\s*true(?:[ \t]*(?:#.*)?)?\s*$", "allowPrivilegeEscalation: true lets a process in the container gain more privileges than its parent — the no_new_privs guarantee is switched off, undoing part of the container boundary.", "Set allowPrivilegeEscalation: false and runAsNonRoot: true, and enforce both at the namespace level with a Pod Security admission policy so no manifest can forget."),
 
         // ------------------------------------------------ CI workflows
-        srule!("gha-unpinned-action", "Workflow action referenced by a mutable ref", &["github-actions"], "medium", "CWE-829", r"(?im)^\s*(?:-\s*)?uses\s*:\s*([^@\s]+)(?:@(?:master|main|latest|HEAD))?\s*$", "The action is referenced without a pinned ref, or by a branch, so the workflow runs whatever code that ref points to at run time — a compromise of the action's repository is executed with this workflow's permissions.", "Pin every action to a full-length commit SHA (or at least a version tag, then review and move to the SHA). oxAudit's own CI checks that every action stays pinned."),
+        srule!("gha-unpinned-action", "Workflow action referenced by a mutable ref", &["github-actions"], "medium", "CWE-829", r"(?im)^\s*(?:-\s*)?uses\s*:\s*([^@\s]+)(?:@(?:master|main|latest|HEAD))?(?:[ \t]*(?:#.*)?)?\s*$", "The action is referenced without a pinned ref, or by a branch, so the workflow runs whatever code that ref points to at run time — a compromise of the action's repository is executed with this workflow's permissions.", "Pin every action to a full-length commit SHA (or at least a version tag, then review and move to the SHA). oxAudit's own CI checks that every action stays pinned."),
         srule!("gha-script-injection", "Untrusted expression interpolated into a run script", &["github-actions"], "high", "CWE-78", r"(?i)\$\{\{\s*(?:github\s*\.\s*(?:event\s*\.|head_ref\b)|inputs\s*\.)[^}]*\}\}", "A run: step (or an actions/github-script script) interpolates github.event.*, github.head_ref or inputs.* straight into the code it runs. A pull request title or branch name is attacker-chosen, and GitHub expands the expression before the shell parses the script — so quoting it does not help — making the text attacker-controlled shell or JavaScript syntax: command injection with the workflow's permissions. (Matches are reported only inside run: and script: values.)", "Bind the expression to an environment variable at the job or step level (`env: TITLE: ${{ github.event.issue.title }}`) and reference `$TITLE` in the script — the value then arrives as data, never as shell syntax."),
     ]
 });
 
-/// A single pattern hit.
 /// Patterns that, present anywhere in the file, disprove a rule.
 ///
 /// Some defects are the *absence* of hardening rather than the presence of a
@@ -240,28 +239,42 @@ pub static SOURCE_RULES: Lazy<Vec<SourceRule>> = Lazy::new(|| {
 /// can hide a second unhardened parser in the same file. The alternative —
 /// reporting every parser in every file that ever hardens one — is the noise
 /// that gets a rule switched off.
-const RULE_GUARDS: &[(&str, &str)] = &[
+///
+/// The third field says whether the hardening may be spelled inside a string
+/// literal. It is true for one rule: `java-xxe`'s fix is a feature URI passed
+/// as a string argument. Everywhere else a string is prose — a docstring
+/// saying "switch to defusedxml" is a plan, not a mitigation — so only code
+/// counts.
+const RULE_GUARDS: &[(&str, &str, bool)] = &[
     (
         "java-xxe",
         r"(?:disallow-doctype-decl|external-general-entities|external-parameter-entities|setExpandEntityReferences\s*\(\s*false|FEATURE_SECURE_PROCESSING|setXIncludeAware\s*\(\s*false)",
+        true,
     ),
-    ("py-xxe", r"\bdefusedxml\b"),
+    ("py-xxe", r"\bdefusedxml\b", false),
     // ArgumentList hands the OS an argv, which is this rule's own remediation.
-    ("cs-process-start", r"\bArgumentList\b"),
+    ("cs-process-start", r"\bArgumentList\b", false),
     // Canonicalising and then checking containment is exactly what this rule's
     // remediation text asks for. A file that does it is answering the question
     // the finding would ask, and reporting it means reporting the fix.
     (
         "java-path-traversal",
         r"(?:getCanonicalPath|toRealPath|normalize)\s*\(\s*\)[\s\S]{0,160}?startsWith\s*\(",
+        false,
     ),
 ];
 
 /// Compiled once; a guard is checked for every file a guarded rule matches in.
-static COMPILED_GUARDS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
+static COMPILED_GUARDS: Lazy<Vec<(&'static str, Regex, bool)>> = Lazy::new(|| {
     RULE_GUARDS
         .iter()
-        .map(|(rule, pattern)| (*rule, Regex::new(pattern).expect("invalid guard pattern")))
+        .map(|(rule, pattern, in_string)| {
+            (
+                *rule,
+                Regex::new(pattern).expect("invalid guard pattern"),
+                *in_string,
+            )
+        })
         .collect()
 });
 
@@ -301,12 +314,6 @@ fn match_is_excluded(rule_id: &str, match_text: &str) -> bool {
         .any(|(excluded, pattern)| *excluded == rule_id && pattern.is_match(match_text))
 }
 
-/// The guard for a rule, if it has one.
-///
-/// Evaluated by the caller rather than here, because whether the hardening is
-/// real depends on it being code: a comment explaining that `defusedxml`
-/// exists is not the same as importing it, and matching raw text could not
-/// tell the two apart.
 /// Rules where exactly one argument is the injection vector.
 ///
 /// The default is that any tainted argument taints the call, which is right
@@ -388,17 +395,21 @@ pub fn resolved_argument_values(rule_id: &str) -> Option<(usize, &'static [&'sta
         .map(|(_, index, values)| (*index, *values))
 }
 
-/// Case and separators carry no meaning in an algorithm name.
+/// Case, separators and the transformation a JCA name appends carry no
+/// meaning in an algorithm name.
 pub fn names_algorithm(value: &str, candidates: &[&str]) -> bool {
-    let normalized: String = value
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let normalize = |part: &str| -> String {
+        part.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
     // `DES/ECB/PKCS5Padding` names its algorithm before the first slash; a
-    // digest name has no slash and is unaffected.
-    let head = normalized.split('/').next().unwrap_or(&normalized);
-    candidates.contains(&head)
+    // digest name has no slash and is unaffected. The split comes first:
+    // normalising removed the slash, so the head was the whole transformation
+    // and a configured `DES/CBC/PKCS5Padding` matched no broken cipher.
+    let head = normalize(value.split('/').next().unwrap_or(value));
+    candidates.contains(&head.as_str())
 }
 
 /// Rules whose sink is only a shell sink in its single-string form.
@@ -418,11 +429,18 @@ pub fn argv_form_is_safe(rule_id: &str) -> bool {
     ARGV_SAFE_RULES.contains(&rule_id)
 }
 
-pub fn guard_pattern(rule_id: &str) -> Option<&'static Regex> {
+/// The guard for a rule, if it has one: its pattern and whether the hardening
+/// may sit inside a string literal.
+///
+/// Evaluated by the caller rather than here, because whether the hardening is
+/// real depends on it being code: a comment explaining that `defusedxml`
+/// exists is not the same as importing it, and matching raw text could not
+/// tell the two apart.
+pub fn guard(rule_id: &str) -> Option<(&'static Regex, bool)> {
     COMPILED_GUARDS
         .iter()
-        .find(|(guarded, _)| *guarded == rule_id)
-        .map(|(_, pattern)| pattern)
+        .find(|(guarded, _, _)| *guarded == rule_id)
+        .map(|(_, pattern, in_string)| (pattern, *in_string))
 }
 
 pub struct PatternHit {

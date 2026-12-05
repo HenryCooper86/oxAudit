@@ -315,6 +315,45 @@ fn host_of(endpoint: &str) -> String {
     rest.split('/').next().unwrap_or(rest).to_owned()
 }
 
+/// How long one provider request may take, from connecting to the last
+/// byte of its body. A provider that accepts the connection and then stalls
+/// must not hold a validating run open.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The most that is read of a provider body. Only Slack's verdict is ever in
+/// one — a boolean in a small JSON object — so a longer body is not the
+/// document the validator reads and is refused unread.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The one client credential-bearing requests go out on: redirects are never
+/// followed, and no request outlives `timeout`.
+///
+/// Reqwest strips only a fixed set of sensitive headers when it follows a
+/// cross-origin redirect; `X-Api-Key`, `X-Figma-Token` and `DD-API-KEY` are
+/// not among them, so a redirecting client would hand the credential to
+/// whichever origin the provider's answer named — and a 200 from there
+/// would read as a live credential. On this client a 3xx is a status
+/// without a verdict.
+fn validation_client_with(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        // GitHub refuses a request without one with 403, and 403 reads as
+        // authenticated here; the header must never decide a verdict.
+        .user_agent(concat!(
+            "oxAudit/",
+            env!("CARGO_PKG_VERSION"),
+            " (secret validation)"
+        ))
+        .timeout(timeout)
+        .build()
+        .expect("the secret-validation HTTP client builds")
+}
+
+/// [`validation_client_with`] at the limit every run uses.
+fn validation_client() -> reqwest::Client {
+    validation_client_with(REQUEST_TIMEOUT)
+}
+
 /// Validate one bearer credential against its provider.
 ///
 /// `None` for every outcome that is not a clear authentication verdict,
@@ -323,6 +362,11 @@ fn host_of(endpoint: &str) -> String {
 /// — only an authenticated request can be told "forbidden" — which for
 /// permission-scoped keys (Stripe restricted keys, scoped tokens) is the
 /// correct reading.
+///
+/// `max_body_bytes` is the one extra argument over the usual limit: it is the
+/// test seam that lets a small cap prove the body is bounded, while the rest
+/// of the signature mirrors the [`Provider`] it validates against.
+#[allow(clippy::too_many_arguments)]
 async fn validate_one(
     value: &str,
     http: &reqwest::Client,
@@ -331,6 +375,7 @@ async fn validate_one(
     body_verdict: bool,
     auth: &AuthStyle,
     forbidden_is_rejected: bool,
+    max_body_bytes: usize,
 ) -> Option<bool> {
     let mut request = match auth {
         AuthStyle::Bearer => http
@@ -368,15 +413,28 @@ async fn validate_one(
     // HTTP-200 body: read exactly the boolean verdict field and discard
     // everything else the body might carry.
     match status {
-        200 | 403 => response
-            .json::<serde_json::Value>()
-            .await
-            .ok()?
-            .get("ok")?
-            .as_bool(),
+        200 | 403 => read_body_verdict(response, max_body_bytes).await,
         401 => Some(false),
         _ => None,
     }
+}
+
+/// The verdict from a provider that reports it in the body of a 200. The
+/// body is streamed through the cap and refused whole past it, so a provider
+/// answering with an endless body cannot outlast the request's byte budget.
+async fn read_body_verdict(response: reqwest::Response, max_body_bytes: usize) -> Option<bool> {
+    let mut body = Vec::new();
+    let mut stream = response;
+    while let Some(chunk) = stream.chunk().await.ok()? {
+        if body.len() + chunk.len() > max_body_bytes {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()?
+        .get("ok")?
+        .as_bool()
 }
 
 /// Validate one AWS key pair with a Signature Version 4-signed STS
@@ -495,13 +553,23 @@ pub struct ValidationSummary {
 }
 
 impl ValidationSummary {
+    /// Attempts that ended without a verdict: transport failure, a body the
+    /// validator could not read, or provider trouble.
+    pub fn no_answer(&self) -> usize {
+        self.checked - self.live - self.rejected
+    }
+
     pub fn describe(&self) -> String {
         format!(
-            "validated {} secret(s) against their providers: {} live, {} rejected, {} unchecked (no validator, unpaired AWS key, or provider trouble)",
+            "attempted {} secret(s) against their providers: {} live, {} rejected, {} unchecked (no validator, unpaired AWS key, or provider trouble)",
             self.checked,
             self.live,
             self.rejected,
-            self.skipped_no_validator + self.skipped_unpaired + self.skipped_limit + self.skipped_not_kept
+            self.no_answer()
+                + self.skipped_no_validator
+                + self.skipped_unpaired
+                + self.skipped_limit
+                + self.skipped_not_kept
         )
     }
 }
@@ -511,12 +579,15 @@ impl ValidationSummary {
 /// Findings whose id no longer appears in the list (dropped by revision
 /// dedupe) are not validated — the kept finding for the same credential
 /// carries the verdict. Raw values are consumed here and not returned.
+/// Requests go out on this module's own client: a caller cannot substitute
+/// one that follows redirects or waits without limit.
 pub async fn validate_raw_secrets(
     findings: &mut [Finding],
     raw: Vec<RawSecret>,
-    http: &reqwest::Client,
 ) -> ValidationSummary {
-    validate_with_endpoints(findings, raw, http, &std::collections::HashMap::new()).await
+    static HTTP: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(validation_client);
+    validate_with_endpoints(findings, raw, &HTTP, &std::collections::HashMap::new()).await
 }
 
 /// The same run with per-rule endpoint overrides. Production passes an empty
@@ -527,6 +598,18 @@ async fn validate_with_endpoints(
     raw: Vec<RawSecret>,
     http: &reqwest::Client,
     overrides: &std::collections::HashMap<String, String>,
+) -> ValidationSummary {
+    validate_within(findings, raw, http, overrides, MAX_BODY_BYTES).await
+}
+
+/// [`validate_with_endpoints`] with the body cap stated, so a test can sit
+/// just under it and just over it.
+async fn validate_within(
+    findings: &mut [Finding],
+    raw: Vec<RawSecret>,
+    http: &reqwest::Client,
+    overrides: &std::collections::HashMap<String, String>,
+    max_body_bytes: usize,
 ) -> ValidationSummary {
     let mut summary = ValidationSummary::default();
     let mut by_id = std::collections::HashMap::new();
@@ -564,8 +647,11 @@ async fn validate_with_endpoints(
     }
 
     // Temporary credentials cannot be validated without their session
-    // token, which the scanner does not pair; drop them from pairing so
-    // they cannot consume another key's secret half.
+    // token, which the scanner does not pair. Such a key is marked handled
+    // so it is never signed, but it stays in the pool: a secret that is
+    // nearer to it than to any other key is most likely its own, and
+    // pairing that secret with a permanent key would send AWS a mis-signed
+    // request and report a live key as rejected.
     let mut paired_key = vec![false; keys.len()];
     let mut paired_secret = vec![false; secrets.len()];
     for (key_index, key) in keys.iter().enumerate() {
@@ -581,6 +667,8 @@ async fn validate_with_endpoints(
         .cloned()
         .unwrap_or_else(|| AWS_STS_ENDPOINT.to_string());
     for (key_index, secret_index) in pair_aws_keys(&keys, &secrets) {
+        // A temporary key still takes part in pairing (see above): a pair
+        // it won is never signed.
         if paired_key[key_index] || paired_secret[secret_index] {
             continue;
         }
@@ -661,6 +749,7 @@ async fn validate_with_endpoints(
             provider.body_verdict,
             &provider.auth,
             provider.forbidden_is_rejected,
+            max_body_bytes,
         )
         .await
         {
@@ -1091,6 +1180,7 @@ mod tests {
             false,
             &AuthStyle::Bearer,
             false,
+            MAX_BODY_BYTES,
         )
         .await;
         assert_eq!(verdict, Some(true));
@@ -1134,6 +1224,12 @@ mod tests {
         assert_eq!(findings[0].verified, None);
         assert_eq!(summary.checked, 1);
         assert_eq!(summary.live + summary.rejected, 0);
+        assert_eq!(summary.no_answer(), 1);
+        assert!(
+            summary.describe().contains("1 unchecked"),
+            "{}",
+            summary.describe()
+        );
     }
 
     #[tokio::test]
@@ -1149,7 +1245,6 @@ mod tests {
                 "slack-webhook",
                 "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
             )],
-            &client(),
         )
         .await;
         assert_eq!(findings[0].verified, None);
@@ -1167,7 +1262,6 @@ mod tests {
                 "github-token",
                 "ghp_duplicatexxxxxxxxxxxxxxxxxxxxxxxxxxx",
             )],
-            &client(),
         )
         .await;
         assert_eq!(summary.skipped_not_kept, 1);
@@ -1299,6 +1393,7 @@ mod tests {
                     provider.body_verdict,
                     &provider.auth,
                     provider.forbidden_is_rejected,
+                    MAX_BODY_BYTES,
                 )
                 .await;
                 assert_eq!(verdict, expected, "{rule} on {status}");
@@ -1327,6 +1422,7 @@ mod tests {
                 provider.body_verdict,
                 &provider.auth,
                 provider.forbidden_is_rejected,
+                MAX_BODY_BYTES,
             )
             .await;
             assert_eq!(verdict, Some(true), "{rule}");
@@ -1404,6 +1500,7 @@ mod tests {
                 true,
                 &AuthStyle::Bearer,
                 false,
+                MAX_BODY_BYTES,
             )
             .await;
             assert_eq!(verdict, expected, "body {body}");
@@ -1418,6 +1515,7 @@ mod tests {
             true,
             &AuthStyle::Bearer,
             false,
+            MAX_BODY_BYTES,
         )
         .await;
         assert_eq!(verdict, Some(false));
@@ -1485,5 +1583,207 @@ mod tests {
             "the API rejects requests without it"
         );
         assert!(header_value(&request, "authorization").starts_with("Bearer "));
+    }
+
+    #[tokio::test]
+    async fn a_temporary_key_still_holds_the_secret_that_is_nearest_to_it() {
+        // In both layouts the secret is strictly nearer to the ASIA key than
+        // to the AKIA one, so it is most likely the temporary credential's
+        // own. Dropping the ASIA key from pairing would sign that secret
+        // with the permanent key, and the 403 would read as "rejected" on a
+        // key that may well be live.
+        for layout in [
+            [
+                ("k", AWS_RULE, 1),
+                ("t", AWS_RULE, 2),
+                ("s", AWS_SECRET_RULE, 3),
+            ],
+            [
+                ("k", AWS_RULE, 1),
+                ("s", AWS_SECRET_RULE, 3),
+                ("t", AWS_RULE, 4),
+            ],
+        ] {
+            let mut findings = layout
+                .iter()
+                .map(|(id, rule, line)| finding_at(id, rule, "creds", *line))
+                .collect::<Vec<_>>();
+            let raws = layout
+                .iter()
+                .map(|(id, rule, _)| {
+                    let value = match *id {
+                        "k" => "AKIAZ9X8W7U6T5S4R3Q2",
+                        "t" => "ASIAZ9X8W7U6T5S4R3Q2",
+                        _ => "wJalrXUtnFEMI/K7MDENG+bPxRfiCYTESTPAIRED",
+                    };
+                    raw(id, rule, value)
+                })
+                .collect::<Vec<_>>();
+            // checked counts only wire attempts, so an unreachable endpoint
+            // proves none was made without needing a live listener.
+            let summary = validate_with_endpoints(
+                &mut findings,
+                raws,
+                &client(),
+                &overrides(AWS_RULE, "http://127.0.0.1:9/"),
+            )
+            .await;
+            assert!(
+                findings.iter().all(|finding| finding.verified.is_none()),
+                "{layout:?}"
+            );
+            assert_eq!(
+                (summary.checked, summary.skipped_unpaired),
+                (0, 3),
+                "{layout:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_permanent_key_pairs_when_a_temporary_key_sits_further_from_the_secret() {
+        // ASIA on line 1, the secret on line 3, AKIA on line 4: the secret
+        // is strictly nearer to the permanent key, so that pair is checked
+        // and the temporary key alone is skipped.
+        let (url, seen) = serve_once("200 OK", "{}").await;
+        let mut findings = vec![
+            finding_at("t", AWS_RULE, "creds", 1),
+            finding_at("s", AWS_SECRET_RULE, "creds", 3),
+            finding_at("k", AWS_RULE, "creds", 4),
+        ];
+        let summary = validate_with_endpoints(
+            &mut findings,
+            vec![
+                raw("t", AWS_RULE, "ASIAZ9X8W7U6T5S4R3Q2"),
+                raw(
+                    "s",
+                    AWS_SECRET_RULE,
+                    "wJalrXUtnFEMI/K7MDENG+bPxRfiCYTESTPAIRED",
+                ),
+                raw("k", AWS_RULE, "AKIAZ9X8W7U6T5S4R3Q2"),
+            ],
+            &client(),
+            &overrides(AWS_RULE, &url),
+        )
+        .await;
+        assert_eq!(findings[0].verified, None);
+        assert_eq!(
+            (findings[1].verified, findings[2].verified),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            (summary.checked, summary.live, summary.skipped_unpaired),
+            (1, 1, 1)
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Answer every request with a redirect to `destination`.
+    async fn redirecting_origin(destination: &str) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let destination = destination.to_owned();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {destination}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        origin
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_and_leaves_the_credential_unverified() {
+        // The redirect target answers 200 to anything: a followed redirect
+        // would both deliver the credential there and come back "live".
+        let (destination, destination_seen) = serve_once("200 OK", "{}").await;
+        let origin = redirecting_origin(&destination).await;
+        for (rule, value, style) in [
+            (
+                "github-token",
+                "ghp_livecredentialxxxxxxxxxxxxxxxxxxxxxx",
+                "bearer",
+            ),
+            (
+                "figma-token",
+                "figd_contract_probe_value_000000000000000000",
+                "named header",
+            ),
+            (
+                "telegram-bot-token",
+                "123456789:AAEcontract-probe-value-000000000",
+                "url path",
+            ),
+        ] {
+            let mut findings = vec![finding("a", rule)];
+            let summary = validate_with_endpoints(
+                &mut findings,
+                vec![raw("a", rule, value)],
+                &validation_client_with(std::time::Duration::from_secs(5)),
+                &overrides(rule, &origin),
+            )
+            .await;
+            assert_eq!(findings[0].verified, None, "a {style} credential");
+            assert_eq!((summary.checked, summary.no_answer()), (1, 1), "{style}");
+        }
+        assert!(
+            destination_seen.lock().unwrap().is_empty(),
+            "no request reached the redirect target"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_answers_ends_the_request_as_unchecked() {
+        use tokio::io::AsyncReadExt as _;
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", stalled.local_addr().unwrap());
+        tokio::spawn(async move {
+            // Accept and hold every connection: no status line is ever
+            // sent. The read returns once the client gives up and closes.
+            while let Ok((mut socket, _)) = stalled.accept().await {
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0u8; 1]).await;
+                });
+            }
+        });
+        let mut findings = vec![finding("a", "github-token")];
+        let started = std::time::Instant::now();
+        let summary = validate_with_endpoints(
+            &mut findings,
+            vec![raw(
+                "a",
+                "github-token",
+                "ghp_livecredentialxxxxxxxxxxxxxxxxxxxxxx",
+            )],
+            &validation_client_with(std::time::Duration::from_millis(300)),
+            &overrides("github-token", &origin),
+        )
+        .await;
+        assert_eq!(findings[0].verified, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!((summary.checked, summary.no_answer()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_refused_whole() {
+        let body = format!("{{\"ok\":true,\"padded\":\"{}\"}}", "x".repeat(200));
+        let (url, _seen) = serve_once("200 OK", &body).await;
+        for (cap, expected) in [(1024, Some(true)), (128, None)] {
+            let mut findings = vec![finding("a", "slack-token")];
+            let summary = validate_within(
+                &mut findings,
+                vec![raw("a", "slack-token", "xoxb-contract-probe")],
+                &client(),
+                &overrides("slack-token", &url),
+                cap,
+            )
+            .await;
+            assert_eq!(findings[0].verified, expected, "cap {cap}");
+            assert_eq!(summary.checked, 1);
+        }
     }
 }

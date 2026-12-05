@@ -1,5 +1,5 @@
 import { CheckCircle2, FileCheck2, FileUp, FolderOpen, PackagePlus, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { Button, Input, Select, Switch } from "../../components/ui";
 import { Field } from "../../components/workbench/Field";
 import { InlineState } from "../../components/workbench/InlineState";
@@ -74,12 +74,19 @@ export function SignaturePacksSection(): JSX.Element {
   const [attempted, setAttempted] = useState(false);
   const [packs, setPacks] = useState<InstalledSignaturePack[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  // A concurrent refresh that resolves late must never overwrite a newer one:
+  // only the most recently requested read may publish its result.
+  const refreshGeneration = useRef(0);
 
   const refresh = async () => {
+    const generation = ++refreshGeneration.current;
     try {
-      setPacks(await api.listSignaturePacks());
+      const next = await api.listSignaturePacks();
+      if (generation !== refreshGeneration.current) return;
+      setPacks(next);
       setListError(null);
     } catch (cause) {
+      if (generation !== refreshGeneration.current) return;
       setListError(errorMessage(cause));
     }
   };

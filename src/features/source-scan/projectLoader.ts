@@ -1,4 +1,5 @@
 import { LatestRequestQueue } from "../../lib/latestRequest";
+import { errorMessage } from "../../lib/commandError";
 import type {
   ProjectContext,
   SourceRunMetadata,
@@ -9,12 +10,19 @@ export interface SourceProjectLoad {
   context: ProjectContext;
   run: SourceRunMetadata | null;
   runs: ScanRunSummary[];
+  /** Set when the saved run could not be read; never a null run reading as absent history. */
+  runLoadError: string | null;
 }
 
 export interface SourceProjectApi {
   inspectSourceProject(path: string): Promise<ProjectContext>;
   listSourceRuns(projectId: string, limit?: number): Promise<ScanRunSummary[]>;
   loadSourceRunMetadata(runId: string): Promise<SourceRunMetadata>;
+}
+
+interface RunLoadOutcome {
+  run: SourceRunMetadata | null;
+  error: string | null;
 }
 
 export class SourceProjectLoader {
@@ -27,18 +35,27 @@ export class SourceProjectLoader {
     const context = await this.api.inspectSourceProject(path);
     if (!this.requests.isCurrent(token)) return null;
 
-    const [runs, run] = await Promise.all([
-      this.api.listSourceRuns(context.projectId, 50),
-      runId
-        ? this.api.loadSourceRunMetadata(runId)
-        : context.lastCompletedRunId
-          ? this.api.loadSourceRunMetadata(context.lastCompletedRunId).catch(() => null)
-          : Promise.resolve(null),
-    ]);
+    const runsPromise = this.api.listSourceRuns(context.projectId, 50);
+    let runPromise: Promise<RunLoadOutcome>;
+    if (runId) {
+      // An explicit handoff propagates its failure to the caller, which owns
+      // the retry for that named run.
+      runPromise = this.api.loadSourceRunMetadata(runId).then((run) => ({ run, error: null }));
+    } else if (context.lastCompletedRunId) {
+      // Automatic hydration of the latest completed run: a load failure is
+      // surfaced as `runLoadError`, not collapsed into "no saved run".
+      runPromise = this.api.loadSourceRunMetadata(context.lastCompletedRunId).then(
+        (run) => ({ run, error: null }),
+        (cause) => ({ run: null, error: errorMessage(cause, "Saved source results could not be loaded.") }),
+      );
+    } else {
+      runPromise = Promise.resolve({ run: null, error: null });
+    }
+    const [runs, outcome] = await Promise.all([runsPromise, runPromise]);
     if (!this.requests.isCurrent(token)) return null;
-    if (run && run.projectId !== context.projectId)
+    if (outcome.run && outcome.run.projectId !== context.projectId)
       throw new Error("Saved source run belongs to a different project.");
-    return { context, run, runs };
+    return { context, run: outcome.run, runs, runLoadError: outcome.error };
   }
 
   invalidate(): void {

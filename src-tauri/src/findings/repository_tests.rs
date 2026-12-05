@@ -1160,6 +1160,61 @@ fn recent_project_pages_reach_all_projects_with_stable_tie_ordering() {
 }
 
 #[test]
+fn latest_completed_run_is_the_newest_instant_whatever_the_timestamp_text() {
+    let repository = FindingsRepository::open_in_memory().unwrap();
+    let coverage = CoverageManifest::from_entries([("src/app.rs", ["vulnerability"])]);
+    // Half past ten at +02:00 is 08:30Z: an hour older than nine o'clock
+    // UTC, though its text sorts later.
+    for (run_id, completed_at) in [
+        ("offset-run", "2026-08-20T10:30:00+02:00"),
+        ("utc-run", "2026-08-20T09:00:00Z"),
+    ] {
+        complete_project_run(
+            &repository,
+            "project-1",
+            "/project",
+            run_id,
+            completed_at,
+            vec![finding_at(
+                &format!("{run_id}-observation"),
+                &format!("{run_id}-fingerprint"),
+                "vulnerability",
+                "src/a.rs",
+                FindingScope::Production,
+            )],
+            &coverage,
+        );
+    }
+    let context = repository
+        .project_context("project-1")
+        .expect("project context");
+    assert_eq!(context.last_completed_run_id.as_deref(), Some("utc-run"));
+    let recent = repository.list_recent_projects(10).unwrap();
+    assert_eq!(recent[0].last_completed_run_id.as_deref(), Some("utc-run"));
+}
+
+#[test]
+fn recent_projects_are_ordered_by_the_instant_they_were_opened() {
+    let repository = FindingsRepository::open_in_memory().unwrap();
+    for (id, opened_at) in [
+        ("project-offset", "2026-08-20T10:30:00+02:00"),
+        ("project-utc", "2026-08-20T09:00:00Z"),
+        ("project-nanos", "2026-08-20T09:00:00.000000001Z"),
+    ] {
+        repository
+            .upsert_project(id, &format!("/{id}"), id, opened_at, None)
+            .unwrap();
+    }
+    let recent = repository.list_recent_projects(10).unwrap();
+    let ids = recent
+        .iter()
+        .map(|project| project.project_id.as_str())
+        .collect::<Vec<_>>();
+    // A nanosecond after nine, then nine exactly, then half past eight.
+    assert_eq!(ids, ["project-nanos", "project-utc", "project-offset"]);
+}
+
+#[test]
 fn recent_open_counts_exclude_nonproduction_candidates_but_include_confirmed() {
     let repository = FindingsRepository::open_in_memory().expect("open repository");
     prepare_run(&repository, "scope-count-run");
@@ -2203,69 +2258,6 @@ fn completed_run_and_restart_load_reconstruct_the_persisted_comparison_boundary(
         .expect("count immutable baseline observations");
     assert_eq!(current_rows, 2);
     assert_eq!(baseline_rows, 3);
-}
-
-#[test]
-fn latest_project_observation_projection_is_one_bounded_raw_pass() {
-    let repository = FindingsRepository::open_in_memory().expect("open repository");
-    let identities = 24usize;
-    let runs = 9usize;
-    for run in 0..runs {
-        let completed_at = if run == runs - 1 {
-            "2026-08-20T09:08:00.000000008-01:00".to_owned()
-        } else {
-            format!("2026-08-20T10:{run:02}:00.00000000{run}Z")
-        };
-        let findings = (0..identities)
-            .map(|identity| {
-                finding_at(
-                    &format!("observation-{run}-{identity}"),
-                    &format!("fingerprint-{identity}"),
-                    "vulnerability",
-                    &format!("src/{identity}.rs"),
-                    FindingScope::Production,
-                )
-            })
-            .collect::<Vec<_>>();
-        complete_project_run(
-            &repository,
-            "project-1",
-            "/project",
-            &format!("projection-run-{run:02}"),
-            &completed_at,
-            findings,
-            &CoverageManifest::from_entries([("src", ["vulnerability"])]),
-        );
-    }
-
-    let (observations, work) = repository
-        .latest_project_observations_with_work("project-1")
-        .expect("project observations");
-
-    assert_eq!(work.queries, 1);
-    assert_eq!(work.rows_visited, identities * runs);
-    assert_eq!(work.payloads_deserialized, identities);
-    assert_eq!(observations.len(), identities);
-    assert!(observations
-        .iter()
-        .all(|finding| finding.observation_run_id == "projection-run-08"));
-
-    {
-        let connection = repository.connection.lock().unwrap();
-        connection
-            .execute(
-                "UPDATE scan_runs SET completed_at = 'not-rfc3339' WHERE id = 'projection-run-00'",
-                [],
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        repository
-            .latest_project_observations("project-1")
-            .unwrap_err()
-            .code,
-        crate::findings::error::ErrorCode::PersistenceUnavailable
-    );
 }
 
 fn assert_comparison_statuses(run: &ScanRunDetail) {

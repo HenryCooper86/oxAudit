@@ -351,11 +351,6 @@ fn osv_dependencies_for(query: &ComponentQuery) -> Vec<Dependency> {
         .collect()
 }
 
-/// The OSV dependency list, for the components that can be asked that way.
-pub fn osv_dependencies(queries: &[ComponentQuery]) -> Vec<Dependency> {
-    queries.iter().flat_map(osv_dependencies_for).collect()
-}
-
 /// Add vulnerabilities to a component, once each: a RHEL package asked about
 /// in both content streams can hear about the same advisory twice.
 fn record(
@@ -436,6 +431,8 @@ pub fn enrich_local(
     }
     let uncovered_count = uncovered_components.len();
 
+    let mut incomplete = false;
+
     if !covered.is_empty() {
         // Each distinct (ecosystem, name, version) is matched once, however
         // many binaries share it.
@@ -458,7 +455,10 @@ pub fn enrich_local(
                 }
                 notes.extend(outcome.notes.warnings());
             }
-            Err(error) => notes.push(format!("local advisory matching did not complete: {error}")),
+            Err(error) => {
+                incomplete = true;
+                notes.push(format!("local advisory matching did not complete: {error}"))
+            }
         }
     }
 
@@ -470,7 +470,41 @@ pub fn enrich_local(
         ));
     }
 
-    Enrichment { found, notes }
+    Enrichment {
+        found,
+        notes,
+        incomplete: incomplete || uncovered_count > 0,
+    }
+}
+
+/// Fold two records of one CVE into the richer one. The severity is the
+/// higher rating, with the score and vector that rate it; everything else —
+/// OSV's fix version, NVD's CVSS, either source's exploitation evidence — is
+/// kept from whichever has it. The first record keeps its source and review.
+fn merge(existing: &mut BinaryVulnerability, incoming: BinaryVulnerability) {
+    if severity_rank(&incoming.severity) > severity_rank(&existing.severity) {
+        existing.severity.clone_from(&incoming.severity);
+        existing.score = incoming.score;
+        existing.cvss_version.clone_from(&incoming.cvss_version);
+        existing.cvss_vector.clone_from(&incoming.cvss_vector);
+    } else if existing.score.is_none() {
+        existing.score = incoming.score;
+        existing.cvss_version.clone_from(&incoming.cvss_version);
+        existing.cvss_vector.clone_from(&incoming.cvss_vector);
+    }
+    if existing.fixed_in.is_none() {
+        existing.fixed_in = incoming.fixed_in;
+    }
+    if existing.remarks.is_none() {
+        existing.remarks = incoming.remarks;
+    }
+    if existing.epss_probability.is_none() {
+        existing.epss_probability = incoming.epss_probability;
+        existing.epss_percentile = incoming.epss_percentile;
+    }
+    existing.known_exploited |= incoming.known_exploited;
+    existing.ransomware |= incoming.ransomware;
+    existing.public_exploit |= incoming.public_exploit;
 }
 
 /// Attach vulnerabilities to a result and recompute its counts.
@@ -492,14 +526,15 @@ pub fn apply(
             continue;
         };
         for vulnerability in vulnerabilities {
-            if component
+            match component
                 .vulnerabilities
-                .iter()
-                .any(|existing| existing.cve_id == vulnerability.cve_id)
+                .iter_mut()
+                .find(|existing| existing.cve_id == vulnerability.cve_id)
             {
-                continue;
+                // NVD and OSV describe one CVE in different detail.
+                Some(existing) => merge(existing, vulnerability),
+                None => component.vulnerabilities.push(vulnerability),
             }
-            component.vulnerabilities.push(vulnerability);
         }
         // Most severe first, so the badge and the list agree.
         component.vulnerabilities.sort_by(|a, b| {
@@ -538,6 +573,58 @@ pub struct Enrichment {
     /// Things the user needs to know that are not failures: a rate-limit
     /// warning, a cap, a source that did not answer.
     pub notes: Vec<String>,
+    /// A source could not answer something it was asked, so the inventory's
+    /// vulnerabilities are only partly evaluated.
+    pub incomplete: bool,
+}
+
+/// Which components no advisory source can be asked about. Counted whatever
+/// else could be, so a note never depends on the query list being non-empty.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvisoryCoverage {
+    /// Components with no version: there is no question to ask about them.
+    pub versionless: usize,
+    /// Components with a version that name neither a CPE vendor nor an OSV
+    /// ecosystem.
+    pub unqueryable: usize,
+}
+
+pub fn advisory_coverage(
+    components: &[crate::binscan::report::BinaryComponent],
+    queries: &[ComponentQuery],
+) -> AdvisoryCoverage {
+    AdvisoryCoverage {
+        versionless: components
+            .iter()
+            .filter(|component| component.version.is_empty())
+            .count(),
+        unqueryable: queries
+            .iter()
+            .filter(|query| {
+                query.ecosystem.is_none()
+                    && cpe_match_string(&query.vendor, &query.product, &query.version).is_none()
+            })
+            .count(),
+    }
+}
+
+/// NVD's page size: the API caps `resultsPerPage` at 2000, and a page of 200
+/// is a few hundred kilobytes.
+const NVD_PAGE_SIZE: usize = 200;
+/// Most pages read for one component. Ten thousand records is past anything
+/// short of a CPE that matches half a product family, and without an API key
+/// each page costs six seconds.
+const MAX_NVD_PAGES: usize = 50;
+
+/// Where the next page of an NVD answer starts, or `None` once every record
+/// has been read or the page budget ends the search. An empty page ends it
+/// too: an answer that promises more than it returns must not loop.
+fn next_nvd_start(total: usize, start: usize, received: usize, pages: usize) -> Option<usize> {
+    let consumed = start + received;
+    if received == 0 || consumed >= total {
+        return None;
+    }
+    (pages < MAX_NVD_PAGES).then_some(consumed)
 }
 
 /// How many OSV lookups an image scan keeps in flight. OSV is not
@@ -607,7 +694,7 @@ pub async fn enrich(
 
     let mut found: HashMap<ComponentKey, Vec<BinaryVulnerability>> = HashMap::new();
     let mut notes = Vec::new();
-    let _ = &cancel;
+    let mut incomplete = false;
 
     // OSV first, one request per distribution package.
     //
@@ -640,10 +727,13 @@ pub async fn enrich(
                         record(&mut found, key, vulnerabilities.iter().map(from_osv));
                     }
                 }
-                Some(Err(error)) => notes.push(format!(
-                    "OSV lookup for {} {} failed: {error}",
-                    dependency.name, dependency.version
-                )),
+                Some(Err(error)) => {
+                    incomplete = true;
+                    notes.push(format!(
+                        "OSV lookup for {} {} failed: {error}",
+                        dependency.name, dependency.version
+                    ))
+                }
                 None => {}
             }
         }
@@ -678,7 +768,7 @@ pub async fn enrich(
     }
 
     let total = askable.len().min(MAX_NVD_QUERIES);
-    for (index, (query, cpe)) in askable.into_iter().take(MAX_NVD_QUERIES).enumerate() {
+    'lookups: for (index, (query, cpe)) in askable.into_iter().take(MAX_NVD_QUERIES).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             notes.push(format!(
                 "cancelled after {index} of {total} NVD lookups; results are partial"
@@ -692,26 +782,61 @@ pub async fn enrich(
             query.product,
             query.version
         ));
-        match state
-            .nvd_get(
-                &[
-                    ("virtualMatchString", cpe),
-                    ("resultsPerPage", "200".to_string()),
-                ],
-                nvd_api_key,
-            )
-            .await
-        {
-            Ok(json) => {
-                let parsed = parse_nvd(&json);
-                if !parsed.is_empty() {
-                    found.entry(query.key.clone()).or_default().extend(parsed);
+        // NVD answers a page at a time; a component as widely filed as curl
+        // has more records than one page, and the later pages hold real CVEs.
+        let (mut start, mut pages, mut unread) = (0, 0, 0);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                notes.push(format!(
+                    "cancelled during NVD lookup {} of {total}; results are partial",
+                    index + 1
+                ));
+                break 'lookups;
+            }
+            match state
+                .nvd_get(
+                    &[
+                        ("virtualMatchString", cpe.clone()),
+                        ("resultsPerPage", NVD_PAGE_SIZE.to_string()),
+                        ("startIndex", start.to_string()),
+                    ],
+                    nvd_api_key,
+                )
+                .await
+            {
+                Ok(json) => {
+                    let parsed = parse_nvd(&json);
+                    pages += 1;
+                    let records = json
+                        .get("totalResults")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    unread = records.saturating_sub((start + parsed.len()) as u64) as usize;
+                    match next_nvd_start(records as usize, start, parsed.len(), pages) {
+                        Some(next) => start = next,
+                        None => break,
+                    }
+                    if !parsed.is_empty() {
+                        found.entry(query.key.clone()).or_default().extend(parsed);
+                    }
+                }
+                Err(error) => {
+                    // A source that did not answer leaves this component unevaluated.
+                    incomplete = true;
+                    notes.push(format!(
+                        "NVD lookup for {} {} failed: {error}",
+                        query.product, query.version
+                    ));
+                    break;
                 }
             }
-            Err(error) => notes.push(format!(
-                "NVD lookup for {} {} failed: {error}",
+        }
+        if unread > 0 {
+            incomplete = true;
+            notes.push(format!(
+                "NVD lookup for {} {} stopped after {pages} page(s) with {unread} record(s) unread; those CVEs are not evaluated",
                 query.product, query.version
-            )),
+            ));
         }
     }
 
@@ -755,7 +880,11 @@ pub async fn enrich(
         }
     }
 
-    Enrichment { found, notes }
+    Enrichment {
+        found,
+        notes,
+        incomplete,
+    }
 }
 
 #[cfg(test)]
@@ -1101,7 +1230,7 @@ mod tests {
             Some("8.14.1-2+deb13u4"),
             Some("Debian"),
         )]);
-        let deps = osv_dependencies(&queries);
+        let deps: Vec<_> = queries.iter().flat_map(osv_dependencies_for).collect();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].version, "8.14.1-2+deb13u4");
         assert_eq!(deps[0].ecosystem, "Debian");
@@ -1110,7 +1239,11 @@ mod tests {
     #[test]
     fn a_component_without_an_ecosystem_is_left_out_of_the_osv_batch() {
         let queries = queries_from(&[detection("openssl", "openssl", Some("3.0.2"), None, None)]);
-        assert!(osv_dependencies(&queries).is_empty());
+        assert!(queries
+            .iter()
+            .flat_map(osv_dependencies_for)
+            .next()
+            .is_none());
     }
 
     fn scan_result(components: Vec<BinaryComponent>) -> crate::binscan::report::BinaryScanResult {
@@ -1176,6 +1309,111 @@ mod tests {
             result.summary.vulnerabilities, 2,
             "the summary must not double-count either"
         );
+    }
+
+    #[test]
+    fn an_nvd_record_is_not_suppressed_by_an_unrated_osv_one() {
+        // Debian's OSV records routinely carry no severity. The same CVE from
+        // NVD does, with a CVSS vector — and OSV alone knows the fix.
+        let mut result = scan_result(vec![component("curl", "8.14.1")]);
+        let mut unrated = vulnerability("CVE-2024-11053", "unknown", SOURCE_OSV);
+        unrated.fixed_in = Some("8.14.1-1".into());
+        let mut rated = vulnerability("CVE-2024-11053", "critical", SOURCE_NVD);
+        rated.score = Some(9.8);
+        rated.cvss_version = Some("3.1".into());
+        rated.cvss_vector = Some("CVSS:3.1/AV:N".into());
+        let mut found = HashMap::new();
+        found.insert(
+            component_key("curl", "8.14.1"),
+            vec![unrated, rated.clone()],
+        );
+        apply(&mut result, found);
+        let cves = &result.components[0].vulnerabilities;
+        assert_eq!(cves.len(), 1);
+        assert_eq!(cves[0].severity, "critical");
+        assert_eq!(cves[0].score, Some(9.8));
+        assert_eq!(cves[0].cvss_vector.as_deref(), Some("CVSS:3.1/AV:N"));
+        assert_eq!(cves[0].fixed_in.as_deref(), Some("8.14.1-1"));
+        assert_eq!(
+            cves[0].source, SOURCE_OSV,
+            "the first record keeps its source"
+        );
+
+        // In the other order the rating is already right; the fix is still kept.
+        let mut result = scan_result(vec![component("curl", "8.14.1")]);
+        let mut found = HashMap::new();
+        let mut unrated = vulnerability("CVE-2024-11053", "unknown", SOURCE_OSV);
+        unrated.fixed_in = Some("8.14.1-1".into());
+        found.insert(component_key("curl", "8.14.1"), vec![rated, unrated]);
+        apply(&mut result, found);
+        let cves = &result.components[0].vulnerabilities;
+        assert_eq!(cves.len(), 1);
+        assert_eq!(cves[0].severity, "critical");
+        assert_eq!(cves[0].fixed_in.as_deref(), Some("8.14.1-1"));
+        assert_eq!(result.summary.vulnerabilities, 1);
+    }
+
+    #[test]
+    fn a_two_page_nvd_answer_is_read_to_its_end() {
+        // 450 records at 200 a page: 0, 200, 400, then the 50 that remain.
+        let (mut start, mut pages, mut consumed) = (0, 0, 0);
+        loop {
+            let received = NVD_PAGE_SIZE.min(450 - consumed);
+            consumed += received;
+            pages += 1;
+            match next_nvd_start(450, start, received, pages) {
+                Some(next) => start = next,
+                None => break,
+            }
+        }
+        assert_eq!((pages, consumed), (3, 450));
+        assert_eq!(
+            next_nvd_start(200, 0, 200, 1),
+            None,
+            "one page is all of it"
+        );
+        assert_eq!(next_nvd_start(900, 0, 0, 1), None, "an empty page ends it");
+    }
+
+    #[test]
+    fn the_nvd_page_budget_stops_and_says_what_is_unread() {
+        let (mut start, mut pages, mut consumed) = (0, 0, 0);
+        loop {
+            consumed += NVD_PAGE_SIZE;
+            pages += 1;
+            match next_nvd_start(100_000, start, NVD_PAGE_SIZE, pages) {
+                Some(next) => start = next,
+                None => break,
+            }
+        }
+        assert_eq!(pages, MAX_NVD_PAGES);
+        assert_eq!(consumed, MAX_NVD_PAGES * NVD_PAGE_SIZE);
+        assert!(consumed < 100_000, "the search stopped with records left");
+    }
+
+    #[test]
+    fn components_no_source_can_be_asked_about_are_counted() {
+        let query = |vendor: &str, ecosystem: Option<&str>| ComponentQuery {
+            key: component_key("widget", "1.0"),
+            vendor: vendor.into(),
+            product: "widget".into(),
+            version: "1.0".into(),
+            raw_version: "1.0".into(),
+            ecosystem: ecosystem.map(str::to_string),
+            osv_name: None,
+        };
+        let components = [component("busybox", ""), component("widget", "1.0")];
+        assert_eq!(
+            advisory_coverage(&components, &[query("", None)]),
+            AdvisoryCoverage {
+                versionless: 1,
+                unqueryable: 1
+            }
+        );
+        // An empty query list is exactly the case that must still say it.
+        assert_eq!(advisory_coverage(&components, &[]).versionless, 1);
+        let askable = [query("acme", None), query("", Some("Debian:12"))];
+        assert_eq!(advisory_coverage(&components, &askable).unqueryable, 0);
     }
 
     #[test]

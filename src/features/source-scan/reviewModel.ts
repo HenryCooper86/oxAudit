@@ -140,7 +140,22 @@ function optional(value: string): string | null {
   return trimmed ? trimmed : null;
 }
 
-function expiry(value: string): string | null {
+/** The value an `<input type="datetime-local">` should display for a stored expiry. */
+export function formatDateTimeLocal(value: string): string {
+  // A value already in `YYYY-MM-DDTHH:MM` form was typed into this input;
+  // anything else (an RFC 3339 timestamp) is converted to the viewer's local
+  // time so an unchanged re-save lands on the same instant instead of shifting
+  // by the UTC offset.
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return value;
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return value;
+  const date = new Date(timestamp);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** A datetime-local (or RFC 3339) value as an ISO-8601 UTC instant, or null. */
+export function expiryToIso(value: string): string | null {
   if (!value.trim()) return null;
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
@@ -186,7 +201,7 @@ export function buildReviewRequest(
       dataFlow: null,
       gates: [],
       decidingGate: null,
-      expiresAt: expiry(draft.expiresAt),
+      expiresAt: expiryToIso(draft.expiresAt),
     };
   }
 
@@ -206,6 +221,6 @@ export function buildReviewRequest(
       evidence: note.evidence.trim(),
     })),
     decidingGate: draft.state === "falsePositive" ? draft.decidingGate : null,
-    expiresAt: expiry(draft.expiresAt),
+    expiresAt: expiryToIso(draft.expiresAt),
   };
 }

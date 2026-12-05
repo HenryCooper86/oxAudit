@@ -355,12 +355,8 @@ impl FindingsRepository {
              JOIN canonical_runs r ON r.id=m.run_id WHERE m.run_id=?1",
             [run_id.as_str()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional().map_err(persistence_error)?.ok_or_else(CommandError::not_found)?;
-        let mut projection: Value = from_json(&payload)?;
-        if matches!(kind.as_str(), "image" | "history") {
-            if let Some(object) = projection.as_object_mut() {
-                object.insert("state".into(), Value::String(state));
-            }
-        }
+        let projection: Value = from_json(&payload)?;
+        let projection = projection_with_run_state(projection, &kind, &state);
         Ok(CanonicalProjectionMetadata {
             kind: "pagedProjection",
             projection_kind: kind,
@@ -755,7 +751,6 @@ impl FindingsRepository {
                                 payload: row.get(6)?,
                                 scope: row.get(7)?,
                                 scope_reason: row.get(8)?,
-                                completed_at: now,
                             },
                             row.get::<_, Option<String>>(9)?,
                             row.get::<_, Option<String>>(10)?,

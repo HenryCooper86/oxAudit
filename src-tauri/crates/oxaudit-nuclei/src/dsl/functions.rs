@@ -110,11 +110,6 @@ const FUNCTIONS: &[(&str, usize, usize)] = &[
     ("zlib_decode", 1, 1),
 ];
 
-/// Every implemented helper name.
-pub fn implemented_names() -> impl Iterator<Item = &'static str> {
-    FUNCTIONS.iter().map(|(name, _, _)| *name)
-}
-
 pub fn is_implemented(name: &str) -> bool {
     FUNCTIONS.iter().any(|(n, _, _)| *n == name)
 }

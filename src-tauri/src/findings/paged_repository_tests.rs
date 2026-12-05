@@ -843,3 +843,43 @@ fn source_pack_hash_changes_remain_not_evaluated_in_paged_comparisons() {
         serde_json::to_value(&repository.load_run("pack-current").unwrap().findings).unwrap()
     );
 }
+
+#[test]
+fn a_run_that_ended_after_its_projection_was_written_reads_with_its_final_state() {
+    let repository = FindingsRepository::open_in_memory().unwrap();
+    for (kind, terminal) in [
+        (oxaudit_domain::RunKind::Yara, "cancelled"),
+        (oxaudit_domain::RunKind::Template, "failed"),
+        (oxaudit_domain::RunKind::Image, "cancelled"),
+        (oxaudit_domain::RunKind::History, "failed"),
+    ] {
+        let run = canonical_fixture(
+            &repository,
+            kind,
+            json!({"state": "completed", "matches": []}),
+        );
+        // The projection is stored first; the terminal transition follows.
+        repository
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE canonical_runs SET state = ?2 WHERE id = ?1",
+                rusqlite::params![run.as_str(), terminal],
+            )
+            .unwrap();
+        let full = repository.canonical_load_projection(&run).unwrap().unwrap();
+        assert_eq!(full["state"], terminal, "{kind:?}");
+        let header = repository.canonical_projection_metadata(&run).unwrap();
+        assert_eq!(header.projection["state"], terminal, "{kind:?}");
+    }
+
+    // A projection without a state of its own is returned as stored.
+    let run = canonical_fixture(
+        &repository,
+        oxaudit_domain::RunKind::Dependencies,
+        json!({"dependencies": []}),
+    );
+    let header = repository.canonical_projection_metadata(&run).unwrap();
+    assert!(header.projection.get("state").is_none());
+}

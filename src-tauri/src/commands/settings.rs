@@ -19,8 +19,12 @@ pub fn load_settings(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, CommandError> {
+    // Hold the settings lock across the durable load and the in-memory
+    // replacement so a load that read the older durable file can never
+    // overwrite a newer in-memory value left by a concurrent save.
+    let mut current = state.settings.lock().unwrap();
     let settings = crate::settings::load(&app, state.credentials.as_ref())?;
-    *state.settings.lock().unwrap() = settings.clone();
+    *current = settings.clone();
     Ok(settings)
 }
 

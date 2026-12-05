@@ -489,6 +489,18 @@ mod engine {
                 skipped.push(entry.path, entry.reason);
             }
             skipped.dropped += scanned.skipped.dropped;
+            let skipped_total = skipped.rows.len() as u64 + skipped.dropped;
+            // A partial scan that skipped some files is incomplete: the
+            // skipped files were never evaluated, so "no match over the
+            // rest" cannot be read as a clean statement about the whole
+            // target. (The nothing-scanned branch below is separate.)
+            if skipped_total > 0 && scanned.files_scanned > 0 {
+                let message = format!(
+                    "{skipped_total} file(s) in the target were skipped and not scanned; the run is incomplete."
+                );
+                warn(&mut managed, "yara_files_skipped", message.clone());
+                incomplete_reasons.push(message);
+            }
             if scanned.files_scanned == 0 {
                 // An empty folder, or every file skipped: the rules were
                 // never applied to anything, which is not "no rule matched".
@@ -998,8 +1010,50 @@ rule short_secret : token {
             )
             .unwrap();
         }
-        // Skipped for size or readability is listed, and the run is complete.
-        assert_eq!(result.state, "completed");
+        // Skipped for size, readability or symlinks means the run is
+        // incomplete: the skipped files were never evaluated.
+        assert_eq!(result.state, "incomplete");
+        assert!(
+            result
+                .incomplete_reasons
+                .iter()
+                .any(|r| r.contains("were skipped and not scanned")),
+            "{:?}",
+            result.incomplete_reasons
+        );
+        assert_eq!(h.run_state(&result.run_id), RunState::Incomplete);
+    }
+
+    #[tokio::test]
+    async fn a_partial_scan_with_skipped_files_is_incomplete() {
+        let h = Harness::new();
+        let rules = h.write("rules/alpha.yar", RULE_ALPHA);
+        h.write("target/ok.bin", b"OXAUDIT-FIXTURE-ALPHA");
+        h.write("target/big.bin", vec![b'a'; 1024 * 1024 + 1]);
+        let mut req = request(&h.dir.path().join("target"));
+        req.pack_ids = Some(vec![]);
+        req.extra_rule_paths = vec![rules.to_string_lossy().into_owned()];
+        req.max_file_size_mb = Some(1);
+        let result = h.scan(req).await.unwrap();
+
+        assert_eq!(result.state, "incomplete");
+        assert_eq!(result.files_scanned, 1, "only ok.bin was scanned");
+        assert_eq!(result.matches.len(), 1);
+        assert!(
+            result
+                .incomplete_reasons
+                .iter()
+                .any(|r| r.contains("were skipped and not scanned")),
+            "{:?}",
+            result.incomplete_reasons
+        );
+        assert_eq!(h.run_state(&result.run_id), RunState::Incomplete);
+        let run = h
+            .repository()
+            .canonical_load_run(&RunId::parse(result.run_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(run.warnings.iter().any(|w| w.code == "yara_files_skipped"));
     }
 
     #[tokio::test]

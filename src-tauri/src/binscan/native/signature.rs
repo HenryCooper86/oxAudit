@@ -58,6 +58,18 @@ pub struct SignatureSpec {
     /// Regexes whose presence marks the component, without giving a version.
     #[serde(default)]
     pub contains: Vec<String>,
+    /// Regexes over names the component *exports* (`nghttp2_session_…`).
+    ///
+    /// Not evidence on their own. An exported name is also written into the
+    /// dynamic symbol table of every program that *imports* it — measured on a
+    /// Homebrew tree, libcurl carries 46 nghttp2 names and libgnutls 281
+    /// nettle ones, all undefined references — so as a string it says only
+    /// that the file mentions the symbol. It counts where something else puts
+    /// the component's own code in the file: a `contains` string, a filename
+    /// pattern, or a byte pattern that read a version. A signature with
+    /// nothing else can never fire.
+    #[serde(default)]
+    pub symbols: Vec<String>,
     /// Regexes with exactly one capture group: the version.
     #[serde(default)]
     pub version_patterns: Vec<String>,
@@ -249,6 +261,10 @@ pub struct SignatureSet {
     content_set: RegexSet,
     /// `content_set` pattern index → index into `compiled`.
     content_owner: Vec<usize>,
+    /// Every `symbols` entry, apart from `content_set` because a match here
+    /// is only a lead until something corroborates it.
+    symbol_set: RegexSet,
+    symbol_owner: Vec<usize>,
     filename_set: RegexSet,
     filename_owner: Vec<usize>,
 }
@@ -260,6 +276,8 @@ impl SignatureSet {
         let mut content_owner = Vec::new();
         let mut filename_patterns = Vec::new();
         let mut filename_owner = Vec::new();
+        let mut symbol_patterns = Vec::new();
+        let mut symbol_owner = Vec::new();
 
         for (index, spec) in specs.into_iter().enumerate() {
             if spec.product.trim().is_empty() {
@@ -280,6 +298,7 @@ pattern supplies a version, never an identity",
             }
             if spec.version_patterns.is_empty()
                 && spec.contains.is_empty()
+                && spec.symbols.is_empty()
                 && spec.filename_patterns.is_empty()
             {
                 return Err(format!(
@@ -326,6 +345,13 @@ identify it by",
                     .map_err(|e| format!("{}: bad pattern {pattern:?}: {e}", spec.product))?;
                 content_patterns.push(pattern.clone());
                 content_owner.push(index);
+            }
+            for pattern in &spec.symbols {
+                Regex::new(pattern).map_err(|e| {
+                    format!("{}: bad symbol pattern {pattern:?}: {e}", spec.product)
+                })?;
+                symbol_patterns.push(pattern.clone());
+                symbol_owner.push(index);
             }
             for pattern in &spec.filename_patterns {
                 Regex::new(pattern).map_err(|e| {
@@ -404,6 +430,8 @@ identify it by",
         Ok(Self {
             content_set: RegexSet::new(&content_patterns).map_err(|e| e.to_string())?,
             content_owner,
+            symbol_set: RegexSet::new(&symbol_patterns).map_err(|e| e.to_string())?,
+            symbol_owner,
             filename_set: RegexSet::new(&filename_patterns).map_err(|e| e.to_string())?,
             filename_owner,
             compiled,
@@ -455,6 +483,9 @@ identify it by",
     /// the same library, and collapsing them would hide the older one.
     pub fn detect(&self, file_name: &str, blob: &str, raw: &[u8]) -> Vec<Detection> {
         let mut candidates: Vec<Option<Evidence>> = vec![None; self.compiled.len()];
+        // Signatures whose exported names the file mentions: a lead, not
+        // identity, until the loop below finds corroboration.
+        let mut mentioned = vec![false; self.compiled.len()];
 
         // Byte patterns deliberately do not appear here. A code shape says
         // nothing about *which* library it is: measured across a 21,000-file
@@ -464,21 +495,30 @@ identify it by",
         for index in self.content_set.matches(blob) {
             candidates[self.content_owner[index]] = Some(Evidence::Content);
         }
+        // An exported name sits in every importer too, so it is held back.
+        for index in self.symbol_set.matches(blob) {
+            mentioned[self.symbol_owner[index]] = true;
+        }
         for index in self.filename_set.matches(file_name) {
             candidates[self.filename_owner[index]] = Some(Evidence::Filename);
         }
 
         let mut detections = Vec::new();
         for (index, evidence) in candidates.into_iter().enumerate() {
-            let Some(evidence) = evidence else { continue };
+            if evidence.is_none() && !mentioned[index] {
+                continue;
+            }
             let signature = &self.compiled[index];
 
             let mut versions: Vec<String> = Vec::new();
+            // Whether a byte pattern read a version out of this file's code.
+            let mut read_from_code = false;
             for byte_pattern in &signature.byte_patterns {
                 for version in byte_pattern.versions(raw) {
                     if signature.ignore.iter().any(|i| i.is_match(&version)) {
                         continue;
                     }
+                    read_from_code = true;
                     if !versions.contains(&version) {
                         versions.push(version);
                     }
@@ -502,6 +542,17 @@ identify it by",
                 }
             }
             versions.sort();
+
+            // An exported name reaches an importer as an undefined reference.
+            // It becomes identity only where a byte pattern read a version
+            // here, because that accessor is code the library alone contains.
+            // The price is a renamed copy on an architecture with no byte
+            // pattern for it.
+            let evidence = match evidence {
+                Some(evidence) => evidence,
+                None if read_from_code => Evidence::Content,
+                None => continue,
+            };
 
             if versions.is_empty() {
                 detections.push(Detection {
@@ -666,6 +717,7 @@ mod tests {
             product: product.to_string(),
             filename_patterns: filenames.iter().map(|s| s.to_string()).collect(),
             contains: contains.iter().map(|s| s.to_string()).collect(),
+            symbols: Vec::new(),
             version_patterns: versions.iter().map(|s| s.to_string()).collect(),
             ignore: Vec::new(),
             byte_patterns: Vec::new(),
@@ -897,6 +949,68 @@ mod tests {
         assert_eq!(set.resolve_alias("some-vendor-blob"), None);
         assert_eq!(set.resolve_alias(""), None);
         assert_eq!(set.resolve_alias("   "), None);
+    }
+
+    #[test]
+    fn an_exported_symbol_name_does_not_make_an_importer_the_library() {
+        // Measured on a real Homebrew tree: libcurl.4.dylib carries 46 nghttp2
+        // names and libgnutls.30.dylib 281 nettle ones, every one an undefined
+        // reference. As strings those are indistinguishable from the libraries'
+        // own exports, so each was reported as bundling the other.
+        let set = &*SIGNATURES;
+        let importer = concat!(
+            "nghttp2_session_client_new\nnghttp2_submit_request\n",
+            "ares_getaddrinfo\nnettle_pbkdf2\nnettle_get_secp_256r1\n",
+            "mbedtls_ssl_handshake\nmosquitto_lib_version\nMHD_start_daemon\n",
+            "event_config_new\njson_c_set_serialization_double_format\n",
+            "_ZN6icu_7810Appendable12appendStringEPKDsi\n"
+        );
+
+        let hits = set.detect("libgnutls.so.30", importer, &[]);
+
+        for product in [
+            "nghttp2",
+            "c-ares",
+            "nettle",
+            "mbed_tls",
+            "mosquitto",
+            "libmicrohttpd",
+            "libevent",
+            "json-c",
+            "international_components_for_unicode",
+        ] {
+            assert!(
+                !hits.iter().any(|d| d.product == product),
+                "{product} was claimed for a program that only imports it: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_library_still_answers_for_its_exports_when_its_own_code_is_in_the_file() {
+        let set = &*SIGNATURES;
+
+        // Under its usual name nothing changes.
+        let hits = set.detect("libnghttp2.so.14", "nghttp2_session_client_new\n", &[]);
+        assert_eq!(hits.iter().filter(|d| d.product == "nghttp2").count(), 1);
+
+        // Renamed, but carrying the accessor only libnghttp2 contains.
+        let accessor = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x81, 0xff, 0x00, 0x40, 0x01, 0x00, 0xba, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        let hits = set.detect("vendor-blob", "nghttp2_session_client_new\n", &accessor);
+        let nghttp2: Vec<_> = hits.iter().filter(|d| d.product == "nghttp2").collect();
+        assert_eq!(nghttp2.len(), 1, "{hits:?}");
+        assert_eq!(nghttp2[0].version.as_deref(), Some("1.64.0"));
+
+        // A data string of the library's own is corroboration as well.
+        let hits = set.detect(
+            "vendor-blob",
+            "mosquitto_lib_version\nmosquitto is an MQTT v5 broker\n",
+            &[],
+        );
+        assert!(hits.iter().any(|d| d.product == "mosquitto"), "{hits:?}");
     }
 
     /// Every bundled signature's CPE identity, checked once against NVD's live

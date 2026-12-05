@@ -1021,6 +1021,22 @@ function classifyChange(installed: string, candidate: string): string {
   return 'patch';
 }
 const safeName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+/**
+ * A version the comparator accepts is not automatically safe to interpolate
+ * into a shell: refuse metacharacters that can terminate the quote, expand, or
+ * start a new command, plus the never-printable C0/DEL controls.
+ */
+const UNSAFE_COMMAND_CHARS = /['"\\$`;]/;
+function unsafeCommandArg(value: string): boolean {
+  if (UNSAFE_COMMAND_CHARS.test(value)) return true;
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+/** POSIX single-quote quoting: every byte is literal except `'`, written `'\''`. */
+const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 function directCommand(group: UpgradeGroup): string | null {
   const v=group.advisories[0];
   // Relationship chains exist for non-npm lockfiles too; only an npm package
@@ -1033,7 +1049,10 @@ function directCommand(group: UpgradeGroup): string | null {
   if (!flag || group.paths.some(p=>p.chain.length!==1 || p.chain[0].name!==first.name || p.chain[0].dependencyType!==first.dependencyType || p.chain[0].installPath!==v.occurrence?.installPath || !/^[~^]?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(p.chain[0].declared))) return null;
   const workspace=group.paths[0].workspace;
   if (workspace && (!/^[a-zA-Z0-9_@./-]+$/.test(workspace) || workspace.startsWith('/') || workspace.split('/').some(p=>!p || p==='..' || p==='.'))) return null;
-  return `npm install --ignore-scripts ${flag}${workspace ? ` --workspace '${workspace}'` : ''} -- '${first.name}@${group.candidate}'`;
+  // The fixed version is advisory-controlled and reaches the command verbatim;
+  // refuse it before it can break out of the quoted argument.
+  if (unsafeCommandArg(group.candidate)) return null;
+  return `npm install --ignore-scripts ${flag}${workspace ? ` --workspace ${shellQuote(workspace)}` : ''} -- ${shellQuote(`${first.name}@${group.candidate}`)}`;
 }
 export function vulnerabilityKey(v: Vulnerability): string {
   return JSON.stringify([v.id,v.ecosystem,v.packageName,v.installedVersion,v.lockfile,v.occurrence?.installPath ?? null]);

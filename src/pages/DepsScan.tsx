@@ -946,8 +946,9 @@ function AdvisoryDetail({
               )}
               {vulnerability.directUsage.referenced === null && (
                 <>
-                  Direct-usage reachability could not be established. This ecosystem is not mapped,
-                  or the bounded source index was incomplete, so oxAudit says nothing either way.
+                  Direct-usage reachability could not be established: the ecosystem is not mapped,
+                  the package may import under a name different from how it is distributed, or the
+                  bounded source index was incomplete — oxAudit says nothing either way.
                 </>
               )}
             </p>

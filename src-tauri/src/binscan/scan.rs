@@ -44,6 +44,7 @@ pub struct ScannerFailure {
     pub message: String,
 }
 
+#[derive(Debug)]
 pub struct ScanOutcome {
     pub result: BinaryScanResult,
     /// Scanners that failed. Empty on a fully successful scan.
@@ -112,7 +113,10 @@ pub async fn run_scan(
         )
         .await
         {
-            Ok(result) => results.push(result),
+            Ok((result, mut scanner_notes)) => {
+                notes.append(&mut scanner_notes);
+                results.push(result);
+            }
             Err(message) => {
                 // A cancellation is the user's decision, not a scanner fault;
                 // it stops everything rather than being collected.
@@ -195,15 +199,24 @@ async fn run_native(
     let mut result = scanned.result;
     let mut notes = scanned.notes;
 
+    // What was not examined, and what no advisory source can be asked about,
+    // come first and in every mode: an inventory that could not be evaluated
+    // must never read as an inventory without vulnerabilities.
+    if !scanned.coverage.is_complete() {
+        notes.extend(scanned.coverage.reasons());
+    }
+    notes.extend(native::advisory_coverage_notes(&scanned.advisory));
+    let has_components = !result.components.is_empty();
+
     if offline {
-        if !scanned.queries.is_empty() {
+        if has_components {
             notes.push("Offline native binary scan skips online advisory and exploitation lookups; no local advisory database is configured, so components are inventory evidence and absence of vulnerabilities does not establish a clean result.".into());
         }
         return Ok((result, notes));
     }
 
     let Some(cve) = cve else {
-        if !scanned.queries.is_empty() {
+        if has_components {
             notes.push(
                 "CVE lookup was skipped because no CVE client is available; components are \
 listed without vulnerabilities."
@@ -227,6 +240,13 @@ listed without vulnerabilities."
         // counted twice and the headline can never drift from the list.
         enrich::apply(&mut result, enriched.found);
         notes.extend(enriched.notes);
+        if enriched.incomplete {
+            notes.push(
+                "Advisory lookups were incomplete: at least one component was not fully \
+evaluated, so the absence of a vulnerability for it is not a clean result."
+                    .to_string(),
+            );
+        }
     }
 
     Ok((result, notes))
@@ -239,7 +259,7 @@ async fn run_cve_bin_tool(
     cancel: Arc<AtomicBool>,
     timeout: Duration,
     on_progress: Arc<dyn Fn(String) + Send + Sync>,
-) -> Result<BinaryScanResult, String> {
+) -> Result<(BinaryScanResult, Vec<String>), String> {
     let host_report = report_path(&context.scratch_dir)?;
     let _scratch = ScratchReport(host_report.clone());
 
@@ -284,11 +304,26 @@ async fn run_cve_bin_tool(
     };
 
     let outcome = execute(&prepared, cancel, timeout, on_progress).await?;
+    let mut notes = Vec::new();
 
     // The exit code carries a finding count, so only the report decides.
     let raw = match read_report_limited(&host_report, MAX_EXTERNAL_OUTPUT_BYTES)? {
-        Some(raw) => raw,
-        None => return Err(explain_failure(&outcome.stderr_tail, &outcome.status)),
+        Some(raw) => {
+            if let Some(cut_off) = outcome.cut_off.describe(super::report::CVE_BIN_TOOL) {
+                notes.push(format!(
+                    "{cut_off}; the report file itself was read in full"
+                ));
+            }
+            raw
+        }
+        None => {
+            let mut failure = explain_failure(&outcome.stderr_tail, &outcome.status);
+            if let Some(cut_off) = outcome.cut_off.describe(super::report::CVE_BIN_TOOL) {
+                failure.push('\n');
+                failure.push_str(&cut_off);
+            }
+            return Err(failure);
+        }
     };
 
     let mut result =
@@ -304,7 +339,7 @@ async fn run_cve_bin_tool(
         }
     }
 
-    Ok(result)
+    Ok((result, notes))
 }
 
 fn read_report_limited(path: &Path, max_bytes: usize) -> Result<Option<String>, String> {
@@ -371,15 +406,20 @@ async fn run_grype(
     };
 
     let outcome = execute(&prepared, cancel, timeout, on_progress).await?;
+    // grype's exit status means what it says, unlike cve-bin-tool's (a finding
+    // count), and a report whose pipe never closed was not read to the end.
+    // Either way the scan is incomplete, which is never an empty success.
+    if !outcome.success {
+        return Err(outcome.failure("grype failed"));
+    }
+    if outcome.cut_off.stdout {
+        return Err(format!(
+            "grype's report is incomplete: {}",
+            outcome.cut_off.describe("grype").unwrap_or_default()
+        ));
+    }
     if outcome.stdout.trim().is_empty() {
-        return Err(if outcome.stderr_tail.trim().is_empty() {
-            format!("grype produced no report (exit {})", outcome.status)
-        } else {
-            format!(
-                "grype produced no report (exit {}):\n{}",
-                outcome.status, outcome.stderr_tail
-            )
-        });
+        return Err(outcome.failure("grype produced no report"));
     }
 
     grype::parse_report(
@@ -567,6 +607,143 @@ printf '%s\n' '{"matches":[{"vulnerability":{"id":"CVE-2099-0001","severity":"Hi
             .notes
             .iter()
             .any(|note| note.contains("grype") && note.contains("cached") && note.contains("age")));
+    }
+
+    /// A scan whose only external scanner is `script`, standing in for the
+    /// tool named in `tool`.
+    #[cfg(unix)]
+    fn scripted_tool(
+        directory: &Path,
+        tool: &str,
+        script: &str,
+    ) -> (ScanContext, BinaryScanRequest) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = directory.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let program = directory.join("tool-fixture");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut context = native_context(directory);
+        context.use_native = false;
+        match tool {
+            "grype" => {
+                context.use_grype = true;
+                context.grype_path = Some(program.to_string_lossy().into_owned());
+            }
+            "cve-bin-tool" => {
+                context.use_cve_bin_tool = true;
+                context.cve_bin_tool_path = Some(program.to_string_lossy().into_owned());
+            }
+            other => panic!("no fixture for {other}"),
+        }
+        let request = BinaryScanRequest {
+            path: target.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        (context, request)
+    }
+
+    /// Runs a scripted scan to completion, however long a broken drain takes.
+    #[cfg(unix)]
+    async fn run_scripted_tool(
+        context: &ScanContext,
+        request: &BinaryScanRequest,
+    ) -> Result<ScanOutcome, String> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_scan(
+                context,
+                request,
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_secs(20),
+                Arc::new(|_| {}),
+                None,
+            ),
+        )
+        .await
+        .expect("the scan must end without waiting for a process the scanner left behind")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grype_that_fails_after_printing_a_report_is_a_failure_not_a_clean_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let (context, request) = scripted_tool(
+            directory.path(),
+            "grype",
+            "#!/bin/sh\nprintf '%s\\n' '{\"matches\":[],\"descriptor\":{\"db\":{\"built\":\"2026-01-01T00:00:00Z\"}}}'\necho 'err: vulnerability database is corrupt' >&2\nexit 1\n",
+        );
+
+        let error = run_scripted_tool(&context, &request)
+            .await
+            .expect_err("a failed grype run must not be reported as a scan with nothing to find");
+
+        assert!(error.contains("grype"), "{error}");
+        assert!(error.contains("exit status: 1"), "{error}");
+        assert!(error.contains("database is corrupt"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grype_report_cut_off_by_an_inherited_pipe_is_a_failure_not_a_clean_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("grandchild.pid");
+        let (context, request) = scripted_tool(
+            directory.path(),
+            "grype",
+            &format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nprintf '%s\\n' '{{\"matches\":[],\"descriptor\":{{\"db\":{{\"built\":\"2026-01-01T00:00:00Z\"}}}}}}}}'\n",
+                pid_file.display()
+            ),
+        );
+
+        let error = run_scripted_tool(&context, &request)
+            .await
+            .expect_err("a report whose pipe never closed was not read to the end");
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+
+        assert!(error.contains("grype's report is incomplete"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cve_bin_tool_run_that_leaves_its_pipes_open_is_scanned_and_says_so() {
+        // The report is a file here, so it is complete however the pipes end;
+        // the cut-off is a note, not a failure.
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("grandchild.pid");
+        let (context, request) = scripted_tool(
+            directory.path(),
+            "cve-bin-tool",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 3.4; exit 0; fi\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --output-file ]; then shift; printf '%s' '{{\"metadata\":{{}},\"database_info\":{{\"last_updated\":\"2026-08-19 22:14:03\"}},\"vulnerabilities\":{{\"summary\":{{}},\"report\":[]}}}}' > \"$1\"; fi\n  shift\ndone\nsleep 60 &\necho $! > \"{}\"\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+
+        let outcome = run_scripted_tool(&context, &request).await.unwrap();
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(
+            outcome.result.database_last_updated.as_deref(),
+            Some("2026-08-19 22:14:03")
+        );
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|note| note.contains("cve-bin-tool")
+                    && note.contains("incomplete")
+                    && note.contains("read in full")),
+            "{:?}",
+            outcome.notes
+        );
     }
 
     #[test]

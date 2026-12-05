@@ -16,10 +16,18 @@
 //! databases** (`/var/lib/dpkg/status`, `/lib/apk/db/installed`), read against
 //! the `os-release` in the same image. Those produce one detection per
 //! installed package, keyed to a release-qualified distribution ecosystem —
-//! see [`super::os_packages`].
+//! see [`super::os_packages`]. A directory tree is read the same way.
+//!
+//! A container image is read as its layers, bottom first. A saved image
+//! declares their order in `manifest.json`; a registry pull and an OCI layout
+//! bring it with the layers. Only the topmost copy of a path is in the image,
+//! and a later layer's whiteout removes what an earlier one put there, so the
+//! scan records what every layer holds and reduces the detections to that
+//! merged filesystem before folding them.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -169,6 +177,125 @@ pub struct Detection {
     pub truncated: bool,
 }
 
+/// What a scan left unexamined, as data rather than note text: a run must not
+/// have to read its own notes back to know whether it looked at everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCoverage {
+    /// Content the scan never got to: a file it could not read or read only
+    /// in part, an archive member skipped, an extraction stopped at a budget.
+    pub unexamined_content: usize,
+    /// Inventories read only in part: package databases bounded or unread,
+    /// Go module and Maven coordinate lists capped.
+    pub partial_inventories: usize,
+    /// Images whose layers could not be read in order — an unreadable
+    /// `manifest.json`, a layer it does not list, an OCI layout or blob it
+    /// could not resolve — so files a later layer replaced or deleted may
+    /// also be reported.
+    pub unordered_images: usize,
+}
+
+impl ScanCoverage {
+    /// Whether the scan examined everything it set out to.
+    pub fn is_complete(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What was left unexamined, one phrase per kind of limit.
+    pub fn reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.unexamined_content > 0 {
+            reasons.push(format!(
+                "{} file(s) or archive member(s) were not examined in full",
+                self.unexamined_content
+            ));
+        }
+        if self.partial_inventories > 0 {
+            reasons.push(format!(
+                "{} package database(s) or component list(s) were read only in part",
+                self.partial_inventories
+            ));
+        }
+        if self.unordered_images > 0 {
+            reasons.push(format!(
+                "{} image(s) could not be read in layer order",
+                self.unordered_images
+            ));
+        }
+        reasons
+    }
+
+    fn absorb(&mut self, other: &ScanCoverage) {
+        self.unexamined_content += other.unexamined_content;
+        self.partial_inventories += other.partial_inventories;
+        self.unordered_images += other.unordered_images;
+    }
+}
+
+/// Everything one scan collects besides its detections. The notes read as
+/// the list they always were; what they say about coverage, and the layer
+/// records a saved image is resolved by, travel with them so no scan path
+/// has to carry a second accumulator — and none can forget to.
+#[derive(Debug, Default)]
+struct ScanNotes {
+    lines: Vec<String>,
+    coverage: ScanCoverage,
+    layers: LayerBook,
+}
+
+impl Deref for ScanNotes {
+    type Target = Vec<String>;
+
+    fn deref(&self) -> &Vec<String> {
+        &self.lines
+    }
+}
+
+impl DerefMut for ScanNotes {
+    fn deref_mut(&mut self) -> &mut Vec<String> {
+        &mut self.lines
+    }
+}
+
+impl ScanNotes {
+    /// Take over another scan's notes and limits.
+    fn absorb(&mut self, other: ScanNotes) {
+        self.coverage.absorb(&other.coverage);
+        self.lines.extend(other.lines);
+    }
+
+    /// A file the scan could not read at all.
+    fn cannot_read(&mut self, display: &str, error: &std::io::Error) {
+        self.coverage.unexamined_content += 1;
+        self.push(format!("{display}: cannot read file; not scanned: {error}"));
+    }
+
+    /// Report what one extraction did: its note, the limits it hit, and the
+    /// layer records it kept.
+    fn extraction(&mut self, container: &str, stats: &extract::ExtractStats) {
+        if let Some(note) = stats.note(container) {
+            self.push(note);
+        }
+        self.coverage.unexamined_content += stats.skipped_oversized
+            + stats.skipped_unreadable
+            + usize::from(stats.stopped.is_some());
+        self.coverage.unordered_images += usize::from(stats.layer_records_capped);
+        for whiteout in &stats.whiteouts {
+            self.layers.whiteout(whiteout);
+        }
+        for path in &stats.occupied {
+            self.layers.record(path);
+        }
+    }
+
+    /// Apply what was recorded of the image layers to the detections.
+    fn resolve_layers(&mut self, detections: &mut Vec<Detection>) {
+        let resolution = self.layers.resolve(detections);
+        self.coverage.unordered_images += usize::from(resolution.unordered);
+        self.lines.extend(resolution.notes);
+    }
+}
+
 /// Read a file's prefix, decide whether it is worth scanning, and if so pull
 /// out its detections — including everything inside it, when it is an
 /// archive. Notes about extraction budgets land in `notes`.
@@ -211,11 +338,20 @@ fn scan_reader_as(
     signatures: &SignatureSet,
     notes: &mut Vec<String>,
 ) -> Vec<Detection> {
+    let mut scan = ScanNotes::default();
     let mut distro = None;
     let cancel = AtomicBool::new(false);
-    let mut detections =
-        scan_reader_in_context(reader, path, alias, signatures, notes, &mut distro, &cancel);
-    finish_metadata(&mut detections, &distro, notes);
+    let mut detections = scan_reader_in_context(
+        reader,
+        path,
+        alias,
+        signatures,
+        &mut scan,
+        &mut distro,
+        &cancel,
+    );
+    finish_metadata(&mut detections, &distro, &mut scan);
+    notes.extend(scan.lines);
     detections
 }
 
@@ -224,7 +360,7 @@ fn scan_reader_in_context(
     path: &Path,
     alias: Option<&str>,
     signatures: &SignatureSet,
-    notes: &mut Vec<String>,
+    notes: &mut ScanNotes,
     distro: &mut Option<DistroIdentity>,
     cancel: &AtomicBool,
 ) -> Vec<Detection> {
@@ -237,10 +373,7 @@ fn scan_reader_in_context(
         .take(PROBE_BYTES as u64)
         .read_to_end(&mut prefix)
     {
-        notes.push(format!(
-            "{}: cannot read file; not scanned: {error}",
-            path.display()
-        ));
+        notes.cannot_read(&path.display().to_string(), &error);
         return Vec::new();
     }
     let classification = filetype::classify(&prefix);
@@ -263,33 +396,6 @@ fn scan_reader_in_context(
             cancel,
         );
     }
-    let reservation = if matches!(
-        classification,
-        Classification::Archive(_) | Classification::OpaqueBinary
-    ) {
-        NATIVE_WORKSPACE_BYTES
-    } else {
-        3 * (strings::MAX_FILE_BYTES + 1) + 1024 * 1024
-    };
-    let _reservation = match native_allowance().acquire(reservation, cancel) {
-        Ok(reservation) => reservation,
-        Err(error) => {
-            notes.push(error);
-            return Vec::new();
-        }
-    };
-    let extracted = match strings::read_capped_cancellable(prefix.as_slice().chain(reader), cancel)
-    {
-        Ok(extracted) => extracted,
-        Err(error) => {
-            notes.push(format!(
-                "{}: cannot read file; not scanned: {error}",
-                path.display()
-            ));
-            return Vec::new();
-        }
-    };
-
     let display = alias
         .map(str::to_owned)
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
@@ -298,6 +404,10 @@ fn scan_reader_in_context(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
+    let Some(extracted) = read_for_scan(prefix.as_slice().chain(reader), &display, notes, cancel)
+    else {
+        return Vec::new();
+    };
     scan_buffer_at_depth(
         &display,
         &file_name,
@@ -309,6 +419,31 @@ fn scan_reader_in_context(
         0,
         cancel,
     )
+}
+
+/// Read an ordinary file under the shared payload allowance and the per-file
+/// cap, saying so when it could not be read at all.
+fn read_for_scan(
+    mut reader: impl std::io::Read,
+    display: &str,
+    notes: &mut ScanNotes,
+    cancel: &AtomicBool,
+) -> Option<strings::Capped> {
+    let _reservation =
+        match native_allowance().acquire(3 * (strings::MAX_FILE_BYTES + 1) + 1024 * 1024, cancel) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                notes.push(error);
+                return None;
+            }
+        };
+    match strings::read_capped_cancellable(&mut reader, cancel) {
+        Ok(extracted) => Some(extracted),
+        Err(error) => {
+            notes.cannot_read(display, &error);
+            None
+        }
+    }
 }
 
 /// The scan of one already-read buffer: classification, extraction when the
@@ -323,18 +458,20 @@ fn scan_buffer(
     notes: &mut Vec<String>,
     distro: &mut Option<DistroIdentity>,
 ) -> Vec<Detection> {
+    let mut scan = ScanNotes::default();
     let mut detections = scan_buffer_at_depth(
         display,
         file_name,
         bytes,
         truncated,
         signatures,
-        notes,
+        &mut scan,
         distro,
         0,
         &AtomicBool::new(false),
     );
-    finish_metadata(&mut detections, distro, notes);
+    finish_metadata(&mut detections, distro, &mut scan);
+    notes.extend(scan.lines);
     detections
 }
 
@@ -345,12 +482,13 @@ fn scan_buffer_at_depth(
     bytes: &[u8],
     truncated: bool,
     signatures: &SignatureSet,
-    notes: &mut Vec<String>,
+    notes: &mut ScanNotes,
     distro: &mut Option<DistroIdentity>,
     depth: usize,
     cancel: &AtomicBool,
 ) -> Vec<Detection> {
     if truncated {
+        notes.coverage.unexamined_content += 1;
         notes.push(format!(
             "{display}: scanned only the first {} bytes (prefix); later content was not examined",
             bytes.len()
@@ -406,9 +544,7 @@ fn scan_buffer_at_depth(
         } else {
             extract::extract_visit_cancellable(file_name, bytes, &budget, cancel, &mut visitor)
         };
-        if let Some(note) = stats.note(display) {
-            notes.push(note);
-        }
+        notes.extraction(display, &stats);
         if stats.entries > 0 {
             annotate_packages(&mut detections, distro);
             supersede_manifest_identities(&mut detections);
@@ -424,6 +560,7 @@ fn scan_buffer_at_depth(
     // raw fallback must also bound its additional string buffer.
     let raw_truncated = bytes.len() > strings::MAX_FILE_BYTES;
     if raw_truncated {
+        notes.coverage.unexamined_content += 1;
         notes.push(format!(
             "{display}: scanned only the first {} bytes (prefix); later content was not examined",
             strings::MAX_FILE_BYTES
@@ -501,7 +638,7 @@ fn go_build_info_detections(
     display: &str,
     bytes: &[u8],
     truncated: bool,
-    notes: &mut Vec<String>,
+    notes: &mut ScanNotes,
 ) -> Vec<Detection> {
     let info = match oxaudit_parsers::go_buildinfo::read(bytes) {
         Ok(Some(info)) => info,
@@ -550,6 +687,7 @@ fn go_build_info_detections(
         detections.push(detection(path, version.trim_start_matches('v').to_string()));
     }
     if info.truncated {
+        notes.coverage.partial_inventories += 1;
         notes.push(format!(
             "{display}: Go build information lists more than {} modules; later ones are not reported",
             oxaudit_parsers::go_buildinfo::MAX_DEPS
@@ -633,13 +771,170 @@ fn candidates_with_budget(
     Ok(files)
 }
 
+/// The package databases of a directory tree, and the `os-release` each is
+/// matched against. An extracted filesystem a user points the scan at is read
+/// the way an archive's members are: against the identity of its own root —
+/// `srv/sysroot/` for a chroot, nothing for the tree itself — rather than
+/// left as text files and binaries that happen to be named like a database.
+struct TreeMetadata {
+    /// Each package database and record beside one, with the root of the
+    /// filesystem it belongs to.
+    databases: HashMap<PathBuf, String>,
+    /// What each root's `os-release` names.
+    identities: BTreeMap<String, os_packages::OsReleaseMatch>,
+}
+
+/// The canonical tails that name a package database, or a record rpm keeps
+/// beside one, inside an extracted filesystem. The tail is matched whole, so
+/// a chroot's database is `rootfs/` + tail and a root whose own name happens
+/// to look like a directory inside one is not split off.
+const PACKAGE_METADATA_TAILS: &[&[&str]] = &[
+    &["var", "lib", "dpkg", "status"],
+    &["lib", "apk", "db", "installed"],
+    &["var", "lib", "rpm", "rpmdb.sqlite"],
+    &["usr", "lib", "sysimage", "rpm", "rpmdb.sqlite"],
+    &["var", "lib", "rpm", "Packages"],
+    &["usr", "lib", "sysimage", "rpm", "Packages"],
+    &["var", "lib", "rpm", "Packages.db"],
+    &["usr", "lib", "sysimage", "rpm", "Packages.db"],
+    &["var", "lib", "rpm", "rpmdb.sqlite-wal"],
+    &["usr", "lib", "sysimage", "rpm", "rpmdb.sqlite-wal"],
+];
+
+/// A path relative to the scan root, component by component.
+fn relative_components<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a str>> {
+    path.strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The root prefix a filesystem's files sit under inside a tree.
+fn root_of(components: &[&str]) -> String {
+    components
+        .iter()
+        .map(|component| format!("{component}/"))
+        .collect()
+}
+
+/// Where a package-metadata file sits in a tree: the root of the filesystem
+/// it belongs to — `rootfs/` for a chroot, nothing for the tree itself.
+fn tree_filesystem(root: &Path, path: &Path) -> Option<String> {
+    let components = relative_components(root, path)?;
+    PACKAGE_METADATA_TAILS.iter().find_map(|tail| {
+        components
+            .ends_with(tail)
+            .then(|| root_of(&components[..components.len() - tail.len()]))
+    })
+}
+
+/// The file names a package database or a record beside one can have — the
+/// cheap gate in front of the path rules.
+fn is_metadata_file_name(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(
+            "status"
+                | "installed"
+                | "rpmdb.sqlite"
+                | "rpmdb.sqlite-wal"
+                | "Packages"
+                | "Packages.db"
+        )
+    )
+}
+
+/// Most of an `os-release` worth reading: the file is a few hundred bytes,
+/// and anything larger is not one.
+const OS_RELEASE_MAX_BYTES: u64 = 64 * 1024;
+
+fn read_os_release_file(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(OS_RELEASE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > OS_RELEASE_MAX_BYTES {
+        return Err(format!(
+            "it is larger than {OS_RELEASE_MAX_BYTES} bytes and was not read"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Find a tree's package databases, and read an `os-release` for each
+/// filesystem that has one. The identities are read before the tree is
+/// scanned in parallel, and only once a database exists to match them
+/// against: an identity nothing is compared with is not worth a note.
+fn tree_metadata(root: &Path, files: &[PathBuf], notes: &mut ScanNotes) -> TreeMetadata {
+    let mut databases = HashMap::new();
+    for path in files {
+        if !is_metadata_file_name(path) {
+            continue;
+        }
+        if let Some(filesystem) = tree_filesystem(root, path) {
+            databases.insert(path.clone(), filesystem);
+        }
+    }
+    let mut identities = BTreeMap::new();
+    if databases.is_empty() {
+        return TreeMetadata {
+            databases,
+            identities,
+        };
+    }
+
+    // One identity per filesystem: `etc/os-release` where it has one, else
+    // `usr/lib/os-release`, so the two never race on walk order.
+    let mut candidates: Vec<(String, bool, &Path)> = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|name| name.to_str()) != Some("os-release") {
+            continue;
+        }
+        let Some(components) = relative_components(root, path) else {
+            continue;
+        };
+        if components.ends_with(&["etc", "os-release"]) {
+            candidates.push((root_of(&components[..components.len() - 2]), true, path));
+        } else if components.ends_with(&["usr", "lib", "os-release"]) {
+            candidates.push((root_of(&components[..components.len() - 3]), false, path));
+        }
+    }
+    candidates.sort();
+    for (filesystem, _, path) in candidates {
+        if identities.contains_key(&filesystem) {
+            continue;
+        }
+        let display = path.to_string_lossy();
+        match read_os_release_file(path) {
+            Ok(bytes) => {
+                let release = read_os_release(&display, &bytes, notes);
+                identities.insert(filesystem, release);
+            }
+            Err(error) => {
+                notes.coverage.partial_inventories += 1;
+                notes.push(format!("{display}: os-release {error}"));
+            }
+        }
+    }
+    TreeMetadata {
+        databases,
+        identities,
+    }
+}
+
 /// Consume one decoded member immediately. Metadata becomes detections,
 /// which can be annotated after later identity members arrive.
 #[allow(clippy::too_many_arguments)]
 fn scan_member(
     member: &extract::ExtractedMember,
     signatures: &SignatureSet,
-    notes: &mut Vec<String>,
+    notes: &mut ScanNotes,
     distro: &mut Option<DistroIdentity>,
     detections: &mut Vec<Detection>,
     maven_artifacts: &mut usize,
@@ -647,120 +942,9 @@ fn scan_member(
     depth: usize,
     cancel: &AtomicBool,
 ) {
-    if os_packages::is_os_release_path(&member.path) {
-        match os_packages::parse_os_release(&member.bytes) {
-            os_packages::OsReleaseMatch::Distro(identity) if distro.is_none() => {
-                *distro = Some(identity)
-            }
-            os_packages::OsReleaseMatch::Unsupported(reason) => notes.push(reason),
-            _ => {}
-        }
-        return;
-    }
-    if os_packages::is_rpmdb_wal_path(&member.path) {
-        if !member.bytes.is_empty() {
-            notes.push(format!(
-                "rpm database at {} has an uncheckpointed write-ahead log; the newest package changes may be missing",
-                member.path.trim_end_matches("-wal")
-            ));
-        }
-        return;
-    }
-    if os_packages::is_rpmdb_ndb_path(&member.path) {
-        notes.push(format!(
-            "rpm NDB database at {} is not read; its packages are not reported or matched",
-            member.path
-        ));
-        return;
-    }
-    let rpm_database = if os_packages::is_rpmdb_sqlite_path(&member.path) {
-        Some(super::rpmdb::read_sqlite(&member.bytes))
-    } else if os_packages::is_rpmdb_bdb_path(&member.path) {
-        Some(super::rpmdb::read_bdb(&member.bytes))
-    } else {
-        None
-    };
-    if let Some(read) = rpm_database {
-        match read {
-            Ok(database) => {
-                if database.unreadable > 0 {
-                    notes.push(format!(
-                        "rpm database at {}: {} package header(s) could not be decoded and are not reported",
-                        member.path, database.unreadable
-                    ));
-                }
-                if database.truncated {
-                    notes.push(format!(
-                        "package database {} is bounded at {} packages; later entries are not reported",
-                        member.path,
-                        os_packages::MAX_PACKAGES_PER_DATABASE
-                    ));
-                }
-                let ecosystem = distro
-                    .as_ref()
-                    .map(|identity| identity.osv_ecosystem.clone());
-                for package in database.packages {
-                    let evr = package.evr();
-                    detections.push(Detection {
-                        vendor: String::new(),
-                        source_package: package.source_name(),
-                        product: package.name.clone(),
-                        version: Some(evr.clone()),
-                        raw_version: Some(evr),
-                        ecosystem: ecosystem.clone(),
-                        package_name: Some(package.name),
-                        path: member.path.clone(),
-                        source: DetectionSource::OsPackageDatabase,
-                        truncated: false,
-                    });
-                }
-            }
-            Err(error) => notes.push(format!(
-                "rpm database at {} could not be read: {error}",
-                member.path
-            )),
-        }
-        return;
-    }
-    let package_list = if os_packages::is_dpkg_status_path(&member.path) {
-        Some(os_packages::parse_dpkg_status(&member.bytes))
-    } else if os_packages::is_apk_installed_path(&member.path) {
-        Some(os_packages::parse_apk_installed(&member.bytes))
-    } else {
-        None
-    };
-    if let Some(packages) = package_list {
-        if packages.len() >= os_packages::MAX_PACKAGES_PER_DATABASE {
-            notes.push(format!(
-                "package database {} is bounded at {} packages; later entries are not reported",
-                member.path,
-                os_packages::MAX_PACKAGES_PER_DATABASE
-            ));
-        }
-        let ecosystem = distro
-            .as_ref()
-            .map(|identity| identity.osv_ecosystem.clone());
-        for package in packages {
-            // OSV is asked about the source package at the source version —
-            // that is what Debian, Ubuntu and Alpine file advisories under —
-            // while the component keeps the installed binary's identity.
-            let query_version = package
-                .source_version
-                .clone()
-                .unwrap_or_else(|| package.version.clone());
-            detections.push(Detection {
-                vendor: String::new(),
-                product: package.name.clone(),
-                version: Some(package.version),
-                raw_version: Some(query_version),
-                ecosystem: ecosystem.clone(),
-                package_name: Some(package.name),
-                source_package: package.source_name,
-                path: member.path.clone(),
-                source: DetectionSource::OsPackageDatabase,
-                truncated: false,
-            });
-        }
+    notes.layers.record(&member.path);
+    notes.layers.root_entry(&member.path, &member.bytes);
+    if scan_os_metadata(&member.path, &member.bytes, notes, distro, detections) {
         return;
     }
     if is_manifest_path(&member.path) {
@@ -787,6 +971,7 @@ fn scan_member(
         if *maven_artifacts >= MAX_MAVEN_ARTIFACTS {
             if !*maven_bounded {
                 *maven_bounded = true;
+                notes.coverage.partial_inventories += 1;
                 notes.push(format!(
                         "Maven coordinates are bounded at {MAX_MAVEN_ARTIFACTS} artifacts per archive; later pom.properties members are not reported"
                     ));
@@ -832,6 +1017,162 @@ fn scan_member(
     ));
 }
 
+/// What an `os-release` names: the identity later package databases are
+/// matched against, or the reason none can be.
+fn read_os_release(path: &str, bytes: &[u8], notes: &mut ScanNotes) -> os_packages::OsReleaseMatch {
+    let release = os_packages::parse_os_release(bytes);
+    if let os_packages::OsReleaseMatch::Unsupported(reason) = &release {
+        notes.push(reason.clone());
+    }
+    notes.layers.os_release(path, &release);
+    release
+}
+
+/// The operating-system metadata an extracted filesystem carries: the
+/// `os-release` naming its distribution, a package database, or a record rpm
+/// leaves beside one. Returns false for anything else, which is scanned as a
+/// file. Every limit is said out loud: a database cut short or left unread
+/// must not look like a system without packages.
+fn scan_os_metadata(
+    path: &str,
+    bytes: &[u8],
+    notes: &mut ScanNotes,
+    distro: &mut Option<DistroIdentity>,
+    detections: &mut Vec<Detection>,
+) -> bool {
+    if os_packages::is_os_release_path(path) {
+        let release = read_os_release(path, bytes, notes);
+        if let os_packages::OsReleaseMatch::Distro(identity) = &release {
+            // The first one read names the filesystem until the image's
+            // layers are resolved; a tree's caller sets it up front.
+            if distro.is_none() {
+                *distro = Some(identity.clone());
+            }
+        }
+        return true;
+    }
+    if os_packages::is_rpmdb_wal_path(path) {
+        if !bytes.is_empty() {
+            notes.coverage.partial_inventories += 1;
+            notes.push(format!(
+                "rpm database at {} has an uncheckpointed write-ahead log; the newest package changes may be missing",
+                path.trim_end_matches("-wal")
+            ));
+        }
+        return true;
+    }
+    if os_packages::is_rpmdb_ndb_path(path) {
+        notes.coverage.partial_inventories += 1;
+        notes.push(format!(
+            "rpm NDB database at {path} is not read; its packages are not reported or matched"
+        ));
+        return true;
+    }
+    let rpm_database = if os_packages::is_rpmdb_sqlite_path(path) {
+        Some(super::rpmdb::read_sqlite(bytes))
+    } else if os_packages::is_rpmdb_bdb_path(path) {
+        Some(super::rpmdb::read_bdb(bytes))
+    } else {
+        None
+    };
+    if let Some(read) = rpm_database {
+        match read {
+            Ok(database) => {
+                if database.unreadable > 0 {
+                    notes.coverage.partial_inventories += 1;
+                    notes.push(format!(
+                        "rpm database at {}: {} package header(s) could not be decoded and are not reported",
+                        path, database.unreadable
+                    ));
+                }
+                if database.truncated {
+                    notes.coverage.partial_inventories += 1;
+                    notes.push(format!(
+                        "package database {path} is bounded at {} packages; later entries are not reported",
+                        os_packages::MAX_PACKAGES_PER_DATABASE
+                    ));
+                }
+                let ecosystem = distro
+                    .as_ref()
+                    .map(|identity| identity.osv_ecosystem.clone());
+                for package in database.packages {
+                    let evr = package.evr();
+                    detections.push(Detection {
+                        vendor: String::new(),
+                        source_package: package.source_name(),
+                        product: package.name.clone(),
+                        version: Some(evr.clone()),
+                        raw_version: Some(evr),
+                        ecosystem: ecosystem.clone(),
+                        package_name: Some(package.name),
+                        path: path.to_string(),
+                        source: DetectionSource::OsPackageDatabase,
+                        truncated: false,
+                    });
+                }
+            }
+            Err(error) => {
+                notes.coverage.partial_inventories += 1;
+                notes.push(format!("rpm database at {path} could not be read: {error}"));
+            }
+        }
+        return true;
+    }
+    let package_list = if os_packages::is_dpkg_status_path(path) {
+        Some(os_packages::parse_dpkg_status(bytes))
+    } else if os_packages::is_apk_installed_path(path) {
+        Some(os_packages::parse_apk_installed(bytes))
+    } else {
+        None
+    };
+    if let Some(parsed) = package_list {
+        match parsed {
+            Ok(packages) => {
+                if packages.len() >= os_packages::MAX_PACKAGES_PER_DATABASE {
+                    notes.coverage.partial_inventories += 1;
+                    notes.push(format!(
+                        "package database {path} is bounded at {} packages; later entries are not reported",
+                        os_packages::MAX_PACKAGES_PER_DATABASE
+                    ));
+                }
+                let ecosystem = distro
+                    .as_ref()
+                    .map(|identity| identity.osv_ecosystem.clone());
+                for package in packages {
+                    // OSV is asked about the source package at the source version —
+                    // that is what Debian, Ubuntu and Alpine file advisories under —
+                    // while the component keeps the installed binary's identity.
+                    let query_version = package
+                        .source_version
+                        .clone()
+                        .unwrap_or_else(|| package.version.clone());
+                    detections.push(Detection {
+                        vendor: String::new(),
+                        product: package.name.clone(),
+                        version: Some(package.version),
+                        raw_version: Some(query_version),
+                        ecosystem: ecosystem.clone(),
+                        package_name: Some(package.name),
+                        source_package: package.source_name,
+                        path: path.to_string(),
+                        source: DetectionSource::OsPackageDatabase,
+                        truncated: false,
+                    });
+                }
+            }
+            // A database that cannot be read is not a system without packages.
+            Err(error) => {
+                notes.coverage.partial_inventories += 1;
+                notes.push(format!(
+                    "package database {path} could not be read: {error}"
+                ));
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn annotate_packages(detections: &mut [Detection], distro: &Option<DistroIdentity>) {
     if let Some(identity) = distro {
         for detection in detections {
@@ -869,72 +1210,6 @@ fn package_database_location(path: &str) -> Option<(&str, &str, &str, &'static s
     Some((image, layer, root, kind))
 }
 
-/// An image's merged filesystem holds only the topmost copy of a file, so a
-/// package database written again by a later layer replaces the earlier
-/// ones: an upgraded package must not also be reported at its old version.
-/// `stacks` holds each image's layers, bottom first; a saved archive may
-/// hold several images sharing layers, so a lower copy is dropped only when
-/// every image using its layer rewrites that database above it. Detections
-/// in a layer no stack names are left alone.
-fn supersede_lower_layer_databases(
-    detections: &mut Vec<Detection>,
-    stacks: &[Vec<String>],
-    notes: &mut Vec<String>,
-) {
-    type Place = (String, String, &'static str);
-    let key = |detection: &Detection| -> Option<(Place, String)> {
-        if detection.source != DetectionSource::OsPackageDatabase {
-            return None;
-        }
-        let (image, layer, root, kind) = package_database_location(&detection.path)?;
-        Some((
-            (image.to_string(), root.to_string(), kind),
-            layer_name(layer),
-        ))
-    };
-    let stacks: Vec<Vec<String>> = stacks
-        .iter()
-        .map(|stack| stack.iter().map(|name| layer_name(name)).collect())
-        .collect();
-    let mut holders: HashMap<Place, std::collections::HashSet<String>> = HashMap::new();
-    for (place, layer) in detections.iter().filter_map(key) {
-        holders.entry(place).or_default().insert(layer);
-    }
-    let replaced = |place: &Place, layer: &str| -> bool {
-        let Some(holding) = holders.get(place) else {
-            return false;
-        };
-        let mut using = stacks
-            .iter()
-            .filter_map(|stack| {
-                stack
-                    .iter()
-                    // A layer listed twice sits at its last place in the
-                    // merged view.
-                    .rposition(|name| name == layer)
-                    .map(|at| (stack, at))
-            })
-            .peekable();
-        using.peek().is_some()
-            && using.all(|(stack, at)| stack[at + 1..].iter().any(|name| holding.contains(name)))
-    };
-    let before = detections.len();
-    detections.retain(|detection| match key(detection) {
-        Some((place, layer)) => !replaced(&place, &layer),
-        None => true,
-    });
-    match before - detections.len() {
-        0 => {}
-        1 => notes.push(
-            "1 package entry from a lower layer's package database was replaced by a later layer's copy of that database"
-                .to_string(),
-        ),
-        replaced => notes.push(format!(
-            "{replaced} package entries from lower layers' package databases were replaced by a later layer's copy of that database"
-        )),
-    }
-}
-
 /// A layer's name as extraction writes it into member paths: no leading `/`
 /// or `./`, and a compressed layer's suffix reduced (`layer.tar.gz` →
 /// `layer.tar`), so manifest and registry names match detection paths.
@@ -943,82 +1218,503 @@ fn layer_name(name: &str) -> String {
     oxaudit_archive::extract::strip_archive_suffix(name.strip_prefix("./").unwrap_or(name))
 }
 
-/// Whether any detection is a package database inside an image layer, the
-/// only case layer order can change.
-fn has_layered_package_database(detections: &[Detection]) -> bool {
-    detections.iter().any(|detection| {
-        detection.source == DetectionSource::OsPackageDatabase
-            && package_database_location(&detection.path).is_some()
-    })
-}
+// --- image layers ---------------------------------------------------------
 
-/// The layer stacks a saved image (`docker save`, plain or compressed)
-/// declares in its `manifest.json`: one per image, bottom first. `None` for
-/// anything that is not such an image, or when the scan is cancelled. A
-/// compressed save is decoded only up to the per-member cap the scan itself
-/// applies.
-fn saved_image_layer_order(path: &Path, cancel: &AtomicBool) -> Option<Vec<Vec<String>>> {
-    let file = std::fs::File::open(path).ok()?;
-    if let Some(decoded) = oxaudit_archive::extract::decompressing_reader(
-        file,
-        oxaudit_archive::DEFAULT_MAX_MEMBER_BYTES,
-    ) {
-        return manifest_layer_stacks(tar::Archive::new(decoded).entries().ok()?, cancel);
+/// The layer a path's content sits in, and the file it is there, once that
+/// layer is a nested container of the one being read:
+/// `image.tar!/top/layer.tar!/app/lib/x.jar!/META-INF/MANIFEST.MF` is the
+/// file `app/lib/x.jar` of layer `top/layer.tar`. `None` for anything
+/// directly inside the container being read, and for a filesystem embedded in
+/// a member (`fw.bin!sqfs@0x2000!/bin/busybox`), which is not a layer.
+fn place(path: &str) -> Option<(&str, &str)> {
+    let mut components = path.splitn(3, '!');
+    components.next()?;
+    let layer = components.next()?.trim_start_matches('/');
+    if layer.starts_with("sqfs@") {
+        return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    manifest_layer_stacks(tar::Archive::new(file).entries_with_seek().ok()?, cancel)
+    let inside = components.next()?.trim_start_matches('/');
+    Some((layer, inside.split('!').next().unwrap_or(inside)))
 }
 
-fn manifest_layer_stacks<R: std::io::Read>(
-    entries: tar::Entries<'_, R>,
-    cancel: &AtomicBool,
-) -> Option<Vec<Vec<String>>> {
-    use std::io::Read as _;
-    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-    for entry in entries {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
+/// Whether `file` lies inside `directory`, which may be a layer's root.
+fn under(file: &str, directory: &str) -> bool {
+    file.strip_prefix(directory)
+        .is_some_and(|rest| directory.is_empty() || rest.starts_with('/'))
+}
+
+/// What a scan saw of the nested containers inside the one it is reading:
+/// enough to rebuild each image's merged filesystem, in which only the
+/// topmost copy of a path exists.
+#[derive(Debug, Default)]
+struct LayerBook {
+    /// The files each nested container holds, keyed by that container's own
+    /// member path: `image.tar!/top/layer.tar!/bin/busybox` files
+    /// `bin/busybox` under `top/layer.tar`.
+    files: BTreeMap<String, BTreeSet<String>>,
+    /// Deletion markers by the layer holding them: the path they act on —
+    /// empty for the layer's root — and whether they empty a directory
+    /// rather than remove it.
+    whiteouts: BTreeMap<String, Vec<(String, bool)>>,
+    /// Every `os-release` a layer holds, with what it names.
+    os_releases: Vec<(String, os_packages::OsReleaseMatch)>,
+    /// `manifest.json` at the root of the container being read, once seen.
+    manifest: RootManifest,
+    /// `repositories`, which marks a save from before `manifest.json`.
+    legacy: bool,
+    /// `oci-layout` and `index.json`, which mark one saved in OCI form.
+    oci_layout: bool,
+    oci_index: bool,
+    /// Layer order known before any member is read — a registry pull's or an
+    /// OCI layout's — for images whose layers are separate files.
+    stacks: Option<Vec<Vec<String>>>,
+    /// The key each layer is recorded under, by the name its paths carry.
+    keys: HashMap<String, String>,
+    /// The container being read, for notes about it.
+    container: String,
+}
+
+/// What the `manifest.json` at the root of the container being read is.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum RootManifest {
+    #[default]
+    Absent,
+    /// Valid, but not the array of images a saved image declares: some other
+    /// product's manifest, which says nothing about layers.
+    Foreign,
+    /// A saved image's, read or not.
+    Image(Result<Vec<Vec<String>>, String>),
+}
+
+/// Whether the container is a saved image, and what is known about the order
+/// of its layers.
+#[derive(Debug, PartialEq, Eq)]
+enum LayerOrder<'a> {
+    /// Nothing says it is one: its nested archives are independent, and
+    /// nothing in them supersedes anything.
+    NotAnImage,
+    /// Each image's layers, bottom first.
+    Ordered(&'a [Vec<String>]),
+    /// It is one, but its layers cannot be put in order.
+    Unreadable(&'a str),
+}
+
+/// Most of a `manifest.json` worth reading: a save of hundreds of tags is a
+/// few kilobytes.
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// The layer stacks a saved image's `manifest.json` declares: one per image,
+/// bottom first, each layer named as extraction names the container it is
+/// read as.
+fn parse_root_manifest(bytes: &[u8]) -> RootManifest {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return RootManifest::Image(Err(format!(
+            "its manifest.json is {} bytes, over the {}-byte limit",
+            bytes.len(),
+            MAX_MANIFEST_BYTES
+        )));
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return RootManifest::Image(Err("its manifest.json is not valid UTF-8".into())),
+    };
+    let manifest: serde_json::Value = match serde_json::from_str(text) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return RootManifest::Image(Err(format!(
+                "its manifest.json is not valid JSON: {error}"
+            )))
         }
-        let mut entry = entry.ok()?;
-        // Raw header bytes: `tar -C dir .` writes `./manifest.json`.
-        let is_manifest = matches!(
-            entry.path_bytes().as_ref(),
-            b"manifest.json" | b"./manifest.json"
-        );
-        if !is_manifest {
-            continue;
-        }
-        if entry.size() > MAX_MANIFEST_BYTES {
-            return None;
-        }
-        let mut text = String::new();
-        entry.read_to_string(&mut text).ok()?;
-        let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
-        return Some(
-            manifest
-                .as_array()?
+    };
+    let Some(images) = manifest.as_array() else {
+        return RootManifest::Foreign;
+    };
+    let stacks = images
+        .iter()
+        .map(|image| {
+            let layers = image
+                .get("Layers")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "an image in its manifest.json has no Layers array".to_string())?;
+            layers
                 .iter()
-                .filter_map(|image| {
-                    let layers = image.get("Layers")?.as_array()?;
-                    Some(
-                        layers
-                            .iter()
-                            .filter_map(|layer| Some(layer.as_str()?.to_string()))
-                            .collect(),
-                    )
+                .map(|layer| {
+                    layer.as_str().map(layer_name).ok_or_else(|| {
+                        "its manifest.json lists a layer that is not a name".to_string()
+                    })
                 })
-                .collect(),
-        );
+                .collect()
+        })
+        .collect();
+    RootManifest::Image(stacks)
+}
+
+/// Why a lower layer's file is absent from an image's merged filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// A layer above holds a file at the same path.
+    Replaced,
+    /// A layer above carries a whiteout covering it.
+    Deleted,
+}
+
+/// What became of one file of one layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Still in the image with this index among those sharing the layer.
+    Present(usize),
+    /// No image lists its layer, so nothing can be said about it.
+    Unlisted,
+    /// Gone from every image that lists its layer.
+    Removed(Removal),
+}
+
+/// What applying an image's layers changed.
+#[derive(Debug, Default)]
+struct Resolution {
+    notes: Vec<String>,
+    unordered: bool,
+}
+
+/// The files a note names: sorted, and the first few only.
+fn listed(files: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = files.iter().map(String::as_str).collect();
+    if names.len() > 10 {
+        format!("{} and {} more", names[..10].join(", "), names.len() - 10)
+    } else {
+        names.join(", ")
     }
-    None
+}
+
+impl LayerBook {
+    fn order(&self) -> LayerOrder<'_> {
+        if let Some(stacks) = &self.stacks {
+            return LayerOrder::Ordered(stacks);
+        }
+        let marked = self.legacy || (self.oci_layout && self.oci_index);
+        match &self.manifest {
+            RootManifest::Image(Ok(stacks)) => LayerOrder::Ordered(stacks),
+            RootManifest::Image(Err(reason)) => LayerOrder::Unreadable(reason),
+            RootManifest::Foreign if marked => {
+                LayerOrder::Unreadable("its manifest.json is not one of images")
+            }
+            RootManifest::Absent if marked => LayerOrder::Unreadable("it has no manifest.json"),
+            RootManifest::Absent | RootManifest::Foreign => LayerOrder::NotAnImage,
+        }
+    }
+
+    /// Note one member. Only the structure matters here — which nested
+    /// container holds which file, and which entries at the root mark a saved
+    /// image — never the content beyond a manifest's.
+    fn record(&mut self, path: &str) {
+        let Some((layer, file)) = place(path) else {
+            return;
+        };
+        if self.container.is_empty() {
+            self.container = path.split('!').next().unwrap_or(path).to_owned();
+        }
+        let key = self.key(layer);
+        match self.files.get_mut(&key) {
+            // Most of an image's members share a handful of layers.
+            Some(files) => {
+                files.insert(file.to_owned());
+            }
+            None => {
+                self.files.entry(key).or_default().insert(file.to_owned());
+            }
+        }
+    }
+
+    /// The key a layer is recorded under: every form of its name — a
+    /// leading slash, a compression suffix — reduces to one.
+    fn key(&mut self, layer: &str) -> String {
+        if let Some(key) = self.keys.get(layer) {
+            return key.clone();
+        }
+        let key = layer_name(layer);
+        self.keys.insert(layer.to_owned(), key.clone());
+        key
+    }
+
+    /// Note an entry directly inside the container being read.
+    fn root_entry(&mut self, path: &str, bytes: &[u8]) {
+        let Some((_, name)) = path.split_once('!') else {
+            return;
+        };
+        let name = name.trim_start_matches('/');
+        if name.contains(['!', '/']) {
+            return;
+        }
+        match name {
+            "manifest.json" if self.manifest == RootManifest::Absent => {
+                self.manifest = parse_root_manifest(bytes)
+            }
+            "repositories" => self.legacy = true,
+            "oci-layout" => self.oci_layout = true,
+            "index.json" => self.oci_index = true,
+            _ => {}
+        }
+    }
+
+    fn whiteout(&mut self, whiteout: &extract::Whiteout) {
+        let (path, opaque) = match whiteout {
+            extract::Whiteout::Delete(path) => (path, false),
+            extract::Whiteout::Opaque(path) => (path, true),
+        };
+        let Some((layer, file)) = place(path) else {
+            return;
+        };
+        let key = self.key(layer);
+        self.whiteouts
+            .entry(key)
+            .or_default()
+            .push((file.to_owned(), opaque));
+    }
+
+    fn os_release(&mut self, path: &str, release: &os_packages::OsReleaseMatch) {
+        if place(path).is_some() && !matches!(release, os_packages::OsReleaseMatch::NotOsRelease) {
+            self.os_releases.push((path.to_owned(), release.clone()));
+        }
+    }
+
+    /// What the layers above `layer` do to `file` in one image: replace it,
+    /// or delete it with a whiteout. `None` when the image still shows it.
+    fn hidden_by(&self, stack: &[String], layer: &str, file: &str) -> Option<Removal> {
+        let above = stack.iter().rposition(|name| name == layer)? + 1;
+        stack[above..].iter().find_map(|upper| {
+            self.files
+                .get(upper)
+                .is_some_and(|files| files.contains(file))
+                .then_some(Removal::Replaced)
+                .or_else(|| {
+                    self.whiteouts
+                        .get(upper)?
+                        .iter()
+                        .find_map(|(path, opaque)| {
+                            // An opaque directory hides what is under it and keeps
+                            // the directory itself; a deletion takes both.
+                            let hidden = if *opaque {
+                                under(file, path)
+                            } else {
+                                file == path || under(file, path)
+                            };
+                            hidden.then_some(Removal::Deleted)
+                        })
+                })
+        })
+    }
+
+    /// What became of one file of one layer across every image using it.
+    fn fate(&self, stacks: &[Vec<String>], layer: &str, file: &str) -> Fate {
+        let using: Vec<usize> = (0..stacks.len())
+            .filter(|&index| stacks[index].iter().any(|name| name == layer))
+            .collect();
+        if using.is_empty() {
+            return Fate::Unlisted;
+        }
+        let hidden: Vec<Option<Removal>> = using
+            .iter()
+            .map(|&index| self.hidden_by(&stacks[index], layer, file))
+            .collect();
+        // `hidden` is compacted to the images using the layer (`using`), so
+        // its indexes are positions within `using`, not global stack indexes.
+        hidden.iter().position(Option::is_none).map_or_else(
+            || Fate::Removed(hidden[0].expect("every image using the layer hides the file")),
+            |at| Fate::Present(using[at]),
+        )
+    }
+
+    /// The `os-release` a layer shows for one filesystem root in one image.
+    fn release_in<'a>(
+        &'a self,
+        stack: &[String],
+        layer: &str,
+        root: &str,
+        releases: &[(&str, &str, &'a os_packages::OsReleaseMatch)],
+    ) -> Option<&'a os_packages::OsReleaseMatch> {
+        let names = [
+            format!("{root}etc/os-release"),
+            format!("{root}usr/lib/os-release"),
+        ];
+        releases.iter().find_map(|&(at, file, release)| {
+            (at == layer
+                && names.iter().any(|name| name == file)
+                && self.hidden_by(stack, layer, file).is_none())
+            .then_some(release)
+        })
+    }
+
+    /// The identity a layer's package database is matched against: the
+    /// `os-release` its own filesystem root shows in that layer, else the
+    /// topmost one that root shows anywhere in the image, else — for a
+    /// chroot's database — the image's own.
+    fn identity<'a>(
+        &'a self,
+        stack: &[String],
+        layer: &str,
+        root: &str,
+        releases: &[(&str, &str, &'a os_packages::OsReleaseMatch)],
+    ) -> Option<&'a os_packages::OsReleaseMatch> {
+        self.release_in(stack, layer, root, releases)
+            .or_else(|| self.visible_release(stack, root, releases))
+            // A chroot with no identity of its own is matched against the image's.
+            .or_else(|| {
+                (!root.is_empty())
+                    .then(|| self.visible_release(stack, "", releases))
+                    .flatten()
+            })
+    }
+
+    /// The `os-release` a filesystem root shows where it is still visible,
+    /// from the top down.
+    fn visible_release<'a>(
+        &'a self,
+        stack: &[String],
+        root: &str,
+        releases: &[(&str, &str, &'a os_packages::OsReleaseMatch)],
+    ) -> Option<&'a os_packages::OsReleaseMatch> {
+        stack
+            .iter()
+            .rev()
+            .find_map(|upper| self.release_in(stack, upper, root, releases))
+    }
+
+    /// Reduce the detections to each image's merged filesystem, and give its
+    /// package entries the identity that filesystem declares. A container
+    /// that is not a saved image is left exactly as scanned.
+    fn resolve(&self, detections: &mut Vec<Detection>) -> Resolution {
+        let mut resolution = Resolution::default();
+        let stacks: &[Vec<String>] = match self.order() {
+            LayerOrder::NotAnImage => return resolution,
+            LayerOrder::Ordered(stacks) => stacks,
+            LayerOrder::Unreadable(reason) => {
+                if detections
+                    .iter()
+                    .any(|detection| place(&detection.path).is_some())
+                {
+                    resolution.unordered = true;
+                    resolution.notes.push(format!(
+                        "{}: its layers are reported as scanned although their order is unknown ({reason}), so files a later layer replaced or deleted may be listed as present",
+                        self.container
+                    ));
+                }
+                return resolution;
+            }
+        };
+        let releases: Vec<(&str, &str, &os_packages::OsReleaseMatch)> = self
+            .os_releases
+            .iter()
+            .filter_map(|(path, release)| place(path).map(|(layer, file)| (layer, file, release)))
+            .collect();
+
+        // Every detection of one file shares its fate, and an image holds far
+        // fewer files than package entries.
+        let mut fates: BTreeMap<&str, BTreeMap<String, Fate>> = BTreeMap::new();
+        for detection in detections.iter() {
+            let Some((layer, file)) = place(&detection.path) else {
+                continue;
+            };
+            let Some(layer) = self.keys.get(layer).map(String::as_str) else {
+                continue;
+            };
+            if fates.get(layer).and_then(|files| files.get(file)).is_none() {
+                let fate = self.fate(stacks, layer, file);
+                fates
+                    .entry(layer)
+                    .or_default()
+                    .entry(file.to_owned())
+                    .or_insert(fate);
+            }
+        }
+
+        let mut replaced: (usize, BTreeSet<String>) = (0, BTreeSet::new());
+        let mut deleted: (usize, BTreeSet<String>) = (0, BTreeSet::new());
+        let mut unlisted: (usize, BTreeSet<String>) = (0, BTreeSet::new());
+        detections.retain(|detection| {
+            let Some((layer, file)) = place(&detection.path) else {
+                return true;
+            };
+            let Some(layer) = self.keys.get(layer).map(String::as_str) else {
+                return true;
+            };
+            match fates.get(layer).and_then(|files| files.get(file)) {
+                Some(Fate::Present(_)) => true,
+                Some(Fate::Unlisted) => {
+                    unlisted.0 += 1;
+                    unlisted.1.insert(layer.to_owned());
+                    true
+                }
+                Some(Fate::Removed(Removal::Replaced)) => {
+                    replaced.0 += 1;
+                    replaced.1.insert(file.to_owned());
+                    false
+                }
+                Some(Fate::Removed(Removal::Deleted)) => {
+                    deleted.0 += 1;
+                    deleted.1.insert(file.to_owned());
+                    false
+                }
+                None => true,
+            }
+        });
+
+        for ((count, files), how) in [
+            (replaced, "a later layer replaced their file"),
+            (deleted, "a later layer's whiteout deleted them"),
+        ] {
+            if count > 0 {
+                resolution.notes.push(format!(
+                    "{count} detection(s) from lower layers are not part of the merged image: {how} ({})",
+                    listed(&files)
+                ));
+            }
+        }
+        if unlisted.0 > 0 {
+            resolution.unordered = true;
+            resolution.notes.push(format!(
+                "{} detection(s) are in layers no manifest entry lists ({}); their order against the listed layers is unknown, so files a later layer replaced or deleted may be listed as present",
+                unlisted.0,
+                listed(&unlisted.1)
+            ));
+        }
+
+        for detection in detections
+            .iter_mut()
+            .filter(|detection| detection.source == DetectionSource::OsPackageDatabase)
+        {
+            let Some((layer, file)) = place(&detection.path) else {
+                continue;
+            };
+            let Some(layer) = self.keys.get(layer).map(String::as_str) else {
+                continue;
+            };
+            let Some(Fate::Present(index)) = fates.get(layer).and_then(|files| files.get(file))
+            else {
+                continue;
+            };
+            let root =
+                package_database_location(&detection.path).map_or("", |(_, _, root, _)| root);
+            let ecosystem = self
+                .identity(&stacks[*index], layer, root, &releases)
+                .and_then(|release| match release {
+                    os_packages::OsReleaseMatch::Distro(identity) => {
+                        Some(identity.osv_ecosystem.clone())
+                    }
+                    _ => None,
+                });
+            detection.ecosystem = ecosystem;
+        }
+        resolution
+    }
 }
 
 fn finish_metadata(
     detections: &mut Vec<Detection>,
     distro: &Option<DistroIdentity>,
-    notes: &mut Vec<String>,
+    notes: &mut ScanNotes,
 ) {
     annotate_packages(detections, distro);
+    notes.resolve_layers(detections);
     let unannotated = detections
         .iter()
         .filter(|detection| {
@@ -1031,25 +1727,39 @@ fn finish_metadata(
     supersede_manifest_identities(detections);
 }
 
+/// Maven coordinates are the identity an advisory query needs. Where a JAR
+/// declares both, its manifest's bare title would only repeat them as a
+/// second, unqueryable row — so the coordinates supersede it. Only the same
+/// archive counts: separate JARs routinely reuse a title such as `core`, and
+/// each is its own inventory.
 fn supersede_manifest_identities(detections: &mut Vec<Detection>) {
-    let maven_artifacts: Vec<String> = detections
+    let maven: Vec<(String, String)> = detections
         .iter()
         .filter(|detection| detection.source == DetectionSource::PomProperties)
         .map(|detection| {
-            detection
-                .product
-                .rsplit(':')
-                .next()
-                .unwrap_or(&detection.product)
-                .to_ascii_lowercase()
+            (
+                archive_of(&detection.path).to_owned(),
+                detection
+                    .product
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or(&detection.product)
+                    .to_ascii_lowercase(),
+            )
         })
         .collect();
     detections.retain(|detection| {
         detection.source != DetectionSource::JarManifest
-            || !maven_artifacts
-                .iter()
-                .any(|artifact| *artifact == detection.product.to_ascii_lowercase())
+            || !maven.iter().any(|(archive, artifact)| {
+                archive == archive_of(&detection.path)
+                    && artifact == &detection.product.to_ascii_lowercase()
+            })
     });
+}
+
+/// The container a member was extracted from: everything before its last `!`.
+fn archive_of(path: &str) -> &str {
+    path.rsplit_once('!').map_or(path, |(archive, _)| archive)
 }
 
 /// Cap on Maven artifacts read from one member list, so a crafted archive
@@ -1219,9 +1929,66 @@ pub struct NativeScan {
     /// One entry per component that can be looked up, carrying both version
     /// forms and the ecosystem — see [`super::enrich`].
     pub queries: Vec<super::enrich::ComponentQuery>,
+    /// What the scan could not examine. A run with any of it is not complete.
+    pub coverage: ScanCoverage,
+    /// Which components no advisory source can be asked about, counted
+    /// whether or not anything else could be.
+    pub advisory: super::enrich::AdvisoryCoverage,
     /// What extraction did, when it did anything: budgets hit, members
     /// skipped. Honest coverage statements, not decoration.
     pub notes: Vec<String>,
+}
+
+impl NativeScan {
+    fn finish(
+        target: String,
+        detections: Vec<Detection>,
+        notes: ScanNotes,
+        started: std::time::Instant,
+        on_progress: &dyn Fn(String),
+    ) -> Self {
+        let queries = super::enrich::queries_from(&detections);
+        let components = fold(detections);
+        on_progress(format!("{} components detected", components.len()));
+        Self {
+            advisory: super::enrich::advisory_coverage(&components, &queries),
+            coverage: notes.coverage,
+            notes: notes.lines,
+            queries,
+            result: BinaryScanResult {
+                target,
+                summary: BinaryScanSummary {
+                    components: components.len(),
+                    ..BinaryScanSummary::default()
+                },
+                components,
+                database_last_updated: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                scanners: vec![NATIVE.to_string()],
+                semantic_analysis: None,
+            },
+        }
+    }
+}
+
+/// Say which components no advisory source can be asked about. Emitted
+/// before any lookup, in every mode, so an inventory that cannot be queried
+/// never reads as an inventory without vulnerabilities.
+pub fn advisory_coverage_notes(coverage: &super::enrich::AdvisoryCoverage) -> Vec<String> {
+    let mut notes = Vec::new();
+    if coverage.versionless > 0 {
+        notes.push(format!(
+            "{} component(s) carry no version, so there is no advisory lookup for them; their vulnerabilities are not evaluated",
+            coverage.versionless
+        ));
+    }
+    if coverage.unqueryable > 0 {
+        notes.push(format!(
+            "{} component(s) carry a version but name neither a CPE vendor nor an OSV ecosystem, so no advisory source can be asked about them; their vulnerabilities are not evaluated",
+            coverage.unqueryable
+        ));
+    }
+    notes
 }
 
 /// Scan a file or directory.
@@ -1231,15 +1998,25 @@ pub fn scan(
     on_progress: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<NativeScan, String> {
     let started = std::time::Instant::now();
-    let files = candidates_with_budget(root, MAX_BINARY_FILES, MAX_BINARY_BYTES, &cancel)?;
+    let mut files = candidates_with_budget(root, MAX_BINARY_FILES, MAX_BINARY_BYTES, &cancel)?;
+    // A directory walk lists files in the operating system's order. Notes
+    // follow files, and two scans of one tree must not differ.
+    files.sort();
     on_progress(format!("{} files to examine", files.len()));
-    let (oci_aliases, oci_notes) = oci_aliases_for(&files);
-    if !oci_aliases.is_empty() {
-        on_progress(format!(
-            "{} OCI layout layer blob(s) recognized",
-            oci_aliases.len()
-        ));
+    let (units, mut notes) = scan_units(&files);
+    let layer_blobs: usize = units
+        .iter()
+        .filter_map(|unit| match unit {
+            ScanUnit::Image { layers, .. } => Some(layers.len()),
+            ScanUnit::File(_) => None,
+        })
+        .sum();
+    if layer_blobs > 0 {
+        on_progress(format!("{layer_blobs} OCI layout layer blob(s) recognized"));
     }
+    // Read before the tree is split across workers: a database and its
+    // os-release are rarely scanned by the same one.
+    let trees = tree_metadata(root, &files, &mut notes);
 
     let signatures: &SignatureSet = &SIGNATURES;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -1247,47 +2024,10 @@ pub fn scan(
         .thread_name(|index| format!("oxaudit-binscan-{index}"))
         .build()
         .map_err(|error| format!("cannot prepare binary scan workers: {error}"))?;
-    let extraction_notes = std::sync::Mutex::new(Vec::<String>::new());
-    let detections: Vec<Detection> = pool.install(|| {
-        files
+    let scans: Vec<(Vec<Detection>, ScanNotes)> = pool.install(|| {
+        units
             .par_iter()
-            .flat_map_iter(|path| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Vec::new().into_iter();
-                }
-                let mut file_notes = Vec::new();
-                let mut distro = None;
-                let mut detections = match std::fs::File::open(path) {
-                    Ok(file) => scan_reader_in_context(
-                        file,
-                        path,
-                        oci_aliases.get(path).map(String::as_str),
-                        signatures,
-                        &mut file_notes,
-                        &mut distro,
-                        &cancel,
-                    ),
-                    Err(error) => {
-                        file_notes.push(format!(
-                            "{}: cannot open file; not scanned: {error}",
-                            path.display()
-                        ));
-                        Vec::new()
-                    }
-                };
-                if has_layered_package_database(&detections) {
-                    if let Some(stacks) = saved_image_layer_order(path, &cancel) {
-                        supersede_lower_layer_databases(&mut detections, &stacks, &mut file_notes);
-                    }
-                }
-                finish_metadata(&mut detections, &distro, &mut file_notes);
-                if !file_notes.is_empty() {
-                    if let Ok(mut notes) = extraction_notes.lock() {
-                        notes.extend(file_notes);
-                    }
-                }
-                detections.into_iter()
-            })
+            .map(|unit| scan_unit(unit, &trees, signatures, &cancel, on_progress.as_ref()))
             .collect()
     });
 
@@ -1295,96 +2035,258 @@ pub fn scan(
         return Err("scan cancelled".into());
     }
 
-    let queries = super::enrich::queries_from(&detections);
-    let components = fold(detections);
-    on_progress(format!("{} components detected", components.len()));
-    let mut notes = extraction_notes.into_inner().unwrap_or_default();
-    notes.extend(oci_notes);
-
-    Ok(NativeScan {
-        queries,
+    let mut detections = Vec::new();
+    for (found, unit_notes) in scans {
+        detections.extend(found);
+        notes.absorb(unit_notes);
+    }
+    Ok(NativeScan::finish(
+        root.to_string_lossy().into_owned(),
+        detections,
         notes,
-        result: BinaryScanResult {
-            target: root.to_string_lossy().into_owned(),
-            summary: BinaryScanSummary {
-                components: components.len(),
-                ..BinaryScanSummary::default()
-            },
-            components,
-            database_last_updated: None,
-            duration_ms: started.elapsed().as_millis() as u64,
-            scanners: vec![NATIVE.to_string()],
-            semantic_analysis: None,
-        },
-    })
+        started,
+        on_progress.as_ref(),
+    ))
 }
 
-/// Scan the already-downloaded layers of a registry image.
-///
-/// Layers arrive in memory in manifest order and share one distro context,
-/// for the same reason the context crosses layer tars inside a saved image:
-/// the base layer usually states the distribution the app layers build on.
-pub fn scan_image_layers(
-    display: &str,
-    layers: &[super::super::registry::Layer],
-    cancel: &Arc<AtomicBool>,
-    on_progress: Arc<dyn Fn(String) + Send + Sync>,
-) -> Result<NativeScan, String> {
-    use std::sync::atomic::Ordering;
+/// What one worker scans on its own.
+enum ScanUnit {
+    File(PathBuf),
+    /// The layers of one image an OCI layout names, bottom first. `display`
+    /// is what every member path starts with.
+    Image {
+        display: String,
+        layers: Vec<(String, PathBuf)>,
+    },
+}
 
-    let started = std::time::Instant::now();
+/// An OCI layer's alias is `<image>!layer-0003`: the image every member path
+/// starts with, and the layer's own name.
+fn split_alias(alias: &str) -> (String, String) {
+    match alias.rsplit_once('!') {
+        Some((image, layer)) => (image.to_owned(), layer.to_owned()),
+        None => (alias.to_owned(), alias.to_owned()),
+    }
+}
+
+/// Split the files into what can be scanned on its own: a file, or the
+/// layers of one image an OCI layout names — they have to be read together
+/// and in order, so they are one unit, and a blob two images share is read
+/// once for each: its place in the layers, and what it hides, differs.
+fn scan_units(files: &[PathBuf]) -> (Vec<ScanUnit>, ScanNotes) {
+    let mut notes = ScanNotes::default();
+    let mut units: Vec<ScanUnit> = Vec::new();
+    let mut layered: HashMap<PathBuf, ()> = HashMap::new();
+    for root in oci_roots(files) {
+        match oxaudit_archive::oci::read_layout(&root) {
+            Ok(layout) => {
+                // A skipped manifest or layer leaves an image this scan
+                // cannot put in order.
+                if !layout.notes.is_empty() {
+                    notes.coverage.unordered_images += 1;
+                }
+                for note in &layout.notes {
+                    notes.push(format!("{}: {note}", root.display()));
+                }
+                for image in &layout.images {
+                    let Some(first) = image.layers.first() else {
+                        continue;
+                    };
+                    let (display, _) = split_alias(&first.alias);
+                    let layers: Vec<(String, PathBuf)> = image
+                        .layers
+                        .iter()
+                        .map(|layer| (split_alias(&layer.alias).1, layer.blob_path.clone()))
+                        .collect();
+                    for (_, path) in &layers {
+                        layered.insert(path.clone(), ());
+                    }
+                    units.push(ScanUnit::Image { display, layers });
+                }
+            }
+            Err(error) => {
+                notes.coverage.unordered_images += 1;
+                notes.push(format!(
+                    "{}: not scanned as an OCI layout: {error}",
+                    root.display()
+                ));
+            }
+        }
+    }
+    units.extend(
+        files
+            .iter()
+            .filter(|file| !layered.contains_key(*file))
+            .map(|file| ScanUnit::File(file.clone())),
+    );
+    (units, notes)
+}
+
+/// The OCI image layouts among a scan's files, each once. A layout is found
+/// by walking each file's ancestors for the two-marker test — cached per
+/// directory so a tree of blobs costs one check per directory, not per file.
+fn oci_roots(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut checked: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for file in files {
+        let mut directory = file.parent().map(Path::to_path_buf);
+        while let Some(current) = directory {
+            let found = match checked.get(&current) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = oxaudit_archive::oci::is_layout(&current).then(|| current.clone());
+                    checked.insert(current.clone(), found.clone());
+                    found
+                }
+            };
+            if let Some(root) = found {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+                break;
+            }
+            directory = current.parent().map(Path::to_path_buf);
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// Scan one unit: a file on its own, or an image's layers in order. What the
+/// unit could not examine is said in its notes and counted in its coverage.
+fn scan_unit(
+    unit: &ScanUnit,
+    trees: &TreeMetadata,
+    signatures: &SignatureSet,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(String) + Send + Sync),
+) -> (Vec<Detection>, ScanNotes) {
+    let mut notes = ScanNotes::default();
+    let mut distro = None;
+    let mut detections = match unit {
+        ScanUnit::Image { display, layers } => {
+            match scan_layer_stack(
+                display,
+                layers,
+                "OCI layer",
+                &mut notes,
+                cancel,
+                on_progress,
+            ) {
+                Ok((detections, image)) => {
+                    distro = image;
+                    detections
+                }
+                Err(error) => {
+                    notes.coverage.unexamined_content += 1;
+                    notes.push(error);
+                    Vec::new()
+                }
+            }
+        }
+        ScanUnit::File(path) => {
+            if let Some(filesystem) = trees.databases.get(path) {
+                if let Some(os_packages::OsReleaseMatch::Distro(identity)) =
+                    trees.identities.get(filesystem)
+                {
+                    distro = Some(identity.clone());
+                }
+                scan_tree_database(path, &mut distro, &mut notes, cancel)
+            } else {
+                match std::fs::File::open(path) {
+                    Ok(file) => scan_reader_in_context(
+                        file,
+                        path,
+                        None,
+                        signatures,
+                        &mut notes,
+                        &mut distro,
+                        cancel,
+                    ),
+                    Err(error) => {
+                        notes.coverage.unexamined_content += 1;
+                        notes.push(format!(
+                            "{}: cannot open file; not scanned: {error}",
+                            path.display()
+                        ));
+                        Vec::new()
+                    }
+                }
+            }
+        }
+    };
+    finish_metadata(&mut detections, &distro, &mut notes);
+    (detections, notes)
+}
+
+/// A package database that sits in a directory tree, read as the same file
+/// is read as an archive member: under the same cap, by the same rules,
+/// against the identity of the filesystem it belongs to.
+fn scan_tree_database(
+    path: &Path,
+    distro: &mut Option<DistroIdentity>,
+    notes: &mut ScanNotes,
+    cancel: &AtomicBool,
+) -> Vec<Detection> {
+    let mut detections = Vec::new();
+    let display = path.to_string_lossy().into_owned();
+    let Ok(file) = std::fs::File::open(path) else {
+        return detections;
+    };
+    let Some(capped) = read_for_scan(file, &display, notes, cancel) else {
+        return detections;
+    };
+    if capped.truncated {
+        notes.coverage.partial_inventories += 1;
+        notes.push(format!(
+            "{display}: package database is larger than the {}-byte read cap; only its first part was read",
+            strings::MAX_FILE_BYTES
+        ));
+    }
+    scan_os_metadata(&display, &capped.bytes, notes, distro, &mut detections);
+    detections
+}
+
+/// Scan an image's layers bottom first, as the files a registry pull or an
+/// OCI layout leaves behind. Their order is known up front, so the merged
+/// view is exact. `what` names the files in an error.
+fn scan_layer_stack(
+    display: &str,
+    layers: &[(String, PathBuf)],
+    what: &str,
+    notes: &mut ScanNotes,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(String) + Send + Sync),
+) -> Result<(Vec<Detection>, Option<DistroIdentity>), String> {
     let signatures: &SignatureSet = &SIGNATURES;
-    let mut notes = Vec::new();
+    notes.layers.stacks = Some(vec![layers
+        .iter()
+        .map(|(name, _)| layer_name(name))
+        .collect()]);
     let mut detections = Vec::new();
     let mut distro = None;
-    for (index, layer) in layers.iter().enumerate() {
+    for (index, (name, path)) in layers.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
         on_progress(format!("scanning layer {}/{}", index + 1, layers.len()));
-        let chain = format!("{display}!{}", layer.name);
-        let _reservation = native_allowance().acquire(NATIVE_WORKSPACE_BYTES, cancel)?;
-        detections.extend(scan_buffer_at_depth(
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| format!("cannot open {what} {name}: {error}"))?;
+        let chain = format!("{display}!{name}");
+        detections.extend(scan_layer_reader(
+            &mut file,
+            path,
             &chain,
-            &chain,
-            &layer.bytes,
-            false,
             signatures,
-            &mut notes,
+            notes,
             &mut distro,
-            0,
             cancel,
         ));
     }
-
     if cancel.load(Ordering::Relaxed) {
         return Err("scan cancelled".into());
     }
-
-    // Registry layers arrive in pull order, bottom first.
-    let stack: Vec<String> = layers.iter().map(|layer| layer.name.clone()).collect();
-    supersede_lower_layer_databases(&mut detections, &[stack], &mut notes);
-    finish_metadata(&mut detections, &distro, &mut notes);
-    let queries = super::enrich::queries_from(&detections);
-    let components = fold(detections);
-    on_progress(format!("{} components detected", components.len()));
-
-    Ok(NativeScan {
-        queries,
-        notes,
-        result: BinaryScanResult {
-            target: display.to_string(),
-            summary: BinaryScanSummary {
-                components: components.len(),
-                ..BinaryScanSummary::default()
-            },
-            components,
-            database_last_updated: None,
-            duration_ms: started.elapsed().as_millis() as u64,
-            scanners: vec![NATIVE.to_string()],
-            semantic_analysis: None,
-        },
-    })
+    Ok((detections, distro))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1393,7 +2295,7 @@ fn scan_layer_reader(
     path: &Path,
     chain: &str,
     signatures: &SignatureSet,
-    notes: &mut Vec<String>,
+    notes: &mut ScanNotes,
     distro: &mut Option<DistroIdentity>,
     cancel: &AtomicBool,
 ) -> Vec<Detection> {
@@ -1403,6 +2305,7 @@ fn scan_layer_reader(
         .take(PROBE_BYTES as u64)
         .read_to_end(&mut prefix)
     {
+        notes.coverage.unexamined_content += 1;
         notes.push(format!("{chain}: cannot read layer; not scanned: {error}"));
         return Vec::new();
     }
@@ -1426,7 +2329,7 @@ fn scan_layer_reader(
             )
         }
     };
-    let _reservation = match native_allowance().acquire(NATIVE_WORKSPACE_BYTES, cancel) {
+    let reservation = match native_allowance().acquire(NATIVE_WORKSPACE_BYTES, cancel) {
         Ok(reservation) => reservation,
         Err(error) => {
             notes.push(error);
@@ -1461,9 +2364,8 @@ fn scan_layer_reader(
         cancel,
         &mut visitor,
     );
-    if let Some(note) = stats.note(chain) {
-        notes.push(note);
-    }
+    drop(reservation);
+    notes.extraction(chain, &stats);
     if stats.entries == 0 {
         notes.push(format!(
             "{chain}: no layer members were extracted; member coverage is unavailable"
@@ -1485,119 +2387,23 @@ pub fn scan_image_layer_files(
     on_progress: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<NativeScan, String> {
     let started = std::time::Instant::now();
-    let signatures: &SignatureSet = &SIGNATURES;
-    let mut notes = Vec::new();
-    let mut detections = Vec::new();
-    let mut distro = None;
-    for (index, (name, path)) in layers.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("scan cancelled".into());
-        }
-        on_progress(format!("scanning layer {}/{}", index + 1, layers.len()));
-        let mut file = std::fs::File::open(path)
-            .map_err(|error| format!("cannot open registry layer {name}: {error}"))?;
-        let chain = format!("{display}!{name}");
-        detections.extend(scan_layer_reader(
-            &mut file,
-            path,
-            &chain,
-            signatures,
-            &mut notes,
-            &mut distro,
-            cancel,
-        ));
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return Err("scan cancelled".into());
-    }
-    // Registry layers arrive in pull order, bottom first.
-    let stack: Vec<String> = layers.iter().map(|(name, _)| name.clone()).collect();
-    supersede_lower_layer_databases(&mut detections, &[stack], &mut notes);
+    let mut notes = ScanNotes::default();
+    let (mut detections, distro) = scan_layer_stack(
+        display,
+        layers,
+        "registry layer",
+        &mut notes,
+        cancel,
+        on_progress.as_ref(),
+    )?;
     finish_metadata(&mut detections, &distro, &mut notes);
-    let queries = super::enrich::queries_from(&detections);
-    let components = fold(detections);
-    on_progress(format!("{} components detected", components.len()));
-
-    Ok(NativeScan {
-        queries,
+    Ok(NativeScan::finish(
+        display.to_string(),
+        detections,
         notes,
-        result: BinaryScanResult {
-            target: display.to_string(),
-            summary: BinaryScanSummary {
-                components: components.len(),
-                ..BinaryScanSummary::default()
-            },
-            components,
-            database_last_updated: None,
-            duration_ms: started.elapsed().as_millis() as u64,
-            scanners: vec![NATIVE.to_string()],
-            semantic_analysis: None,
-        },
-    })
-}
-
-/// Map the blobs of any OCI image layouts among the candidate files to the
-/// ordered aliases their members should carry. Layouts are found by walking
-/// each file's ancestors for the two-marker test — cached per directory so
-/// a tree of blobs costs one check per directory, not per file.
-fn oci_aliases_for(
-    files: &[std::path::PathBuf],
-) -> (
-    std::collections::HashMap<std::path::PathBuf, String>,
-    Vec<String>,
-) {
-    let mut aliases = std::collections::HashMap::new();
-    let mut notes = Vec::new();
-    let mut layout_cache: std::collections::HashMap<
-        std::path::PathBuf,
-        Option<std::path::PathBuf>,
-    > = std::collections::HashMap::new();
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    for file in files {
-        let mut current = file.parent().map(Path::to_path_buf);
-        while let Some(directory) = current {
-            if let Some(found) = layout_cache.get(&directory) {
-                if let Some(root) = found {
-                    if !roots.contains(root) {
-                        roots.push(root.clone());
-                    }
-                }
-                break;
-            }
-            let is_root = oxaudit_archive::oci::is_layout(&directory);
-            layout_cache.insert(directory.clone(), is_root.then(|| directory.clone()));
-            if is_root {
-                if !roots.contains(&directory) {
-                    roots.push(directory);
-                }
-                break;
-            }
-            current = directory.parent().map(Path::to_path_buf);
-        }
-    }
-    for root in roots {
-        match oxaudit_archive::oci::read_layout(&root) {
-            Ok(layout) => {
-                for note in &layout.notes {
-                    notes.push(format!("{}: {note}", root.display()));
-                }
-                for image in &layout.images {
-                    for layer in &image.layers {
-                        // First alias wins: a blob shared by two images is
-                        // one physical layer; it scans once either way.
-                        aliases
-                            .entry(layer.blob_path.clone())
-                            .or_insert_with(|| layer.alias.clone());
-                    }
-                }
-            }
-            Err(error) => notes.push(format!(
-                "{}: not scanned as an OCI layout: {error}",
-                root.display()
-            )),
-        }
-    }
-    (aliases, notes)
+        started,
+        on_progress.as_ref(),
+    ))
 }
 
 #[cfg(test)]
@@ -1644,65 +2450,6 @@ mod tests {
         assert_eq!(*allowance.retained.lock().unwrap(), 64);
         drop(first);
         assert_eq!(*allowance.retained.lock().unwrap(), 0);
-    }
-
-    #[test]
-    fn legacy_in_memory_layers_bound_raw_fallback_and_report_the_prefix() {
-        let mut bytes = vec![0; strings::MAX_FILE_BYTES + 16];
-        let banner = b"\x7fELF\x02\x01\x01\0BusyBox is a multi-call binary\0BusyBox v1.38.0\0";
-        bytes[..banner.len()].copy_from_slice(banner);
-        let layers = [super::super::super::registry::Layer {
-            name: "layer-0000.tar".into(),
-            bytes,
-        }];
-        let scanned = scan_image_layers(
-            "legacy-image",
-            &layers,
-            &Arc::new(AtomicBool::new(false)),
-            Arc::new(|_| {}),
-        )
-        .unwrap();
-        assert!(scanned
-            .result
-            .components
-            .iter()
-            .any(|c| c.product == "busybox" && c.version == "1.38.0"));
-        assert!(scanned.notes.iter().any(|note| note.contains("prefix") && note.contains("later content")),
-            "caller-owned oversized raw layers still require bounded string extraction and honest coverage");
-    }
-
-    #[test]
-    fn an_image_identity_in_a_later_layer_annotates_earlier_package_inventory() {
-        let layers = vec![
-            super::super::super::registry::Layer {
-                name: "layer-0000.tar".into(),
-                bytes: tar_with(
-                    "var/lib/dpkg/status",
-                    b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n",
-                ),
-            },
-            super::super::super::registry::Layer {
-                name: "layer-0001.tar".into(),
-                bytes: tar_with("etc/os-release", b"ID=debian\nVERSION_ID=12\n"),
-            },
-        ];
-        let scanned = scan_image_layers(
-            "image",
-            &layers,
-            &Arc::new(AtomicBool::new(false)),
-            Arc::new(|_| {}),
-        )
-        .unwrap();
-        let package = scanned
-            .queries
-            .iter()
-            .find(|q| q.product == "libc6")
-            .unwrap();
-        assert_eq!(package.ecosystem.as_deref(), Some("Debian:12"));
-        assert!(scanned
-            .notes
-            .iter()
-            .all(|note| !note.contains("no distribution identity")));
     }
 
     #[test]
@@ -1799,6 +2546,36 @@ mod tests {
             Arc::new(|_| {}),
         );
         assert!(result.unwrap_err().contains("cannot open registry layer"));
+    }
+
+    #[test]
+    fn a_shared_layer_used_only_by_a_later_image_does_not_panic_on_removal() {
+        let mut book = LayerBook {
+            files: BTreeMap::new(),
+            whiteouts: BTreeMap::new(),
+            os_releases: Vec::new(),
+            manifest: RootManifest::default(),
+            legacy: false,
+            oci_layout: false,
+            oci_index: false,
+            stacks: None,
+            keys: HashMap::new(),
+            container: String::new(),
+        };
+        book.whiteouts
+            .insert("upper".into(), vec![("etc/foo".into(), false)]);
+        // The shared layer is listed only by the second image, so `fate`
+        // compacts the removal list to a single entry while the global "first
+        // using" index is 1. Reading the compacted list with the global index
+        // used to panic.
+        let stacks = vec![
+            vec!["base".to_string()],
+            vec!["shared".to_string(), "upper".to_string()],
+        ];
+        assert_eq!(
+            book.fate(&stacks, "shared", "etc/foo"),
+            Fate::Removed(Removal::Deleted)
+        );
     }
 
     #[test]
@@ -1939,11 +2716,9 @@ mod tests {
     fn cancellation_during_the_last_image_layer_prevents_success() {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress_cancel = Arc::clone(&cancel);
-        let layers = vec![super::super::super::registry::Layer {
-            name: "layer-0000.tar".into(),
-            bytes: vec![0; 8],
-        }];
-        let result = scan_image_layers(
+        let directory = tempfile::tempdir().expect("spool");
+        let layers = spooled_layers(&directory, &[("layer-0000.tar", &[0; 8])]);
+        let result = scan_image_layer_files(
             "image",
             &layers,
             &cancel,
@@ -2012,38 +2787,22 @@ mod tests {
         )
         .expect("index");
 
-        let mut notes = Vec::new();
-        let files = candidates_with_budget(
-            &root,
-            MAX_BINARY_FILES,
-            MAX_BINARY_BYTES,
-            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .expect("candidates");
-        let (aliases, _notes) = oci_aliases_for(&files);
-        assert_eq!(aliases.len(), 1, "exactly the layer blob is aliased");
-        let blob_path = root.join(format!("blobs/sha256/{layer_digest}"));
-        let alias = aliases.get(&blob_path).cloned().expect("layer aliased");
-        assert!(
-            alias.starts_with("router-image@"),
-            "alias names the image: {alias}"
-        );
-        assert!(alias.ends_with("!layer-0000"));
-
-        let detections = scan_file_as(&blob_path, Some(&alias), &SIGNATURES, &mut notes);
-        let busybox = detections
+        let scanned = scan_dir(&root);
+        let busybox = scanned
+            .result
+            .components
             .iter()
-            .find(|detection| detection.product == "busybox")
+            .find(|component| component.product == "busybox")
             .expect("busybox detected through the layout");
-        assert_eq!(busybox.version.as_deref(), Some("1.36.1"));
+        assert_eq!(busybox.version, "1.36.1");
+        let path = busybox.paths.first().expect("a path");
         assert!(
-            busybox.path.contains("router-image@"),
-            "the finding names the image, not the hash: {}",
-            busybox.path
+            path.contains("router-image@"),
+            "the finding names the image, not the hash: {path}"
         );
-        assert!(busybox.path.contains("!layer-0000!/bin/busybox"));
+        assert!(path.contains("!layer-0000!/bin/busybox"), "{path}");
+        assert!(scanned.coverage.is_complete(), "{:?}", scanned.notes);
     }
-
     fn detection(
         product: &str,
         version: Option<&str>,
@@ -2169,7 +2928,7 @@ mod tests {
     #[test]
     fn go_binaries_yield_stdlib_and_module_detections() {
         let mut notes = Vec::new();
-        let detections = scan_buffer_at_depth(
+        let detections = scan_buffer(
             "bin/app",
             "app",
             &go_binary(),
@@ -2177,8 +2936,6 @@ mod tests {
             &SIGNATURES,
             &mut notes,
             &mut None,
-            0,
-            &AtomicBool::new(false),
         );
         assert_eq!(
             go_rows(&detections),
@@ -2206,7 +2963,7 @@ mod tests {
                 &format!("path\tgithub.com/acme/tool/cmd/tool\nmod\t{main}\th1:m=\n"),
             );
             let mut notes = Vec::new();
-            let detections = scan_buffer_at_depth(
+            let detections = scan_buffer(
                 "bin/tool",
                 "tool",
                 &binary,
@@ -2214,8 +2971,6 @@ mod tests {
                 &SIGNATURES,
                 &mut notes,
                 &mut None,
-                0,
-                &AtomicBool::new(false),
             );
             go_rows(&detections)
                 .into_iter()
@@ -2249,7 +3004,7 @@ mod tests {
         // The blob builder carries its own 16-byte prefix; keep alignment.
         binary.extend_from_slice(&go_binary());
         let mut notes = Vec::new();
-        let detections = scan_buffer_at_depth(
+        let detections = scan_buffer(
             "bin/containerd",
             "containerd",
             &binary,
@@ -2257,8 +3012,6 @@ mod tests {
             &SIGNATURES,
             &mut notes,
             &mut None,
-            0,
-            &AtomicBool::new(false),
         );
         assert!(detections
             .iter()
@@ -2271,7 +3024,7 @@ mod tests {
     #[test]
     fn the_standard_library_component_is_named_go_stdlib() {
         let mut notes = Vec::new();
-        let detections = scan_buffer_at_depth(
+        let detections = scan_buffer(
             "bin/app",
             "app",
             &go_binary(),
@@ -2279,8 +3032,6 @@ mod tests {
             &SIGNATURES,
             &mut notes,
             &mut None,
-            0,
-            &AtomicBool::new(false),
         );
         let stdlib = detections
             .iter()
@@ -2315,7 +3066,7 @@ mod tests {
             .unwrap();
         binary[at + magic.len() + 1] = 0;
         let mut notes = Vec::new();
-        let detections = scan_buffer_at_depth(
+        let detections = scan_buffer(
             "bin/old",
             "old",
             &binary,
@@ -2323,8 +3074,6 @@ mod tests {
             &SIGNATURES,
             &mut notes,
             &mut None,
-            0,
-            &AtomicBool::new(false),
         );
         assert!(go_rows(&detections).is_empty());
         assert!(
@@ -2953,8 +3702,9 @@ mod tests {
         let scanned = scan_dir(dir.path());
         assert_eq!(libssl_versions(&scanned), ["3.0.11-1~deb12u2"]);
         assert!(
-            scanned.notes.iter().any(|note| note
-                == "1 package entry from a lower layer's package database was replaced by a later layer's copy of that database"),
+            scanned.notes.iter().any(
+                |note| note.contains("a later layer replaced their file (var/lib/dpkg/status)")
+            ),
             "{:?}",
             scanned.notes
         );
@@ -3052,19 +3802,32 @@ mod tests {
         );
     }
 
+    /// Spool layers as the files a registry pull leaves behind.
+    fn spooled_layers(
+        directory: &tempfile::TempDir,
+        layers: &[(&str, &[u8])],
+    ) -> Vec<(String, std::path::PathBuf)> {
+        layers
+            .iter()
+            .map(|(name, bytes)| {
+                let path = directory.path().join(name);
+                std::fs::write(&path, bytes).expect("spool layer");
+                (name.to_string(), path)
+            })
+            .collect()
+    }
+
     #[test]
     fn registry_layers_supersede_in_pull_order() {
-        let layers = vec![
-            super::super::super::registry::Layer {
-                name: "layer-0000.tar".into(),
-                bytes: dpkg_layer("3.0.9-1"),
-            },
-            super::super::super::registry::Layer {
-                name: "layer-0001.tar".into(),
-                bytes: dpkg_layer("3.0.11-1~deb12u2"),
-            },
-        ];
-        let scanned = scan_image_layers(
+        let directory = tempfile::tempdir().expect("spool");
+        let layers = spooled_layers(
+            &directory,
+            &[
+                ("layer-0000.tar", dpkg_layer("3.0.9-1").as_slice()),
+                ("layer-0001.tar", dpkg_layer("3.0.11-1~deb12u2").as_slice()),
+            ],
+        );
+        let scanned = scan_image_layer_files(
             "registry.example/app:1",
             &layers,
             &Arc::new(AtomicBool::new(false)),
@@ -3077,22 +3840,20 @@ mod tests {
     #[test]
     fn compressed_registry_layers_supersede_in_pull_order() {
         use std::io::Write as _;
-        let gzip = |bytes: Vec<u8>| {
+        let gzip = |bytes: &[u8]| {
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            gz.write_all(&bytes).unwrap();
+            gz.write_all(bytes).unwrap();
             gz.finish().unwrap()
         };
-        let layers = vec![
-            super::super::super::registry::Layer {
-                name: "layer-0000.tar.gz".into(),
-                bytes: gzip(dpkg_layer("3.0.9-1")),
-            },
-            super::super::super::registry::Layer {
-                name: "layer-0001.tar.gz".into(),
-                bytes: gzip(dpkg_layer("3.0.11-1~deb12u2")),
-            },
-        ];
-        let scanned = scan_image_layers(
+        let directory = tempfile::tempdir().expect("spool");
+        let layers = spooled_layers(
+            &directory,
+            &[
+                ("layer-0000.tar.gz", &gzip(&dpkg_layer("3.0.9-1"))),
+                ("layer-0001.tar.gz", &gzip(&dpkg_layer("3.0.11-1~deb12u2"))),
+            ],
+        );
+        let scanned = scan_image_layer_files(
             "registry.example/app:1",
             &layers,
             &Arc::new(AtomicBool::new(false)),
@@ -3409,5 +4170,364 @@ mod tests {
             .components
             .iter()
             .all(|c| c.product != "library" || c.product == "org.example:library"));
+    }
+
+    /// A saved image: its layers and the `manifest.json` listing them bottom first.
+    fn saved_image(dir: &std::path::Path, layers: &[(&str, Vec<u8>)], manifest: &[u8]) {
+        let mut members = layers.to_vec();
+        members.push(("manifest.json", manifest.to_vec()));
+        std::fs::write(dir.join("image.tar"), image_tar(&members)).unwrap();
+    }
+
+    fn two_layer_manifest() -> Vec<u8> {
+        br#"[{"Config":"c.json","Layers":["bottom/layer.tar","top/layer.tar"]}]"#.to_vec()
+    }
+
+    fn versions(scanned: &NativeScan, product: &str) -> Vec<String> {
+        let mut versions: Vec<String> = scanned
+            .result
+            .components
+            .iter()
+            .filter(|component| component.product == product)
+            .map(|component| component.version.clone())
+            .collect();
+        versions.sort();
+        versions
+    }
+
+    fn busybox_layer(version: &str) -> Vec<u8> {
+        tar_with(
+            "bin/busybox",
+            format!("\0\0BusyBox v{version}\0").as_bytes(),
+        )
+    }
+
+    fn dpkg_status(version: &str) -> Vec<u8> {
+        format!("Package: libssl3\nVersion: {version}\nStatus: install ok installed\n").into_bytes()
+    }
+
+    fn libssl_ecosystem(scanned: &NativeScan) -> Option<String> {
+        scanned
+            .queries
+            .iter()
+            .find(|query| query.product == "libssl3")
+            .and_then(|query| query.ecosystem.clone())
+    }
+
+    #[test]
+    fn a_whiteout_in_a_later_layer_removes_the_earlier_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        saved_image(
+            dir.path(),
+            &[
+                ("bottom/layer.tar", busybox_layer("1.36.1")),
+                ("top/layer.tar", tar_with("bin/.wh.busybox", b"")),
+            ],
+            &two_layer_manifest(),
+        );
+        let scanned = scan_dir(dir.path());
+        assert!(
+            versions(&scanned, "busybox").is_empty(),
+            "{:?}",
+            scanned.result.components
+        );
+        assert!(
+            scanned
+                .notes
+                .iter()
+                .any(|note| note.contains("a later layer's whiteout deleted them (bin/busybox)")),
+            "{:?}",
+            scanned.notes
+        );
+    }
+
+    #[test]
+    fn a_replaced_binary_reports_only_the_topmost_version() {
+        let dir = tempfile::tempdir().unwrap();
+        saved_image(
+            dir.path(),
+            &[
+                ("bottom/layer.tar", busybox_layer("1.36.1")),
+                ("top/layer.tar", busybox_layer("1.38.0")),
+            ],
+            &two_layer_manifest(),
+        );
+        let scanned = scan_dir(dir.path());
+        assert_eq!(versions(&scanned, "busybox"), ["1.38.0"]);
+        assert!(scanned.coverage.is_complete(), "{:?}", scanned.notes);
+    }
+
+    #[test]
+    fn an_empty_package_database_replaces_a_full_one() {
+        let dir = tempfile::tempdir().unwrap();
+        saved_image(
+            dir.path(),
+            &[
+                ("bottom/layer.tar", dpkg_layer("3.0.9-1")),
+                (
+                    "top/layer.tar",
+                    tar_with(
+                        "var/lib/dpkg/status",
+                        b"Package: libssl3\nVersion: 3.0.9-1\nStatus: deinstall ok config-files\n",
+                    ),
+                ),
+            ],
+            &two_layer_manifest(),
+        );
+        let scanned = scan_dir(dir.path());
+        assert!(libssl_versions(&scanned).is_empty());
+    }
+
+    #[test]
+    fn the_topmost_os_release_supplies_the_distribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let debian = |release: &str| format!("ID=debian\nVERSION_ID={release}\n").into_bytes();
+        saved_image(
+            dir.path(),
+            &[
+                (
+                    "bottom/layer.tar",
+                    image_tar(&[
+                        ("etc/os-release", debian("11")),
+                        ("var/lib/dpkg/status", dpkg_status("1.2.3")),
+                    ]),
+                ),
+                (
+                    "top/layer.tar",
+                    image_tar(&[
+                        ("etc/os-release", debian("12")),
+                        ("var/lib/dpkg/status", dpkg_status("3.0.9-1")),
+                    ]),
+                ),
+            ],
+            &two_layer_manifest(),
+        );
+        let scanned = scan_dir(dir.path());
+        assert_eq!(libssl_versions(&scanned), ["3.0.9-1"]);
+        assert_eq!(libssl_ecosystem(&scanned).as_deref(), Some("Debian:12"));
+    }
+
+    #[test]
+    fn registry_layers_honor_whiteouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let layers = spooled_layers(
+            &directory,
+            &[
+                ("layer-0000.tar", busybox_layer("1.36.1").as_slice()),
+                (
+                    "layer-0001.tar",
+                    tar_with("bin/.wh.busybox", b"").as_slice(),
+                ),
+            ],
+        );
+        let scanned = scan_image_layer_files(
+            "registry.example/app:1",
+            &layers,
+            &Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .expect("scan");
+        assert!(versions(&scanned, "busybox").is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_saved_image_manifest_leaves_coverage_incomplete() {
+        let oversized = vec![b' '; MAX_MANIFEST_BYTES + 1];
+        type Members = Vec<(&'static str, Vec<u8>)>;
+        let cases: Vec<(Members, &str)> = vec![
+            (
+                vec![("manifest.json", b"not json".to_vec())],
+                "not valid JSON",
+            ),
+            (
+                vec![(
+                    "manifest.json",
+                    br#"[{"Config":"c.json","RepoTags":["x:1"]}]"#.to_vec(),
+                )],
+                "has no Layers array",
+            ),
+            (vec![("manifest.json", oversized)], "over the"),
+            // A save from before `manifest.json` existed is still an image.
+            (
+                vec![("repositories", b"{}".to_vec())],
+                "it has no manifest.json",
+            ),
+        ];
+        for (root, reason) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut members = vec![
+                ("bottom/layer.tar", dpkg_layer("3.0.9-1")),
+                ("top/layer.tar", dpkg_layer("3.0.11-1~deb12u2")),
+            ];
+            members.extend(root);
+            std::fs::write(dir.path().join("image.tar"), image_tar(&members)).unwrap();
+            let scanned = scan_dir(dir.path());
+            assert_eq!(scanned.coverage.unordered_images, 1, "{reason}");
+            assert!(!scanned.coverage.is_complete(), "{reason}");
+            assert!(
+                scanned
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("order is unknown") && note.contains(reason)),
+                "{reason}: {:?}",
+                scanned.notes
+            );
+            // Without an order nothing can be said to replace anything.
+            assert_eq!(libssl_versions(&scanned), ["3.0.11-1~deb12u2", "3.0.9-1"]);
+        }
+
+        // A valid document that is some other product's manifest is not one.
+        let dir = tempfile::tempdir().unwrap();
+        saved_image(
+            dir.path(),
+            &[("bottom/layer.tar", dpkg_layer("3.0.9-1"))],
+            br#"{"schemaVersion":1}"#,
+        );
+        let scanned = scan_dir(dir.path());
+        assert_eq!(scanned.coverage.unordered_images, 0, "{:?}", scanned.notes);
+    }
+
+    fn write_oci_layout(root: &std::path::Path, layers: &[Vec<u8>]) {
+        use sha2::{Digest, Sha256};
+        std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
+        let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let mut described = Vec::new();
+        for layer in layers {
+            let digest = sha(layer);
+            std::fs::write(root.join(format!("blobs/sha256/{digest}")), layer).unwrap();
+            described.push(format!(
+                r#"{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:{digest}"}}"#
+            ));
+        }
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"layers":[{}]}}"#,
+            described.join(",")
+        );
+        let manifest_digest = sha(manifest.as_bytes());
+        std::fs::write(
+            root.join(format!("blobs/sha256/{manifest_digest}")),
+            manifest,
+        )
+        .unwrap();
+        std::fs::write(root.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+        std::fs::write(
+            root.join("index.json"),
+            format!(
+                r#"{{"schemaVersion":2,"manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:{manifest_digest}"}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_oci_layout_reads_its_layers_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("router-image");
+        // The identity only arrives in the top layer, with the newer database.
+        write_oci_layout(
+            &root,
+            &[
+                tar_with("var/lib/dpkg/status", &dpkg_status("3.0.9-1")),
+                image_tar(&[
+                    ("etc/os-release", b"ID=debian\nVERSION_ID=12\n".to_vec()),
+                    ("var/lib/dpkg/status", dpkg_status("3.0.11-1~deb12u2")),
+                ]),
+            ],
+        );
+        let scanned = scan_dir(&root);
+        assert_eq!(libssl_versions(&scanned), ["3.0.11-1~deb12u2"]);
+        assert_eq!(libssl_ecosystem(&scanned).as_deref(), Some("Debian:12"));
+        assert!(scanned.coverage.is_complete(), "{:?}", scanned.notes);
+    }
+
+    #[test]
+    fn a_rootfs_directory_reads_its_package_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::fs::create_dir_all(dir.path().join("var/lib/dpkg")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/os-release"),
+            b"ID=debian\nVERSION_ID=12\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("var/lib/dpkg/status"),
+            b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n",
+        )
+        .unwrap();
+        let scanned = scan_dir(dir.path());
+        let query = scanned
+            .queries
+            .iter()
+            .find(|query| query.product == "libc6")
+            .expect("the database is read as packages");
+        assert_eq!(query.ecosystem.as_deref(), Some("Debian:12"));
+        assert!(scanned.coverage.is_complete(), "{:?}", scanned.notes);
+    }
+
+    #[test]
+    fn a_tree_database_without_an_identity_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("var/lib/dpkg")).unwrap();
+        std::fs::write(
+            dir.path().join("var/lib/dpkg/status"),
+            b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n",
+        )
+        .unwrap();
+        let scanned = scan_dir(dir.path());
+        assert_eq!(versions(&scanned, "libc6"), ["2.36-9+deb12u3"]);
+        assert!(
+            scanned
+                .notes
+                .iter()
+                .any(|note| note.contains("carry no distribution identity")),
+            "{:?}",
+            scanned.notes
+        );
+    }
+
+    fn jar(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in members {
+            writer
+                .start_file(name.to_string(), zip::write::SimpleFileOptions::default())
+                .expect("member");
+            std::io::Write::write_all(&mut writer, body).expect("member body");
+        }
+        writer.finish().expect("jar").into_inner()
+    }
+
+    #[test]
+    fn only_the_same_jars_coordinates_supersede_its_manifest_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |version: &str| {
+            format!("Implementation-Title: core\nImplementation-Version: {version}\n").into_bytes()
+        };
+        std::fs::write(
+            dir.path().join("a.jar"),
+            jar(&[
+                ("META-INF/MANIFEST.MF", &manifest("1.0")),
+                (
+                    "META-INF/maven/org.example/core/pom.properties",
+                    b"groupId=org.example\nartifactId=core\nversion=1.0\n",
+                ),
+            ]),
+        )
+        .unwrap();
+        // Another JAR reuses the title `core`; it is that JAR's own inventory.
+        std::fs::write(
+            dir.path().join("b.jar"),
+            jar(&[("META-INF/MANIFEST.MF", &manifest("2.0"))]),
+        )
+        .unwrap();
+        let scanned = scan_dir(dir.path());
+        let components = &scanned.result.components;
+        assert!(
+            components
+                .iter()
+                .any(|component| component.product == "org.example:core"
+                    && component.version == "1.0")
+        );
+        assert_eq!(versions(&scanned, "core"), ["2.0"]);
     }
 }

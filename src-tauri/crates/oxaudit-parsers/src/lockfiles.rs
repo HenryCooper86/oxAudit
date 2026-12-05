@@ -405,13 +405,15 @@ fn parse_lockfile_text_with(
     }
     let mut notes = Vec::new();
     let packages = match name {
-        "package-lock.json" | "npm-shrinkwrap.json" => {
-            registry_packages(parse_package_lock(content)?)
-        }
+        "package-lock.json" | "npm-shrinkwrap.json" => parse_package_lock(content)?,
         "yarn.lock" => parse_yarn_lock(content)?,
         "pnpm-lock.yaml" => registry_packages(parse_pnpm_lock(content)?),
         "Cargo.lock" => parse_cargo_lock(content)?,
-        "Pipfile.lock" => registry_packages(parse_pipfile_lock(content)?),
+        "Pipfile.lock" => {
+            let (packages, pipfile_notes) = parse_pipfile_lock(content)?;
+            notes = pipfile_notes;
+            registry_packages(packages)
+        }
         "composer.lock" => parse_composer_lock(content)?,
         "pom.xml" => {
             let (packages, pom_notes) = parse_pom(content)?;
@@ -576,16 +578,9 @@ fn dependency_key(dependency: &Dependency) -> (String, String, String) {
     )
 }
 
-fn strip_version_ops(v: &str) -> String {
-    v.trim()
-        .trim_start_matches(['=', '~', '^', '>', '<', '!', ' '])
-        .trim_matches(['"', '\'', ' '])
-        .to_string()
-}
-
 // ------------------------------------------------------------------ parsers
 
-fn parse_package_lock(content: &str) -> Result<Vec<(String, String)>, String> {
+fn parse_package_lock(content: &str) -> Result<Vec<LockedPackage>, String> {
     let root: serde_json::Value =
         serde_json::from_str(content).map_err(|e| format!("invalid package-lock.json: {e}"))?;
     let root_object = root
@@ -596,15 +591,27 @@ fn parse_package_lock(content: &str) -> Result<Vec<(String, String)>, String> {
             "invalid package-lock.json: expected packages or dependencies inventory".into(),
         );
     }
-    let mut out = Vec::new();
 
     if root.get("packages").is_some() {
-        return super::relationships::parse_packages(&root)
-            .map(|deps| deps.into_iter().map(|d| (d.name, d.version)).collect());
+        return super::relationships::parse_packages(&root).map(|dependencies| {
+            dependencies
+                .into_iter()
+                .map(|dependency| LockedPackage {
+                    name: dependency.name,
+                    version: dependency.version,
+                    source: match dependency.occurrence.source.as_deref() {
+                        Some("local") => Some("local"),
+                        Some("git") => Some("git"),
+                        Some(_) => Some("url"),
+                        None => None,
+                    },
+                })
+                .collect()
+        });
     }
 
     // v1: "dependencies" object (recursive)
-    fn walk_deps(node: &serde_json::Value, out: &mut Vec<(String, String)>) -> Result<(), String> {
+    fn walk_deps(node: &serde_json::Value, out: &mut Vec<LockedPackage>) -> Result<(), String> {
         if let Some(deps_value) = node.get("dependencies") {
             let deps = deps_value.as_object().ok_or_else(|| {
                 "invalid package-lock.json: dependencies must be an object".to_string()
@@ -613,22 +620,32 @@ fn parse_package_lock(content: &str) -> Result<Vec<(String, String)>, String> {
                 let dependency = val.as_object().ok_or_else(|| {
                     format!("invalid package-lock.json: dependency {name:?} must be an object")
                 })?;
-                let version = dependency
+                let no_version =
+                    || format!("invalid package-lock.json: dependency {name:?} has no version");
+                let recorded = dependency
                     .get("version")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        format!("invalid package-lock.json: dependency {name:?} has no version")
-                    })?;
-                if name.trim().is_empty() || version.trim().is_empty() {
-                    return Err(format!(
-                        "invalid package-lock.json: dependency {name:?} has no version"
-                    ));
+                    .filter(|version| !version.trim().is_empty());
+                let resolved = dependency.get("resolved").and_then(|v| v.as_str());
+                // npm 6 keeps a git, file or tarball resolution in `version`
+                // itself; a v1-shaped file written by a newer npm keeps it in
+                // `resolved`. Either way the package stays in the inventory,
+                // marked so it is never asked about as a registry release.
+                let source =
+                    super::relationships::resolution_source(recorded.unwrap_or_default(), resolved);
+                let version = match recorded {
+                    Some(version) => version,
+                    // A link with no version of its own is recorded the way
+                    // the v2/v3 inventory records it: an empty version.
+                    None if source.is_some() => "",
+                    None => return Err(no_version()),
+                };
+                if name.trim().is_empty() {
+                    return Err(no_version());
                 }
                 // v1 aliases record the registry identity as `npm:name@version`.
-                // An alias that cannot resolve to a real registry identity —
-                // a bare scope, a missing name or version, or a version that
-                // is a local or remote source — is malformed data, not an
-                // entry to fabricate or silently drop.
+                // An alias that names no package or no resolution at all is
+                // malformed data, not an entry to fabricate or silently drop.
                 if let Some(aliased) = version.strip_prefix("npm:") {
                     let (target, target_version) = split_name_range(aliased);
                     let readable_name = !target.is_empty()
@@ -640,27 +657,29 @@ fn parse_package_lock(content: &str) -> Result<Vec<(String, String)>, String> {
                         } else {
                             !target.contains('@')
                         };
-                    if !readable_name
-                        || target_version.is_empty()
-                        || nonregistry_protocol(&target_version)
-                    {
+                    if !readable_name || target_version.is_empty() {
                         return Err(format!(
                             "invalid package-lock.json: dependency {name:?} has an unresolved alias version"
                         ));
                     }
-                    out.push((target, target_version));
-                } else if !version.contains(':') && !version.contains('/') {
-                    // Git, file, and link resolutions keep their URL or path
-                    // in the version field; they have no registry version to
-                    // query and are excluded from the inventory rather than
-                    // reported with a false one.
-                    out.push((name.clone(), version.to_string()));
+                    out.push(LockedPackage {
+                        name: target,
+                        version: target_version.clone(),
+                        source: super::relationships::resolution_source(&target_version, resolved),
+                    });
+                } else {
+                    out.push(LockedPackage {
+                        name: name.clone(),
+                        version: version.to_string(),
+                        source,
+                    });
                 }
                 walk_deps(val, out)?;
             }
         }
         Ok(())
     }
+    let mut out = Vec::new();
     walk_deps(&root, &mut out)?;
 
     // A supported lockfile that declares an empty inventory is complete: it
@@ -786,30 +805,47 @@ fn parse_yarn_lock(content: &str) -> Result<Vec<LockedPackage>, String> {
     let mut field_indent: Option<usize> = None;
     let mut classic = false;
 
+    /// Record one selector block. Yarn writes a version in every block it
+    /// generates, so a block that names packages but records none — or whose
+    /// selector cannot be read — is not an entry to drop quietly: it fails
+    /// the file.
     fn flush(
         names: &[String],
         version: Option<&String>,
         classic: bool,
         out: &mut Vec<LockedPackage>,
-    ) {
-        let Some(version) = version else {
-            return;
+    ) -> Result<(), String> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let invalid = |what: &str| format!("invalid yarn.lock: {what}");
+        let Some(version) = version.filter(|version| !version.is_empty()) else {
+            let listed = names
+                .iter()
+                .take(5)
+                .map(|name| name.chars().take(120).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(invalid(&format!("no version recorded for {listed}")));
         };
         for selector in names {
-            if let Some((name, source)) = yarn_selector(selector, classic) {
-                // Berry records workspace members with this placeholder.
-                let source = if version == "0.0.0-use.local" {
-                    Some("local")
-                } else {
-                    source
-                };
-                out.push(LockedPackage {
-                    name,
-                    version: version.clone(),
-                    source,
-                });
-            }
+            let Some((name, source)) = yarn_selector(selector, classic) else {
+                let brief = selector.chars().take(120).collect::<String>();
+                return Err(invalid(&format!("unreadable selector {brief:?}")));
+            };
+            // Berry records workspace members with this placeholder.
+            let source = if version == "0.0.0-use.local" {
+                Some("local")
+            } else {
+                source
+            };
+            out.push(LockedPackage {
+                name,
+                version: version.clone(),
+                source,
+            });
         }
+        Ok(())
     }
 
     for line in content.lines() {
@@ -819,7 +855,7 @@ fn parse_yarn_lock(content: &str) -> Result<Vec<LockedPackage>, String> {
         }
         let is_header = trimmed.ends_with(':') && !line.starts_with([' ', '\t']);
         if is_header {
-            flush(&current_names, current_version.as_ref(), classic, &mut out);
+            flush(&current_names, current_version.as_ref(), classic, &mut out)?;
             current_names.clear();
             current_version = None;
             field_indent = None;
@@ -853,7 +889,7 @@ fn parse_yarn_lock(content: &str) -> Result<Vec<LockedPackage>, String> {
             }
         }
     }
-    flush(&current_names, current_version.as_ref(), classic, &mut out);
+    flush(&current_names, current_version.as_ref(), classic, &mut out)?;
 
     // Yarn writes its format marker even for a project with no dependencies:
     // the `# yarn lockfile v1` comment (classic) or a `__metadata:` block
@@ -1349,7 +1385,9 @@ fn parse_bun_jsonc(content: &str) -> Result<serde_json::Value, String> {
 }
 
 /// `mix.lock`: an Erlang map of `"name" => {:hex, :name, "version", …}`.
-/// `:path` entries are local code, not registry packages.
+/// `:git` and `:path` entries are project or remote code, not registry
+/// packages, and are not inventoried. A `:hex` entry oxAudit cannot read is
+/// a malformed inventory, not a package to skip.
 fn parse_mix_lock(content: &str) -> Result<Vec<(String, String)>, String> {
     // Every mix.lock is one Elixir map literal, `%{}` when nothing is locked.
     let body = content.trim();
@@ -1357,36 +1395,36 @@ fn parse_mix_lock(content: &str) -> Result<Vec<(String, String)>, String> {
         return Err("invalid mix.lock: expected an Elixir map (%{...})".into());
     }
     let mut out = Vec::new();
-    for line in content.lines() {
+    for (index, line) in content.lines().enumerate() {
         // One package per line; the shape is fixed enough to read without an
-        // Erlang term parser, and anything that does not fit is skipped.
-        let rest = match line.trim_start().strip_prefix('"') {
-            Some(rest) => rest,
-            None => continue,
-        };
-        // The key ends with `": ` before the tuple; keep only real entries.
-        let Some((name, rest)) = rest.split_once("\": ") else {
-            continue;
-        };
-        let Some(rest) = rest.strip_prefix("{:hex,") else {
-            continue;
-        };
-        // :atom, "version" — the version is the first quoted token after
-        // the atom; the hash and deps follow in later fields.
-        let Some((atom, tail)) = rest.split_once(',') else {
-            continue;
-        };
-        if !atom.trim().starts_with(':') {
+        // Erlang term parser. A line that is not a `:hex` entry is a
+        // `:git`/`:path` package or the map's own braces, none of which name
+        // a registry package.
+        if !line.contains("{:hex") {
             continue;
         }
-        let tail = tail.trim();
-        let Some(after_open) = tail.strip_prefix('"') else {
-            continue;
+        let invalid = || {
+            format!(
+                "invalid mix.lock: unreadable Hex entry on line {}",
+                index + 1
+            )
         };
-        let version = after_open.split('"').next().unwrap_or_default();
-        if !name.is_empty() && !version.is_empty() {
-            out.push((name.to_string(), version.to_string()));
+        // `"name": {:hex, :atom, "version", …}: the atom names the package
+        // again and the version is the first quoted field after it; the
+        // checksum and dependencies follow in later fields.
+        let rest = line.trim_start().strip_prefix('"').ok_or_else(invalid)?;
+        let (name, rest) = rest.split_once("\": ").ok_or_else(invalid)?;
+        let rest = rest.strip_prefix("{:hex,").ok_or_else(invalid)?;
+        let (atom, tail) = rest.split_once(',').ok_or_else(invalid)?;
+        if atom.trim().strip_prefix(':').is_none_or(str::is_empty) {
+            return Err(invalid());
         }
+        let after_open = tail.trim_start().strip_prefix('"').ok_or_else(invalid)?;
+        let (version, after) = after_open.split_once('"').ok_or_else(invalid)?;
+        if name.is_empty() || version.is_empty() || !after.trim_start().starts_with([',', '}']) {
+            return Err(invalid());
+        }
+        out.push((name.to_string(), version.to_string()));
     }
     // A well-formed map whose entries are all git or path dependencies is a
     // complete, empty registry inventory.
@@ -1435,7 +1473,10 @@ fn parse_pubspec_lock(content: &str) -> Result<Vec<LockedPackage>, String> {
     Ok(out)
 }
 
-fn parse_pipfile_lock(content: &str) -> Result<Vec<(String, String)>, String> {
+/// Pinned `(name, version)` packages plus inventory notes.
+type PipfileInventory = (Vec<(String, String)>, Vec<String>);
+
+fn parse_pipfile_lock(content: &str) -> Result<PipfileInventory, String> {
     let root: PipfileLockfile = parse_yaml_lockfile(content, "Pipfile.lock")?;
     // Pipenv always writes `_meta` plus the `default`/`develop` sections;
     // a document with none of them is not a Pipfile.lock.
@@ -1446,6 +1487,7 @@ fn parse_pipfile_lock(content: &str) -> Result<Vec<(String, String)>, String> {
         return Err("invalid Pipfile.lock: no _meta, default or develop section".into());
     }
     let mut out = Vec::new();
+    let mut unpinned = Vec::new();
     for map in [root.default, root.develop].into_iter().flatten() {
         for (name, val) in map {
             let entry = val.as_object().ok_or_else(|| {
@@ -1453,13 +1495,19 @@ fn parse_pipfile_lock(content: &str) -> Result<Vec<(String, String)>, String> {
             })?;
             match entry.get("version") {
                 Some(version) => {
-                    let version = version.as_str().map(strip_version_ops).unwrap_or_default();
+                    let version = version.as_str().map(str::trim).unwrap_or_default();
                     if name.trim().is_empty() || version.is_empty() {
                         return Err(format!(
                             "invalid Pipfile.lock package {name}: version must be a nonempty string"
                         ));
                     }
-                    out.push((name.to_string(), version));
+                    // Only `==` (and `===`) pins one release. Any other
+                    // specifier — `>=`, `~=`, `!=` — names a constraint, not
+                    // the installed version, and is never read as one.
+                    match exact_pin(version) {
+                        Some(pin) => out.push((name.to_string(), pin)),
+                        None => unpinned.push(format!("{name} ({version})")),
+                    }
                 }
                 // Git, path and direct-file requirements carry no registry
                 // version; they are project or remote code, not PyPI releases.
@@ -1474,9 +1522,24 @@ fn parse_pipfile_lock(content: &str) -> Result<Vec<(String, String)>, String> {
             }
         }
     }
+    let mut notes = Vec::new();
+    if !unpinned.is_empty() {
+        let plural = if unpinned.len() == 1 {
+            "package"
+        } else {
+            "packages"
+        };
+        notes.push(format!(
+            "not checked against advisories: {} Pipfile.lock {} without an exact `==` version \
+             pin, so the installed release is not recorded: {}",
+            unpinned.len(),
+            plural,
+            bounded_note_list(&unpinned)
+        ));
+    }
     // Sections whose entries are all git/path requirements (or are empty) are
     // a complete, empty registry inventory.
-    Ok(out)
+    Ok((out, notes))
 }
 
 fn parse_gemfile_lock(content: &str, lockfile: &str) -> Result<Vec<Dependency>, String> {
@@ -1626,28 +1689,61 @@ const MAX_POM_RESOLVED_CHARS: usize = 512;
 const MAX_POM_PROPERTY_LOOKUPS: usize = 1_024;
 const MAX_POM_NOTE_ITEMS: usize = 10;
 
-#[derive(Default)]
+/// Text of one POM element. An entity oxAudit cannot decode — one defined in
+/// a DTD oxAudit does not read, or a malformed character reference — leaves
+/// the text as written and marked: what stands on either side of it is not
+/// one value, so such a coordinate is never looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PomText {
+    Decoded(String),
+    Undecodable(String),
+}
+
+impl Default for PomText {
+    fn default() -> Self {
+        Self::Decoded(String::new())
+    }
+}
+
+impl PomText {
+    fn as_written(&self) -> &str {
+        match self {
+            Self::Decoded(text) | Self::Undecodable(text) => text,
+        }
+    }
+}
+
+/// Why a POM value does not resolve to a coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unresolved {
+    /// A property this POM does not define, a cycle, or an expansion past the bounds.
+    Undefined,
+    /// An entity oxAudit cannot decode.
+    Undecodable,
+}
+
+#[derive(Debug, Default)]
 struct RawPomDependency {
-    group: String,
-    artifact: String,
-    version: String,
+    group: PomText,
+    artifact: PomText,
+    version: PomText,
 }
 
 /// Values a POM can reference about itself without fetching anything: its
 /// own `<properties>` and the project/parent coordinates.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PomModel {
-    properties: BTreeMap<String, String>,
-    group: Option<String>,
-    artifact: Option<String>,
-    version: Option<String>,
-    parent_group: Option<String>,
-    parent_artifact: Option<String>,
-    parent_version: Option<String>,
+    properties: BTreeMap<String, PomText>,
+    group: Option<PomText>,
+    artifact: Option<PomText>,
+    version: Option<PomText>,
+    parent_group: Option<PomText>,
+    parent_artifact: Option<PomText>,
+    parent_version: Option<PomText>,
 }
 
 impl PomModel {
-    fn lookup(&self, key: &str) -> Option<&str> {
+    fn lookup(&self, key: &str) -> Option<&PomText> {
         // Maven model values take precedence over user properties; a child's
         // version and groupId default to its parent's.
         let model = match key {
@@ -1663,37 +1759,52 @@ impl PomModel {
             "project.parent.artifactId" | "parent.artifactId" => self.parent_artifact.as_ref(),
             _ => None,
         };
-        model
-            .or_else(|| self.properties.get(key))
-            .map(String::as_str)
+        model.or_else(|| self.properties.get(key))
     }
 
-    /// Expand `${...}` placeholders. `None` means the value references
-    /// something this POM does not define (a parent or BOM property, an
-    /// environment or settings value), is cyclic, or exceeds the bounds.
-    fn resolve(&self, value: &str, depth: usize, lookups: &mut usize) -> Option<String> {
+    /// Expand `${...}` placeholders. `Err` means the value is undecodable, or
+    /// references something this POM does not define (a parent or BOM
+    /// property, an environment or settings value), is cyclic, or exceeds
+    /// the bounds.
+    fn resolve(
+        &self,
+        value: &PomText,
+        depth: usize,
+        lookups: &mut usize,
+    ) -> Result<String, Unresolved> {
+        let value: &str = match value {
+            PomText::Decoded(text) => text,
+            PomText::Undecodable(_) => return Err(Unresolved::Undecodable),
+        };
         if depth > MAX_POM_PROPERTY_DEPTH {
-            return None;
+            return Err(Unresolved::Undefined);
         }
         let mut out = String::new();
         let mut rest = value;
         while let Some(start) = rest.find("${") {
             out.push_str(&rest[..start]);
             let after = &rest[start + 2..];
-            let end = after.find('}')?;
+            let end = after.find('}').ok_or(Unresolved::Undefined)?;
             *lookups += 1;
             if *lookups > MAX_POM_PROPERTY_LOOKUPS {
-                return None;
+                return Err(Unresolved::Undefined);
             }
-            let resolved = self.resolve(self.lookup(&after[..end])?, depth + 1, lookups)?;
+            let resolved = self.resolve(
+                self.lookup(&after[..end]).ok_or(Unresolved::Undefined)?,
+                depth + 1,
+                lookups,
+            )?;
             out.push_str(&resolved);
             if out.len() > MAX_POM_RESOLVED_CHARS {
-                return None;
+                return Err(Unresolved::Undefined);
             }
             rest = &after[end + 1..];
         }
         out.push_str(rest);
-        (out.len() <= MAX_POM_RESOLVED_CHARS).then_some(out)
+        if out.len() > MAX_POM_RESOLVED_CHARS {
+            return Err(Unresolved::Undefined);
+        }
+        Ok(out)
     }
 }
 
@@ -1716,9 +1827,10 @@ type PomInventory = (Vec<(String, String)>, Vec<String>);
 /// Read the declared dependencies of one `pom.xml`. Placeholders resolve from
 /// the POM's own `<properties>` and project/parent coordinates; parent POMs
 /// and imported BOMs are not fetched. Dependencies whose version is managed
-/// elsewhere or references an unresolvable property are not queried — a
-/// literal `${...}` is not a version — and are named in the returned notes so
-/// the gap in advisory coverage stays visible.
+/// elsewhere, references an unresolvable property, is missing an artifactId,
+/// or holds an entity oxAudit cannot decode are not queried — a literal
+/// `${...}` is not a version — and are named in the returned notes so the gap
+/// in advisory coverage stays visible.
 fn parse_pom(content: &str) -> Result<PomInventory, String> {
     use quick_xml::events::Event;
     use quick_xml::{Reader, XmlVersion};
@@ -1731,6 +1843,8 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
     // The dependency being read and the stack depth of its element.
     let mut current: Option<(RawPomDependency, usize)> = None;
     let mut pending_text = String::new();
+    // Whether `pending_text` holds an entity that could not be decoded.
+    let mut pending_undecodable = false;
 
     loop {
         match reader.read_event() {
@@ -1743,6 +1857,7 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
                     saw_project = true;
                 }
                 pending_text.clear();
+                pending_undecodable = false;
                 // A dependency is declared directly inside `<dependencies>`
                 // (or, leniently, `<dependencyManagement>`), never elsewhere.
                 if name == "dependency"
@@ -1761,44 +1876,69 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
                         return Err("invalid pom.xml: root element must be <project>".into());
                     }
                     saw_project = true;
+                } else if e.name().as_ref() == "dependency"
+                    && matches!(
+                        stack.last().map(String::as_str),
+                        Some("dependencies" | "dependencyManagement")
+                    )
+                {
+                    // `<dependency/>` declares a dependency that names nothing.
+                    raw.push(RawPomDependency::default());
                 }
             }
             Ok(Event::Text(t)) => {
                 pending_text.push_str(&t.xml_content(XmlVersion::Implicit1_0));
             }
+            Ok(Event::CData(t)) => {
+                pending_text.push_str(&t.xml_content(XmlVersion::Implicit1_0));
+            }
             // `&amp;` and `&#38;` arrive as their own events. A group or
-            // artifact id containing one is unusual but legal, and dropping the
-            // reference would silently corrupt the coordinate we look up.
-            Ok(Event::GeneralRef(r)) => match r.resolve_char_ref() {
-                Ok(Some(ch)) => pending_text.push(ch),
-                Ok(None) => {
-                    if let Some(resolved) = quick_xml::escape::resolve_predefined_entity(&r) {
-                        pending_text.push_str(resolved);
+            // artifact id containing one is unusual but legal.
+            Ok(Event::GeneralRef(r)) => {
+                let decoded = match r.resolve_char_ref() {
+                    Ok(Some(ch)) => Some(ch.to_string()),
+                    Ok(None) => {
+                        quick_xml::escape::resolve_predefined_entity(&r).map(str::to_string)
                     }
-                    // An unresolvable entity is defined in a DTD oxAudit
-                    // does not read. Skipping it is the safe reading; a
-                    // partial coordinate simply fails to match later.
+                    Err(_) => None,
+                };
+                match decoded {
+                    Some(decoded) => pending_text.push_str(&decoded),
+                    None => {
+                        // The text on either side of an undecoded entity is
+                        // not one coordinate; it is kept as written and marked.
+                        pending_undecodable = true;
+                        pending_text.push('&');
+                        pending_text.push_str(&r);
+                        pending_text.push(';');
+                    }
                 }
-                Err(_) => {}
-            },
+            }
             Ok(Event::End(_)) => {
-                let text = std::mem::take(&mut pending_text).trim().to_string();
+                let text = std::mem::take(&mut pending_text);
+                let value = if std::mem::take(&mut pending_undecodable) {
+                    PomText::Undecodable(text.trim().to_string())
+                } else {
+                    PomText::Decoded(text.trim().to_string())
+                };
                 let depth = stack.len();
-                if !text.is_empty() {
+                if !value.as_written().is_empty() {
                     let path = stack.iter().map(String::as_str).collect::<Vec<_>>();
                     match path.as_slice() {
                         ["project", "properties", key] => {
-                            model.properties.insert((*key).to_string(), text.clone());
+                            model.properties.insert((*key).to_string(), value.clone());
                         }
-                        ["project", "groupId"] => model.group = Some(text.clone()),
-                        ["project", "artifactId"] => model.artifact = Some(text.clone()),
-                        ["project", "version"] => model.version = Some(text.clone()),
-                        ["project", "parent", "groupId"] => model.parent_group = Some(text.clone()),
+                        ["project", "groupId"] => model.group = Some(value.clone()),
+                        ["project", "artifactId"] => model.artifact = Some(value.clone()),
+                        ["project", "version"] => model.version = Some(value.clone()),
+                        ["project", "parent", "groupId"] => {
+                            model.parent_group = Some(value.clone())
+                        }
                         ["project", "parent", "artifactId"] => {
-                            model.parent_artifact = Some(text.clone())
+                            model.parent_artifact = Some(value.clone())
                         }
                         ["project", "parent", "version"] => {
-                            model.parent_version = Some(text.clone())
+                            model.parent_version = Some(value.clone())
                         }
                         _ => {}
                     }
@@ -1807,9 +1947,9 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
                     if let Some((dependency, dependency_depth)) = &mut current {
                         if depth == *dependency_depth + 1 {
                             match stack.last().map(String::as_str) {
-                                Some("groupId") => dependency.group = text,
-                                Some("artifactId") => dependency.artifact = text,
-                                Some("version") => dependency.version = text,
+                                Some("groupId") => dependency.group = value.clone(),
+                                Some("artifactId") => dependency.artifact = value.clone(),
+                                Some("version") => dependency.version = value.clone(),
                                 _ => {}
                             }
                         }
@@ -1838,8 +1978,25 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
     let mut out = Vec::new();
     let mut unversioned = Vec::new();
     let mut unresolved = Vec::new();
+    let mut undecodable = Vec::new();
+    let mut unnamed = Vec::new();
+    let described = |coordinate: String, version: &str| {
+        if version.is_empty() {
+            coordinate
+        } else {
+            format!("{coordinate} ({version})")
+        }
+    };
     for dependency in raw {
-        if dependency.artifact.is_empty() {
+        if dependency.artifact.as_written().is_empty() {
+            // A <dependency> without an artifactId names no package oxAudit
+            // could look up; it is counted, never dropped.
+            let coordinate = if dependency.group.as_written().is_empty() {
+                "<dependency>".to_string()
+            } else {
+                dependency.group.as_written().to_string()
+            };
+            unnamed.push(described(coordinate, dependency.version.as_written()));
             continue;
         }
         let mut lookups = 0;
@@ -1853,20 +2010,33 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
                 format!("{group}:{artifact}")
             }
         };
-        match (group, artifact, version) {
+        let undecoded = [&group, &artifact, &version]
+            .into_iter()
+            .any(|value| matches!(value, Err(Unresolved::Undecodable)));
+        match (group.ok(), artifact.ok(), version.ok()) {
             (Some(group), Some(artifact), Some(version)) if !version.is_empty() => {
                 out.push((display(&group, &artifact), version));
             }
             (Some(group), Some(artifact), Some(_)) => {
                 unversioned.push(display(&group, &artifact));
             }
+            _ if undecoded => undecodable.push(described(
+                display(
+                    dependency.group.as_written(),
+                    dependency.artifact.as_written(),
+                ),
+                dependency.version.as_written(),
+            )),
             _ => unresolved.push(format!(
                 "{} ({})",
-                display(&dependency.group, &dependency.artifact),
-                if dependency.version.is_empty() {
+                display(
+                    dependency.group.as_written(),
+                    dependency.artifact.as_written()
+                ),
+                if dependency.version.as_written().is_empty() {
                     "no version"
                 } else {
-                    dependency.version.as_str()
+                    dependency.version.as_written()
                 }
             )),
         }
@@ -1889,6 +2059,15 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
             bounded_note_list(&unversioned)
         ));
     }
+    if !unnamed.is_empty() {
+        notes.push(format!(
+            "not checked against advisories: {} Maven {} without an artifactId in this POM, so no \
+             package can be named: {}",
+            unnamed.len(),
+            plural(unnamed.len()),
+            bounded_note_list(&unnamed)
+        ));
+    }
     if !unresolved.is_empty() {
         notes.push(format!(
             "not checked against advisories: {} Maven {} using properties this POM does not \
@@ -1898,11 +2077,22 @@ fn parse_pom(content: &str) -> Result<PomInventory, String> {
             bounded_note_list(&unresolved)
         ));
     }
+    if !undecodable.is_empty() {
+        notes.push(format!(
+            "not checked against advisories: {} Maven {} whose coordinate contains an XML entity \
+             oxAudit cannot decode (it is defined in a DTD oxAudit does not read, or malformed): {}",
+            undecodable.len(),
+            plural(undecodable.len()),
+            bounded_note_list(&undecodable)
+        ));
+    }
     if out.is_empty() && notes.is_empty() {
         if let (Some(group), Some(artifact)) = (&model.parent_group, &model.parent_artifact) {
             notes.push(format!(
                 "declares no versioned dependencies; dependencies inherited from parent POM \
-                 {group}:{artifact} are not fetched and were not checked against advisories"
+                 {}:{} are not fetched and were not checked against advisories",
+                group.as_written(),
+                artifact.as_written()
             ));
         }
     }
@@ -2576,6 +2766,14 @@ mod pom_tests {
         })
     }
 
+    /// `(name, version)` of locked packages, in order, without their sources.
+    fn pairs(packages: &[super::LockedPackage]) -> Vec<(String, String)> {
+        packages
+            .iter()
+            .map(|package| (package.name.clone(), package.version.clone()))
+            .collect()
+    }
+
     #[test]
     fn yarn_classic_resolved_versions_are_queryable() {
         let packages = lockfile_packages(
@@ -2664,6 +2862,40 @@ tool@^1.0.0:
                 ("tool".into(), "1.2.3".into()),
                 ("@scope/tool".into(), "2.3.4".into())
             ]
+        );
+    }
+
+    #[test]
+    fn yarn_blocks_without_a_version_fail_instead_of_thinning_the_inventory() {
+        for content in [
+            // A selector block with no `version` field.
+            "# yarn lockfile v1\nfoo@^1:\n  resolved \"https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz\"\n",
+            // A block with an empty version.
+            "# yarn lockfile v1\nfoo@^1:\n  version \"\"\n",
+            // A block with nothing but its selector.
+            "# yarn lockfile v1\nfoo@^1:\n",
+            // A malformed block is not saved by a well-formed one beside it.
+            "# yarn lockfile v1\nbar@^2:\n  version \"2.0.0\"\nfoo@^1:\n  resolved \"https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz\"\n",
+            // Berry writes the same `version` field.
+            "__metadata:\n  version: 8\n\n\"foo@npm:^1\":\n  resolution: \"foo@npm:1.0.0\"\n",
+        ] {
+            let error = super::parse_lockfile_content("yarn.lock", content)
+                .expect_err("a block with selectors but no version must not vanish");
+            assert!(error.starts_with("invalid yarn.lock"), "{content}: {error}");
+            assert!(
+                error.contains("foo@^1") || error.contains("foo@npm:^1"),
+                "{content}: {error}"
+            );
+        }
+        // A selector yarn did not write is refused rather than dropped.
+        let error = super::parse_lockfile_content(
+            "yarn.lock",
+            "# yarn lockfile v1\n\"alias@npm:\":\n  version \"1.0.0\"\n",
+        )
+        .expect_err("an unreadable selector is not a package to drop");
+        assert!(
+            error.starts_with("invalid yarn.lock: unreadable selector"),
+            "{error}"
         );
     }
 
@@ -2977,6 +3209,54 @@ packages:
     }
 
     #[test]
+    fn pipfile_constraints_are_noted_instead_of_read_as_exact_versions() {
+        for version in ["!=1.2.3", ">=1.2.3", "~=1.2.3", "==1.*"] {
+            let content = format!(
+                r#"{{"_meta":{{"pipfile-spec":6}},"default":{{"foo":{{"version":"{version}"}},"bar":{{"version":"==2.0.0"}}}},"develop":{{}}}}"#
+            );
+            let inventory = super::parse_lockfile_content("Pipfile.lock", &content)
+                .expect("a constraint does not fail the lockfile");
+            let found: Vec<(&str, &str)> = inventory
+                .dependencies
+                .iter()
+                .map(|d| (d.name.as_str(), d.version.as_str()))
+                .collect();
+            assert_eq!(found, [("bar", "2.0.0")], "{version}");
+            let notes = inventory.notes.join("\n");
+            assert!(
+                notes.contains("1 Pipfile.lock package without an exact `==` version pin"),
+                "{version}: {notes}"
+            );
+            assert!(
+                notes.contains(&format!("foo ({version})")),
+                "{version}: {notes}"
+            );
+            assert!(!notes.contains("bar"), "{version}: {notes}");
+        }
+        // Alone, a constraint leaves an empty inventory that says so.
+        let inventory = super::parse_lockfile_content(
+            "Pipfile.lock",
+            r#"{"_meta":{},"default":{"foo":{"version":"!=1.2.3"}},"develop":{}}"#,
+        )
+        .unwrap();
+        assert!(inventory.dependencies.is_empty());
+        assert_eq!(inventory.notes.len(), 1, "{:?}", inventory.notes);
+        // `==` (and `===`) still pin one release.
+        let inventory = super::parse_lockfile_content(
+            "Pipfile.lock",
+            r#"{"_meta":{},"default":{"a":{"version":"== 1.2.3"},"b":{"version":"===2.0.0"}},"develop":{}}"#,
+        )
+        .unwrap();
+        let found: Vec<(&str, &str)> = inventory
+            .dependencies
+            .iter()
+            .map(|d| (d.name.as_str(), d.version.as_str()))
+            .collect();
+        assert_eq!(found, [("a", "1.2.3"), ("b", "2.0.0")]);
+        assert!(inventory.notes.is_empty());
+    }
+
+    #[test]
     fn pinned_requirements_strip_extras_comments_and_hash_options() {
         let packages = lockfile_packages(
             "requirements.txt",
@@ -3178,7 +3458,7 @@ https://example.com/pkg-1.0.tar.gz
         )
         .unwrap();
         assert_eq!(
-            packages,
+            pairs(&packages),
             vec![
                 ("actual".into(), "3.0.0".into()),
                 ("parent".into(), "1.0.0".into()),
@@ -3229,7 +3509,7 @@ https://example.com/pkg-1.0.tar.gz
             r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/example":{"version":"1.2.3"}}}"#,
         )
         .expect("a populated npm lockfile parses alongside the empty form");
-        assert_eq!(populated, vec![("example".into(), "1.2.3".into())]);
+        assert_eq!(pairs(&populated), vec![("example".into(), "1.2.3".into())]);
     }
 
     #[test]
@@ -3308,7 +3588,7 @@ https://example.com/pkg-1.0.tar.gz
         .expect("workspace links are metadata rather than unversioned registry packages");
 
         assert_eq!(
-            packages,
+            pairs(&packages),
             vec![
                 ("registry-package".into(), "2.0.0".into()),
                 ("workspace-package".into(), "".into())
@@ -3323,7 +3603,7 @@ https://example.com/pkg-1.0.tar.gz
         )
         .expect("nested v1 dependencies parse");
         assert_eq!(
-            packages,
+            pairs(&packages),
             vec![
                 ("outer".into(), "1.0.0".into()),
                 ("inner".into(), "2.0.0".into()),
@@ -3344,7 +3624,7 @@ https://example.com/pkg-1.0.tar.gz
         )
         .expect("v1 aliases pin a registry version");
         assert_eq!(
-            packages,
+            pairs(&packages),
             vec![
                 ("lodash".into(), "4.17.21".into()),
                 ("@babel/core".into(), "7.0.0".into()),
@@ -3354,9 +3634,10 @@ https://example.com/pkg-1.0.tar.gz
     }
 
     #[test]
-    fn npm_v1_non_registry_versions_are_skipped_not_fabricated() {
-        // npm 6 keeps git and file resolutions as "version" strings. They
-        // have no registry version to query.
+    fn npm_v1_non_registry_versions_are_inventoried_not_fabricated() {
+        // npm 6 keeps git and file resolutions as "version" strings. They are
+        // inventoried with their source, never asked about as a registry
+        // release.
         let packages = parse_package_lock(
             r#"{"lockfileVersion":1,"dependencies":{
                 "left-pad":{"version":"git+https://github.com/stevemao/left-pad.git#2fca6157fcca165438e0f9495cf0e5a4e6f71349"},
@@ -3364,25 +3645,21 @@ https://example.com/pkg-1.0.tar.gz
                 "regular":{"version":"1.2.3","dependencies":{"nested":{"version":"npm:lodash@2.0.0"}}}
             }}"#,
         )
-        .expect("non-registry v1 entries are skipped, not fabricated");
+        .expect("non-registry v1 entries are inventoried, not fabricated");
         assert_eq!(
             packages,
             vec![
-                ("regular".into(), "1.2.3".into()),
-                ("lodash".into(), "2.0.0".into()),
+                super::LockedPackage { name: "left-pad".into(), version: "git+https://github.com/stevemao/left-pad.git#2fca6157fcca165438e0f9495cf0e5a4e6f71349".into(), source: Some("git") },
+                super::LockedPackage { name: "locdep".into(), version: "file:local".into(), source: Some("local") },
+                super::LockedPackage { name: "regular".into(), version: "1.2.3".into(), source: None },
+                super::LockedPackage { name: "lodash".into(), version: "2.0.0".into(), source: None },
             ]
         );
     }
 
     #[test]
     fn npm_v1_unresolved_aliases_are_malformed_not_skipped() {
-        for version in [
-            "npm:",
-            "npm:lodash",
-            "npm:@babel/core",
-            "npm:@scope@1.0.0",
-            "npm:lodash@file:../local",
-        ] {
+        for version in ["npm:", "npm:lodash", "npm:@babel/core", "npm:@scope@1.0.0"] {
             let error = parse_package_lock(&format!(
                 r#"{{"dependencies":{{"alias":{{"version":"{version}"}}}}}}"#
             ))
@@ -3539,6 +3816,126 @@ https://example.com/pkg-1.0.tar.gz
         let out = parse_pom_xml(&pom("  <name>empty</name>"))
             .expect("a project with no dependencies is a complete, empty inventory");
         assert!(out.is_empty(), "got: {out:?}");
+    }
+
+    #[test]
+    fn dependencies_without_an_artifact_id_are_counted_not_dropped() {
+        let (out, notes) = super::parse_pom(&pom(
+            r#"  <dependencies>
+    <dependency><groupId>com.example</groupId><version>1.0</version></dependency>
+    <dependency />
+    <dependency></dependency>
+    <dependency><groupId>com.example</groupId><artifactId>kept</artifactId><version>2.0</version></dependency>
+  </dependencies>"#,
+        ))
+        .expect("an incomplete dependency does not fail the pom");
+        assert_eq!(out, vec![("com.example:kept".into(), "2.0".into())]);
+        let notes = notes.join("\n");
+        assert!(
+            notes.contains("3 Maven dependencies without an artifactId"),
+            "{notes}"
+        );
+        assert!(notes.contains("com.example (1.0)"), "{notes}");
+        assert!(notes.contains("<dependency>"), "{notes}");
+        // Alone they leave an empty inventory that says so, not a clean one.
+        let (out, notes) =
+            super::parse_pom(&pom(r#"  <dependencies><dependency /></dependencies>"#)).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "not checked against advisories: 1 Maven dependency without an artifactId"
+            ),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn an_undecodable_entity_makes_the_coordinate_unresolved() {
+        for body in [
+            // An entity no DTD oxAudit reads defines, and a malformed
+            // character reference, in each coordinate of a dependency.
+            r#"<dependency><groupId>com.&bogus;example</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>"#,
+            r#"<dependency><groupId>com.example</groupId><artifactId>&bogus;lib</artifactId><version>1.0</version></dependency>"#,
+            r#"<dependency><groupId>com.example</groupId><artifactId>lib</artifactId><version>1.&bogus;0</version></dependency>"#,
+            r#"<dependency><groupId>com&#xZZ;example</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>"#,
+        ] {
+            let (out, notes) = super::parse_pom(&pom(&format!(
+                r#"  <dependencies>
+    {body}
+    <dependency><groupId>com.example</groupId><artifactId>kept</artifactId><version>2.0</version></dependency>
+  </dependencies>"#
+            )))
+            .expect("an undecodable entity does not fail the pom");
+            assert_eq!(
+                out,
+                vec![("com.example:kept".into(), "2.0".into())],
+                "{body}"
+            );
+            let notes = notes.join("\n");
+            assert!(
+                notes.contains(
+                    "1 Maven dependency whose coordinate contains an XML entity oxAudit cannot decode"
+                ),
+                "{body}: {notes}"
+            );
+            assert!(
+                notes.contains("&bogus;") || notes.contains("&#xZZ;"),
+                "{body}: {notes}"
+            );
+            assert!(
+                !notes.contains("using properties this POM does not define"),
+                "{body}: {notes}"
+            );
+        }
+        // What XML does define is decoded, so the coordinate is checked.
+        let out = parse_pom_xml(&pom(
+            r#"  <dependencies>
+    <dependency><groupId>com&#46;example</groupId><artifactId>lib&amp;tool</artifactId><version>1.&#48;</version>
+    </dependency>
+  </dependencies>"#,
+        ))
+        .unwrap();
+        assert_eq!(out, vec![("com.example:lib&tool".into(), "1.0".into())]);
+    }
+
+    #[test]
+    fn an_undecodable_entity_in_a_property_or_project_value_does_not_resolve() {
+        let (out, notes) = super::parse_pom(&pom(
+            r#"  <groupId>com.&bogus;example</groupId><artifactId>app</artifactId><version>2.&bogus;0</version>
+  <dependencies>
+    <dependency><groupId>${project.groupId}</groupId><artifactId>lib</artifactId><version>${project.version}</version></dependency>
+    <dependency><groupId>com.example</groupId><artifactId>tool</artifactId><version>${tool.version}</version></dependency>
+  </dependencies>
+  <properties><tool.version>1.&bogus;0</tool.version></properties>"#,
+        ))
+        .unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("2 Maven dependencies whose coordinate contains an XML entity"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[0].contains("${project.groupId}:lib (${project.version})"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[0].contains("com.example:tool (${tool.version})"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn cdata_is_read_as_the_text_of_its_element() {
+        let out = parse_pom_xml(&pom(
+            r#"  <dependencies>
+    <dependency><groupId>com.example</groupId><artifactId><![CDATA[lib]]></artifactId><version><![CDATA[1.0]]></version>
+    </dependency>
+  </dependencies>"#,
+        ))
+        .unwrap();
+        assert_eq!(out, vec![("com.example:lib".into(), "1.0".into())]);
     }
 
     #[test]
@@ -4097,6 +4494,44 @@ replace example.com/a=>"../\xC3\xA9\U00000061"
             "%{\n  \"phoenix\": {:hex, :phoenix, \"1.7.10\", \"abcdef0123\", [:mix], [{:castore, \"~> 1.0\", [hex: :castore]}], \"hexpm\", \"hash\"},\n  \"my_lib\": {:path, \"libs/my_lib\"},\n}\n",
         );
         assert_eq!(deps, vec![("phoenix".to_string(), "1.7.10".to_string())]);
+    }
+
+    #[test]
+    fn malformed_hex_entries_fail_instead_of_skipping_the_package() {
+        for entry in [
+            "{:hex, :bad, 123}",
+            "{:hex, :bad}",
+            "{:hex, 123, \"1.0.0\"}",
+            "{:hex, :bad, \"\"}",
+            "{:hex, :bad, \"1.0.0\"junk}",
+            "{:hex, :bad, \"1.0.0",
+            "{:hex",
+        ] {
+            // Malformed on its own, and beside a well-formed entry.
+            for content in [
+                format!("%{{\n  \"bad\": {entry},\n}}\n"),
+                format!(
+                    "%{{\n  \"good\": {{:hex, :good, \"1.0.0\", \"abcdef0123\", [:mix], []}},\n  \"bad\": {entry},\n}}\n"
+                ),
+            ] {
+                let error = super::parse_mix_lock(&content)
+                    .expect_err("a Hex entry that cannot be read is not a package to skip");
+                assert!(
+                    error.starts_with("invalid mix.lock: unreadable Hex entry"),
+                    "{content}: {error}"
+                );
+            }
+        }
+        // A key that names no package names nothing to report either.
+        assert!(
+            super::parse_mix_lock("%{\n  \"\": {:hex, :bad, \"1.0.0\", \"h\", []},\n}\n").is_err()
+        );
+        // Git and path entries are still not registry packages, and not errors.
+        assert!(parse(
+            "mix.lock",
+            "%{\n  \"bad\": {:git, \"https://example.com/b.git\", \"0123\", []},\n  \"lib\": {:path, \"lib\"},\n}\n"
+        )
+        .is_empty());
     }
 
     #[test]
@@ -4848,14 +5283,18 @@ url = "https://example.com/wheel_only-0.3.0-py3-none-any.whl"
         let header = format!("\"{}a@npm:1\":", "a@patch:".repeat(50_000));
         let lockfile = format!("__metadata:\n  version: 8\n\n{header}\n  version: 1.0.0\n");
         let started = std::time::Instant::now();
-        let deps = parsed("yarn.lock", &lockfile).unwrap();
+        // Yarn writes one `patch:` around a descriptor. Anything deeper is
+        // not a readable selector, and is refused rather than dropped.
+        let error = parsed("yarn.lock", &lockfile)
+            .expect_err("a selector nested past what yarn writes is not a lockfile entry");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(
-            crate::models::queryable_dependencies(&deps)
-                .next()
-                .is_none(),
-            "{:?}",
-            sources(&deps)
+            error.starts_with("invalid yarn.lock: unreadable selector"),
+            "{error}"
+        );
+        assert!(
+            error.len() < 512,
+            "a hostile selector must not bloat the error: {error}"
         );
     }
 
@@ -5065,6 +5504,117 @@ lock-version = "2.0"
         assert_eq!(queried, vec!["left-pad"]);
     }
 
+    #[test]
+    fn npm_v1_non_registry_packages_are_inventoried_with_their_source() {
+        // npm 6 keeps the resolution of code that did not come from the
+        // registry in `version` itself; a newer npm writing a v1-shaped file
+        // keeps it in `resolved`. Neither is a registry release to ask about,
+        // but both are installed code the inventory must still name.
+        let deps = parsed(
+            "package-lock.json",
+            r#"{"lockfileVersion":1,"dependencies":{
+                "left-pad":{"version":"git+https://github.com/stevemao/left-pad.git#2fca6157fcca165438e0f9495cf0e5a4e6f71349"},
+                "locdep":{"version":"file:local"},
+                "tarball":{"version":"https://example.com/tarball-2.0.0.tgz"},
+                "forked":{"version":"1.0.0","resolved":"git+ssh://git@example/foo.git#0123456789abcdef"},
+                "aliased":{"version":"npm:lodash@file:../lodash"},
+                "sibling":{"resolved":"file:../sibling","link":true},
+                "regular":{"version":"1.2.3","resolved":"https://registry.npmjs.org/regular/-/regular-1.2.3.tgz"}
+            }}"#,
+        )
+        .expect("a v1 lockfile holding non-registry code is readable");
+        let listed: Vec<(String, String, Option<String>, bool)> = deps
+            .iter()
+            .map(|d| {
+                (
+                    d.name.clone(),
+                    d.version.clone(),
+                    d.occurrence.source.clone(),
+                    d.occurrence.local_workspace,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                // The key is an alias; `npm:` names the package it stands for.
+                (
+                    "lodash".to_string(),
+                    "file:../lodash".to_string(),
+                    Some("local".to_string()),
+                    true
+                ),
+                (
+                    "forked".to_string(),
+                    "1.0.0".to_string(),
+                    Some("git".to_string()),
+                    false
+                ),
+                (
+                    "left-pad".to_string(),
+                    "git+https://github.com/stevemao/left-pad.git#2fca6157fcca165438e0f9495cf0e5a4e6f71349"
+                        .to_string(),
+                    Some("git".to_string()),
+                    false
+                ),
+                (
+                    "locdep".to_string(),
+                    "file:local".to_string(),
+                    Some("local".to_string()),
+                    true
+                ),
+                (
+                    "regular".to_string(),
+                    "1.2.3".to_string(),
+                    None,
+                    false
+                ),
+                // A link with no version of its own is recorded as the
+                // v2/v3 inventory records it: an empty version, never a
+                // guessed release.
+                (
+                    "sibling".to_string(),
+                    String::new(),
+                    Some("local".to_string()),
+                    true
+                ),
+                (
+                    "tarball".to_string(),
+                    "https://example.com/tarball-2.0.0.tgz".to_string(),
+                    Some("url".to_string()),
+                    false
+                ),
+            ]
+        );
+        for dependency in &deps {
+            assert_eq!(dependency.ecosystem, "npm");
+            let Some(source) = dependency.occurrence.source.as_deref() else {
+                assert_eq!(dependency.name, "regular");
+                assert!(dependency.occurrence.warnings.is_empty());
+                continue;
+            };
+            let warning = format!(
+                "{} {} is from a {source} source",
+                dependency.name, dependency.version
+            );
+            assert!(
+                dependency
+                    .occurrence
+                    .warnings
+                    .iter()
+                    .any(|found| found.starts_with(&warning)
+                        && found.ends_with(
+                            "Registry advisory lookup is skipped; review its source code."
+                        )
+                        && super::is_inventory_warning(found)),
+                "{:?}: {:?}",
+                dependency.name,
+                dependency.occurrence.warnings
+            );
+        }
+        assert_eq!(queried(&deps), vec!["regular"]);
+    }
+
     // ------------------------------------------------------- item 4: uv
 
     #[test]
@@ -5253,8 +5803,11 @@ mod content_tests {
 mod map_order_independence {
     use super::*;
 
-    fn names(pairs: &[(String, String)]) -> Vec<&str> {
-        pairs.iter().map(|(name, _)| name.as_str()).collect()
+    fn names(packages: &[super::LockedPackage]) -> Vec<&str> {
+        packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect()
     }
 
     #[test]
@@ -5297,12 +5850,14 @@ mod map_order_independence {
 
     #[test]
     fn nuget_inventory_follows_key_order_not_file_order() {
-        let out = parse_packages_lock_json(
-            r#"{"version":1,"dependencies":{
+        let out = registry_packages(
+            parse_packages_lock_json(
+                r#"{"version":1,"dependencies":{
                 "net8.0":{"Zed":{"type":"Direct","resolved":"1.0.0"},"Abe":{"type":"Direct","resolved":"2.0.0"}},
                 "net6.0":{"Mid":{"type":"Direct","resolved":"3.0.0"}}}}"#,
-        )
-        .unwrap();
+            )
+            .unwrap(),
+        );
         assert_eq!(names(&out), ["Mid", "Abe", "Zed"]);
     }
 
@@ -5316,10 +5871,12 @@ mod map_order_independence {
 
     #[test]
     fn bun_inventory_follows_key_order_not_file_order() {
-        let out = parse_bun_lock(
-            r#"{"lockfileVersion":1,"packages":{"zeta":["zeta@1.0.0"],"alpha":["alpha@2.0.0"]}}"#,
-        )
-        .unwrap();
+        let out = registry_packages(
+            parse_bun_lock(
+                r#"{"lockfileVersion":1,"packages":{"zeta":["zeta@1.0.0"],"alpha":["alpha@2.0.0"]}}"#,
+            )
+            .unwrap(),
+        );
         assert_eq!(names(&out), ["alpha", "zeta"]);
     }
 }

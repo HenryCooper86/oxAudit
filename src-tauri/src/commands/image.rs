@@ -281,25 +281,40 @@ pub(crate) async fn scan_image_workflow(
         let mut result = scanned.result;
         let mut notes = scanned.notes;
         notes.extend(local_notes);
+        // Said in every mode, before anything is asked: components no
+        // advisory source can be asked about never read as a clean result.
+        let mut incomplete = !scanned.coverage.is_complete();
+        notes.extend(crate::binscan::native::scan::advisory_coverage_notes(
+            &scanned.advisory,
+        ));
+        for reason in scanned.coverage.reasons() {
+            notes.push(format!("Image coverage is incomplete: {reason}."));
+        }
         attempt.result = result.clone();
         attempt.notes = notes.clone();
         managed.as_mut().expect("image run exists").transition(RunState::Enriching, epoch_millis()).map_err(|error| error.to_string())?;
         if let Some(db) = &advisory_db {
             let local = crate::binscan::native::enrich::enrich_local(db, &scanned.queries);
+            incomplete |= local.incomplete;
             crate::binscan::native::enrich::apply(&mut result, local.found);
             notes.extend(local.notes);
             attempt.result = result.clone();
             attempt.notes = notes.clone();
         }
-        if !request.offline && !scanned.queries.is_empty() {
+        if !request.offline {
             if let Some(cve) = cve {
                 let enriched = cancellable_image(cancel, crate::binscan::native::enrich::enrich(
                     cve, cache_dir, nvd_key, &scanned.queries, cancel.clone(), progress.clone())).await?;
+                incomplete |= enriched.incomplete;
                 crate::binscan::native::enrich::apply(&mut result, enriched.found);
                 notes.extend(enriched.notes);
-            } else { notes.push("Online advisory lookup unavailable; components remain inventory evidence.".into()); }
-        } else if request.offline && !scanned.queries.is_empty() {
-            if advisory_db.is_none() { notes.push("Offline image scan without a local advisory database: components are listed without refreshed vulnerability evidence.".into()); }
+            } else {
+                // Asked for online evidence and could not get it: nothing was evaluated.
+                incomplete = true;
+                notes.push("Online advisory lookup unavailable; components remain inventory evidence.".into());
+            }
+        } else {
+            if advisory_db.is_none() && !result.components.is_empty() { notes.push("Offline image scan without a local advisory database: components are listed without refreshed vulnerability evidence.".into()); }
             let cpe_askable = scanned.queries.iter().filter(|query| crate::binscan::native::enrich::cpe_match_string(&query.vendor, &query.product, &query.version).is_some()).count();
             if cpe_askable > 0 { notes.push(format!("{cpe_askable} CPE-keyed component(s) require online NVD evidence; offline absence does not establish a clean result.")); }
         }
@@ -331,13 +346,19 @@ pub(crate) async fn scan_image_workflow(
         }).map_err(|error| error.to_string())?;
         managed.as_mut().expect("image run exists").record_provider_snapshot(snapshot_id).map_err(|error| error.to_string())?;
         managed.as_mut().expect("image run exists").transition(RunState::Assessing, epoch_millis()).map_err(|error| error.to_string())?;
-        let outcome = ImageScanOutcome { run_id: run_id.to_string(), state: RunState::Completed, result, notes, image_digest,
+        // A run that could not examine everything is not recorded as complete.
+        let state = if incomplete { RunState::Incomplete } else { RunState::Completed };
+        let outcome = ImageScanOutcome { run_id: run_id.to_string(), state, result, notes, image_digest,
             layers: layer_receipts, offline: request.offline, advisory_db_path: request.advisory_db_path,
             local_evidence: attempt.local_evidence.clone() };
         managed.as_mut().expect("image run exists").transition(RunState::Persisting, epoch_millis()).map_err(|error| error.to_string())?;
         if cancel.load(Ordering::SeqCst) { return Err("image scan cancelled".into()); }
         repository.canonical_save_projection(&run_id, "image", 1, &outcome).map_err(|error| error.to_string())?;
-        managed.as_mut().expect("image run exists").complete_in_place(epoch_millis()).map_err(|error| error.to_string())?;
+        if incomplete {
+            managed.as_mut().expect("image run exists").transition(RunState::Incomplete, epoch_millis()).map_err(|error| error.to_string())?;
+        } else {
+            managed.as_mut().expect("image run exists").complete_in_place(epoch_millis()).map_err(|error| error.to_string())?;
+        }
         managed.take();
         let _ = events.emit("image://done", json!({"runId": outcome.run_id, "components": outcome.result.summary.components}));
         Ok(outcome)
@@ -360,16 +381,18 @@ pub(crate) async fn scan_image_workflow(
                     "failed"
                 }
             ));
-            if repository
+            // The projection and the run must agree on how this ended: one
+            // that says the run completed must not outlive a run that did not.
+            let stored = repository
                 .canonical_load_projection(&run_id)
                 .map_err(|persist| persist.to_string())?
-                .is_none()
-            {
-                if let Err(persist) =
-                    repository.canonical_save_projection(&run_id, "image", 1, &attempt)
-                {
-                    run.warning("image_projection_unavailable", persist.to_string());
-                }
+                .is_none();
+            let saved = match stored {
+                true => repository.canonical_save_projection(&run_id, "image", 1, &attempt),
+                false => repository.canonical_replace_projection(&run_id, "image", 1, &attempt),
+            };
+            if let Err(persist) = saved {
+                run.warning("image_projection_unavailable", persist.to_string());
             }
             run.terminate(terminal, epoch_millis()).map_err(|persist| {
                 format!("{error}; could not save terminal image state: {persist}")
@@ -576,6 +599,78 @@ mod tests {
             .unwrap();
         assert_eq!(projection["state"], "failed");
         assert_eq!(projection["result"]["summary"]["components"], 1);
+    }
+
+    /// A saved image whose `manifest.json` cannot be read: its layers are
+    /// scanned, but nothing can say which file the image really shows.
+    #[tokio::test]
+    async fn a_coverage_limited_image_run_ends_incomplete() {
+        let directory = tempfile::tempdir().unwrap();
+        let layer = {
+            let mut builder = tar::Builder::new(Vec::new());
+            let body = b"\0\0BusyBox v1.36.1 (fixture)\0";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/busybox", body.as_slice())
+                .unwrap();
+            builder.into_inner().unwrap()
+        };
+        let target = directory.path().join("image.tar");
+        {
+            let mut builder = tar::Builder::new(std::fs::File::create(&target).unwrap());
+            for (path, body) in [
+                ("layer.tar", layer),
+                ("manifest.json", b"not json".to_vec()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, body.as_slice())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let db = directory.path().join("private/evidence.sqlite");
+        let repository = crate::findings::repository::FindingsRepository::open(&db).unwrap();
+        let outcome = scan_image_workflow(
+            &repository,
+            &reqwest::Client::new(),
+            None,
+            None,
+            directory.path(),
+            Arc::new(|_| {}),
+            &Quiet,
+            &Arc::new(AtomicBool::new(false)),
+            ImageScanRequest {
+                target: target.to_string_lossy().into_owned(),
+                advisory_db_path: None,
+                offline: true,
+                advisory_policy_path: None,
+                ignore_invalid_policy: false,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.state, oxaudit_domain::RunState::Incomplete);
+        assert_eq!(
+            outcome.result.summary.components, 1,
+            "the inventory is kept"
+        );
+        assert!(outcome
+            .notes
+            .iter()
+            .any(|note| note.contains("order is unknown")));
+        let runs = repository.canonical_list_runs(Some("image"), 10).unwrap();
+        assert_eq!(runs[0].state, oxaudit_domain::RunState::Incomplete);
+        let projection = repository
+            .canonical_load_projection(&runs[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projection["state"], "incomplete");
     }
 }
 

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::deps::osv::{score_to_severity, OsvClient};
+use crate::exploit::EpssScore;
 use crate::models::{CveDetail, CveItem, CveSearchResult};
 
 const NVD_BASE: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
@@ -16,6 +17,11 @@ const KEV_TTL: Duration = Duration::from_secs(60 * 60);
 /// enough that a burst of lookups during an outage does not hammer CISA,
 /// short enough that the catalog comes back as soon as the feed does.
 const KEV_FAILURE_RETRY: Duration = Duration::from_secs(60);
+/// NVD counts requests against a window of this length.
+const NVD_WINDOW: Duration = Duration::from_secs(30);
+/// NVD rejects a `lastModStartDate`/`lastModEndDate` pair further apart than
+/// this many days.
+const MAX_RECENT_DAYS: u64 = 120;
 
 /// Shared state for NVD rate limiting + caching. Managed as its own Tauri state
 /// so async commands can hold a reference across awaits (no MutexGuard crossing
@@ -34,7 +40,11 @@ pub struct CveState {
     /// The last KEV failure, kept for [`KEV_FAILURE_RETRY`]. Never stored as
     /// an empty catalog: "could not check" must not read as "nothing exploited".
     kev_failure: Mutex<Option<(Instant, String)>>,
+    /// Where each source is fetched from. Fixed in production; tests point
+    /// them at a local server so a failure can be served on demand.
     kev_url: String,
+    nvd_base: String,
+    epss_url: String,
     /// Where a fetched catalog is kept between processes, when the caller
     /// has a private directory for it. `None` keeps the catalog in memory
     /// only, so a run without storage leaves nothing behind.
@@ -57,6 +67,8 @@ impl CveState {
             kev: Mutex::new(None),
             kev_failure: Mutex::new(None),
             kev_url: crate::exploit::KEV_URL.to_string(),
+            nvd_base: NVD_BASE.to_string(),
+            epss_url: EPSS_URL.to_string(),
             kev_cache: None,
         }
     }
@@ -99,10 +111,7 @@ impl CveState {
         let Some(path) = self.kev_cache.as_deref() else {
             return;
         };
-        let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, body).is_ok() && std::fs::rename(&temporary, path).is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
+        let _ = crate::exploit::write_cache(path, body.as_bytes());
     }
 
     /// The KEV catalog, from the hour-long cache or freshly fetched.
@@ -163,10 +172,10 @@ impl CveState {
 
     /// EPSS score and percentile for one CVE. `Ok(None)` means FIRST answered
     /// and has no score for it; `Err` means the lookup itself failed.
-    async fn epss_for(&self, id: &str) -> Result<Option<(f64, f64)>, String> {
+    async fn epss_for(&self, id: &str) -> Result<Option<EpssScore>, String> {
         let response = self
             .http
-            .get(EPSS_URL)
+            .get(&self.epss_url)
             .query(&[("cve", id)])
             .send()
             .await
@@ -183,31 +192,52 @@ impl CveState {
         Ok(scores.get(id).copied())
     }
 
+    /// The KEV and EPSS signals for one CVE, written onto `item`.
+    ///
+    /// Both are best-effort: a failure leaves `item` at its defaults rather
+    /// than failing the lookup, and comes back as one line per source that
+    /// could not be checked. Without that line an absent signal is
+    /// indistinguishable from "checked and absent".
+    async fn exploitation_signals(&self, id: &str, item: &mut CveItem) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.kev_set().await {
+            Ok(kev) => {
+                let (known_exploited, ransomware) = kev.signal(id);
+                item.known_exploited = known_exploited;
+                item.ransomware = ransomware;
+            }
+            Err(reason) => {
+                tracing::warn!(cve = %id, %reason, "KEV signal unavailable for CVE detail");
+                warnings.push(format!(
+                    "Known-exploited (KEV) signal unavailable: {reason}"
+                ));
+            }
+        }
+        match self.epss_for(id).await {
+            Ok(Some(score)) => {
+                item.epss = Some(score.probability);
+                item.epss_percentile = score.percentile;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                tracing::warn!(cve = %id, %reason, "EPSS signal unavailable for CVE detail");
+                warnings.push(format!("EPSS signal unavailable: {reason}"));
+            }
+        }
+        warnings
+    }
+
     /// Enforce NVD rate limits: 5 req / 30s without a key, 50 with one.
     async fn throttle(&self, authenticated: bool) {
         let limit = if authenticated { 50 } else { 5 };
         loop {
-            let sleep = {
-                let mut w = self.window.lock().unwrap();
-                let (start, count) = *w;
-                if start.elapsed() >= Duration::from_secs(30) {
-                    *w = (Instant::now(), 0);
-                    None
-                } else if count >= limit {
-                    let wait = Duration::from_secs(30) - start.elapsed();
-                    Some(wait)
-                } else {
-                    None
-                }
+            let wait = admit(&mut self.window.lock().unwrap(), limit, Instant::now());
+            let Some(wait) = wait else {
+                break;
             };
-            match sleep {
-                Some(wait) => tokio::time::sleep(wait).await,
-                None => {
-                    let mut w = self.window.lock().unwrap();
-                    w.1 += 1;
-                    break;
-                }
-            }
+            // The lock is released while waiting, and the admission then runs
+            // again from the top: other callers take quota in the meantime.
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -218,7 +248,7 @@ impl CveState {
     ) -> Result<Value, String> {
         let api_key = api_key.map(str::trim).filter(|key| !key.is_empty());
         self.throttle(api_key.is_some()).await;
-        let mut url = reqwest::Url::parse(NVD_BASE).map_err(|e| e.to_string())?;
+        let mut url = reqwest::Url::parse(&self.nvd_base).map_err(|e| e.to_string())?;
         {
             let mut q = url.query_pairs_mut();
             for (k, v) in params {
@@ -265,6 +295,26 @@ impl CveState {
     }
 }
 
+/// Admit one NVD request against a window, or say how long to wait.
+///
+/// The rollover, the quota check and the increment are one step, so
+/// concurrent callers cannot each observe spare quota and together exceed the
+/// limit: the first `limit` callers in a window are admitted and counted,
+/// and every later one waits without consuming quota.
+fn admit(window: &mut (Instant, usize), limit: usize, now: Instant) -> Option<Duration> {
+    let (start, count) = *window;
+    let elapsed = now.saturating_duration_since(start);
+    if elapsed >= NVD_WINDOW {
+        *window = (now, 1);
+        None
+    } else if count < limit {
+        window.1 += 1;
+        None
+    } else {
+        Some(NVD_WINDOW - elapsed)
+    }
+}
+
 /// Free-text CVE search via NVD keywordSearch.
 pub async fn search_cves(
     state: &CveState,
@@ -274,6 +324,9 @@ pub async fn search_cves(
     per_page: usize,
     recent_days: Option<u64>,
 ) -> Result<CveSearchResult, String> {
+    // Validated before anything is looked up or cached: the count arrives
+    // over IPC as a u64, and this is the path every transport shares.
+    let modified_window = recent_days.map(recent_window).transpose()?;
     let per_page = per_page.clamp(1, 100);
     let cache_key = format!("s:{query}:{start_index}:{per_page}:{recent_days:?}");
     if let Some(hit) = state.cache_get(&cache_key) {
@@ -288,31 +341,52 @@ pub async fn search_cves(
     if !q.is_empty() {
         params.push(("keywordSearch", q.to_string()));
     }
-    if let Some(days) = recent_days {
-        let since = chrono::Utc::now() - chrono::Duration::days(days as i64);
-        params.push((
-            "lastModStartDate",
-            since.format("%Y-%m-%dT%H:%M:%S%.3f").to_string() + "Z",
-        ));
-        params.push((
-            "lastModEndDate",
-            chrono::Utc::now()
-                .format("%Y-%m-%dT%H:%M:%S%.3f")
-                .to_string()
-                + "Z",
-        ));
+    if let Some((since, until)) = modified_window {
+        params.push(("lastModStartDate", nvd_timestamp(since)));
+        params.push(("lastModEndDate", nvd_timestamp(until)));
     }
 
     let json = state.nvd_get(&params, api_key).await?;
-    let total = json
-        .get("totalResults")
-        .and_then(|t| t.as_u64())
-        .unwrap_or(0) as usize;
-    let items = parse_cve_items(json);
+    let (total, entries) = nvd_page(&json)?;
+    let items = parse_cve_items(entries);
 
-    let result = CveSearchResult { total, items };
+    let result = CveSearchResult {
+        total: total as usize,
+        items,
+    };
     state.cache_put(&cache_key, result.clone());
     Ok(result)
+}
+
+/// The `lastModStartDate`–`lastModEndDate` pair covering the last `days`.
+///
+/// NVD refuses a window wider than [`MAX_RECENT_DAYS`], and the count arrives
+/// over IPC as a `u64`: cast unchecked, a huge value wraps into a negative
+/// duration or overflows inside chrono. Out-of-range values are rejected here,
+/// on the path every transport shares.
+fn recent_window(
+    days: u64,
+) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>), String> {
+    if days > MAX_RECENT_DAYS {
+        return Err(format!(
+            "recent_days must be at most {MAX_RECENT_DAYS}: NVD limits a \
+             last-modified window to {MAX_RECENT_DAYS} days"
+        ));
+    }
+    let until = chrono::Utc::now();
+    let since = i64::try_from(days)
+        .ok()
+        .and_then(chrono::Duration::try_days)
+        .and_then(|days| until.checked_sub_signed(days))
+        .ok_or_else(|| {
+            format!("recent_days of {days} reaches before the earliest date NVD can search")
+        })?;
+    Ok((since, until))
+}
+
+/// An instant in the form NVD's date parameters take, to the millisecond.
+fn nvd_timestamp(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%Y-%m-%dT%H:%M:%S%.3f").to_string() + "Z"
 }
 
 /// Fetch full detail for a CVE id: NVD record + OSV enrichment.
@@ -326,37 +400,21 @@ pub async fn cve_detail(
         return Err("id must look like CVE-YYYY-XXXX".into());
     }
     let json = state.nvd_get(&[("cveId", id.clone())], api_key).await?;
-    let raw = json.clone();
-    let items = parse_cve_items(json);
-    let mut item = items
+    let (_, entries) = nvd_page(&json)?;
+    let mut item = parse_cve_items(entries)
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| format!("CVE {id} not found in NVD"))?;
-
-    // Exploitation signal: is this CVE known-exploited (KEV), and what is its
-    // EPSS score? Both are best-effort — a failure leaves the fields at their
-    // defaults rather than failing the lookup. `CveDetail` has no channel to
-    // tell the UI a signal was unavailable, so failures are logged.
-    match state.kev_set().await {
-        Ok(kev) => {
-            let (known_exploited, ransomware) = kev.signal(&id);
-            item.known_exploited = known_exploited;
-            item.ransomware = ransomware;
-        }
-        Err(reason) => tracing::warn!(cve = %id, %reason, "KEV signal unavailable for CVE detail"),
-    }
-    match state.epss_for(&id).await {
-        Ok(Some((epss, percentile))) => {
-            item.epss = Some(epss);
-            item.epss_percentile = Some(percentile);
-        }
-        Ok(None) => {}
-        Err(reason) => tracing::warn!(cve = %id, %reason, "EPSS signal unavailable for CVE detail"),
-    }
+    let enrichment_warnings = state.exploitation_signals(&id, &mut item).await;
 
     let osv = state.osv.get_vuln(&id).await.unwrap_or(None);
 
-    Ok(CveDetail { item, raw, osv })
+    Ok(CveDetail {
+        item,
+        raw: json,
+        osv,
+        enrichment_warnings,
+    })
 }
 
 /// Search OSV for all known vulnerabilities of a package (research mode).
@@ -368,14 +426,32 @@ pub async fn osv_package_vulns(
     state.osv.search_package(ecosystem, name).await
 }
 
-fn parse_cve_items(json: Value) -> Vec<CveItem> {
-    let mut items = Vec::new();
-    let vulns = json
+/// Validate NVD's page envelope and return its entries.
+///
+/// A body missing either field is not an empty page. Treated as one it would
+/// be cached as "nothing matched" for fifteen minutes, though NVD never
+/// answered the question.
+fn nvd_page(json: &Value) -> Result<(u64, &[Value]), String> {
+    let total = json
+        .get("totalResults")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            "NVD response is missing a non-negative integer `totalResults`".to_string()
+        })?;
+    let entries = json
         .get("vulnerabilities")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for entry in vulns {
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| "NVD response is missing a `vulnerabilities` array".to_string())?;
+    Ok((total, entries))
+}
+
+/// Read the CVE records out of a validated page's `vulnerabilities` array
+/// (see [`nvd_page`]). An entry without a `cve.id` is skipped rather than
+/// failing the whole page.
+fn parse_cve_items(vulnerabilities: &[Value]) -> Vec<CveItem> {
+    let mut items = Vec::new();
+    for entry in vulnerabilities {
         let Some(cve) = entry.get("cve") else {
             continue;
         };
@@ -419,11 +495,20 @@ fn parse_cve_items(json: Value) -> Vec<CveItem> {
                     for node in nodes {
                         if let Some(matches) = node.get("cpeMatch").and_then(|m| m.as_array()) {
                             for m in matches {
-                                if let Some(criteria) = m.get("criteria").and_then(|c| c.as_str()) {
-                                    if let Some(p) = cpe_product(criteria) {
-                                        if !products.contains(&p) {
-                                            products.push(p);
-                                        }
+                                // A match marked not vulnerable names a platform
+                                // the flawed product runs on, which does not have
+                                // the flaw; an unmarked one is no claim either
+                                // way. Only an explicit `true` is "affected".
+                                if m.get("vulnerable").and_then(Value::as_bool) != Some(true) {
+                                    continue;
+                                }
+                                let Some(criteria) = m.get("criteria").and_then(|c| c.as_str())
+                                else {
+                                    continue;
+                                };
+                                if let Some(p) = cpe_product(criteria) {
+                                    if !products.contains(&p) {
+                                        products.push(p);
                                     }
                                 }
                             }
@@ -663,7 +748,8 @@ mod tests {
                 {"cve": {"id": "CVE-2026-0001", "descriptions": [{"lang": "fr", "value": "seulement"}]}}
             ]
         });
-        let items = parse_cve_items(page);
+        let (_, entries) = nvd_page(&page).expect("a well-formed page");
+        let items = parse_cve_items(entries);
         assert_eq!(items.len(), 2, "entries without an id are skipped");
         let log4shell = &items[0];
         assert_eq!(log4shell.id, "CVE-2021-44228");
@@ -695,20 +781,34 @@ mod tests {
         // No English description: the first one stands in.
         assert_eq!(items[1].description, "seulement");
         assert_eq!(items[1].severity, None);
-        assert!(parse_cve_items(json!({})).is_empty());
     }
 
     #[test]
     fn parse_cve_items_bounds_affected_products() {
         let matches: Vec<Value> = (0..30)
-            .map(|i| json!({"criteria": format!("cpe:2.3:a:vendor:product{i}:*:*:*:*:*:*:*:*")}))
+            .map(|i| json!({"vulnerable": true, "criteria": format!("cpe:2.3:a:vendor:product{i}:*:*:*:*:*:*:*:*")}))
             .collect();
-        let page = json!({"vulnerabilities": [{"cve": {"id": "CVE-2026-0002",
+        let page = json!({"totalResults": 1, "vulnerabilities": [{"cve": {"id": "CVE-2026-0002",
             "configurations": [{"nodes": [{"cpeMatch": matches}]}]}}]});
-        let items = parse_cve_items(page);
+        let items = parse_cve_items(nvd_page(&page).expect("a well-formed page").1);
         assert_eq!(items[0].affected_products.len(), 21);
         assert_eq!(items[0].affected_products[0], "vendor:product0");
         assert_eq!(items[0].affected_products[20], "…");
+    }
+
+    #[test]
+    fn affected_products_list_only_the_matches_marked_vulnerable() {
+        // NVD lists the platform a flawed product runs on as a match marked
+        // not vulnerable. That platform does not have the flaw, and an
+        // unmarked match is no claim either way.
+        let page = json!({"totalResults": 1, "vulnerabilities": [{"cve": {"id": "CVE-2026-0003",
+        "configurations": [{"nodes": [{"cpeMatch": [
+            {"vulnerable": true, "criteria": "cpe:2.3:a:vendor:flawed:*:*:*:*:*:*:*:*"},
+            {"vulnerable": false, "criteria": "cpe:2.3:o:debian:debian_linux:11.0:*:*:*:*:*:*:*"},
+            {"criteria": "cpe:2.3:a:vendor:unmarked:*:*:*:*:*:*:*:*"}
+        ]}]}]}}]});
+        let items = parse_cve_items(nvd_page(&page).expect("a well-formed page").1);
+        assert_eq!(items[0].affected_products, vec!["vendor:flawed"]);
     }
 
     fn offline_http() -> reqwest::Client {
@@ -747,6 +847,42 @@ mod tests {
     }
 
     const KEV_BODY: &str = r#"{"vulnerabilities":[{"cveID":"CVE-2021-44228","knownRansomwareCampaignUse":"Known","cwes":["CWE-917"]}]}"#;
+
+    const NVD_PAGE: &str = r#"{"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2021-44228","descriptions":[{"lang":"en","value":"Log4Shell"}]}}]}"#;
+    const EPSS_BODY: &str =
+        r#"{"data":[{"cve":"CVE-2021-44228","epss":"0.5","percentile":"0.9"}]}"#;
+
+    /// A state whose NVD, KEV and EPSS requests all go to one local server,
+    /// which answers them in that order.
+    fn local_state(url: &str, http: reqwest::Client) -> CveState {
+        CveState {
+            kev_url: url.to_string(),
+            nvd_base: url.to_string(),
+            epss_url: url.to_string(),
+            ..CveState::new(http)
+        }
+    }
+
+    /// `cve_detail` against a local server answering NVD, KEV, then EPSS with
+    /// `responses`. The OSV lookup is not under test: its host is pointed at a
+    /// port just released, so the lookup fails at once instead of leaving the
+    /// machine.
+    async fn detail_with(responses: Vec<(&'static str, &'static str)>) -> CveDetail {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("api.osv.dev", closed)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let (url, server) = serve(responses).await;
+        let detail = cve_detail(&local_state(&url, http), None, "CVE-2021-44228").await;
+        server.await.unwrap();
+        detail.expect("cve_detail")
+    }
 
     #[tokio::test]
     async fn a_failed_kev_fetch_is_an_error_and_is_not_cached_as_an_empty_catalog() {
@@ -822,6 +958,10 @@ mod tests {
         let cache = directory.path().join(KEV_CACHE_FILE);
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), KEV_BODY);
 
+        // Replaced through a scratch file in the same directory, which is gone
+        // once the catalog is in place.
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
         // A new process reads the file; an unreachable URL proves no request.
         let offline = state("http://127.0.0.1:1/kev");
         let cached = offline.kev_set().await.expect("served from disk");
@@ -856,5 +996,276 @@ mod tests {
         state.kev_set().await.expect("fetched");
         server.await.unwrap();
         assert!(state.kev_cache.is_none());
+    }
+
+    #[test]
+    fn a_page_without_its_envelope_fields_is_not_an_empty_page() {
+        for (body, missing) in [
+            (json!({}), "totalResults"),
+            (json!({"vulnerabilities": []}), "totalResults"),
+            (
+                json!({"totalResults": -1, "vulnerabilities": []}),
+                "totalResults",
+            ),
+            (
+                json!({"totalResults": 1.5, "vulnerabilities": []}),
+                "totalResults",
+            ),
+            (
+                json!({"totalResults": "1", "vulnerabilities": []}),
+                "totalResults",
+            ),
+            (json!({"totalResults": 0}), "vulnerabilities"),
+            (
+                json!({"totalResults": 0, "vulnerabilities": {}}),
+                "vulnerabilities",
+            ),
+        ] {
+            let error = nvd_page(&body).expect_err("a body missing a field is not a page");
+            assert!(error.contains(missing), "{body}: {error}");
+        }
+        let empty = json!({"totalResults": 0, "vulnerabilities": []});
+        assert_eq!(nvd_page(&empty), Ok((0, &[] as &[Value])));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_shaped_nvd_page_is_an_error_and_is_not_cached() {
+        let (url, server) = serve(vec![("200 OK", "{}"), ("200 OK", NVD_PAGE)]).await;
+        let state = local_state(&url, offline_http());
+        let error = search_cves(&state, None, "log4j", 0, 10, None)
+            .await
+            .expect_err("a body without the page fields is not an empty page");
+        assert!(error.contains("totalResults"), "{error}");
+
+        // The same search reaches the server again: had the error been cached
+        // as an empty result, this would have returned without a request.
+        let result = search_cves(&state, None, "log4j", 0, 10, None)
+            .await
+            .expect("the second attempt is answered");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("both requests arrived")
+            .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.items[0].id, "CVE-2021-44228");
+
+        // A page that answered is what belongs in the cache.
+        let cached = search_cves(&state, None, "log4j", 0, 10, None)
+            .await
+            .expect("served from the cache; the server is gone");
+        assert_eq!(cached.items[0].id, "CVE-2021-44228");
+    }
+
+    #[test]
+    fn a_recent_window_is_bounded_by_what_nvd_accepts() {
+        for days in [0, MAX_RECENT_DAYS] {
+            let (since, until) = recent_window(days).expect("inside the limit");
+            assert_eq!((until - since).num_days().unsigned_abs(), days);
+        }
+        // The count arrives over IPC as a u64. Past the limit it is an error
+        // naming the limit, not a wrapped or overflowing date.
+        for days in [MAX_RECENT_DAYS + 1, i64::MAX as u64, u64::MAX] {
+            let error = recent_window(days).expect_err("past the limit");
+            assert!(error.contains("120"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_out_of_range_recent_days_is_rejected_before_any_request() {
+        let state = local_state("http://127.0.0.1:1/", offline_http());
+        for days in [MAX_RECENT_DAYS + 1, i64::MAX as u64, u64::MAX] {
+            let error = search_cves(&state, None, "log4j", 0, 10, Some(days))
+                .await
+                .expect_err("rejected");
+            assert!(error.contains("120"), "{error}");
+        }
+        // Nothing reached NVD, so the rate limit counted no request.
+        assert_eq!(state.window.lock().unwrap().1, 0);
+    }
+
+    #[test]
+    fn throttle_admits_the_limit_per_window_and_refills_after_rollover() {
+        let start = Instant::now();
+        let mut window = (start, 0);
+        // A fresh window admits `limit` callers at once.
+        for _ in 0..5 {
+            assert_eq!(admit(&mut window, 5, start), None);
+        }
+        // The sixth is told to wait out the window, and does not count against it.
+        assert_eq!(
+            admit(&mut window, 5, start + Duration::from_secs(10)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(window, (start, 5));
+        // One tick before the boundary the window is still full; at the
+        // boundary it rolls over and the waiting caller is admitted.
+        assert_eq!(
+            admit(
+                &mut window,
+                5,
+                start + NVD_WINDOW - Duration::from_millis(1)
+            ),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(admit(&mut window, 5, start + NVD_WINDOW), None);
+        assert_eq!(window, (start + NVD_WINDOW, 1));
+    }
+
+    #[test]
+    fn throttle_never_exceeds_the_limit_however_callers_arrive() {
+        // Two callers every millisecond for a minute, across two windows.
+        let start = Instant::now();
+        let mut window = (start, 0);
+        let mut current_start = start;
+        let mut admitted_in_window = 0;
+        for millisecond in 0..61_000u64 {
+            let now = start + Duration::from_millis(millisecond);
+            for _ in 0..2 {
+                let admitted = admit(&mut window, 5, now).is_none();
+                if window.0 != current_start {
+                    assert_eq!(
+                        admitted_in_window, 5,
+                        "the closed window filled to the limit"
+                    );
+                    current_start = window.0;
+                    admitted_in_window = 0;
+                }
+                assert!(
+                    !admitted || admitted_in_window < 5,
+                    "the limit was exceeded at {} ms",
+                    millisecond
+                );
+                admitted_in_window += usize::from(admitted);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_callers_cannot_exceed_the_limit_by_racing_the_check() {
+        let state = std::sync::Arc::new(CveState::new(offline_http()));
+        let (admitted, mut arrivals) = tokio::sync::mpsc::channel::<()>(12);
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let state = state.clone();
+            let admitted = admitted.clone();
+            callers.spawn(async move {
+                state.throttle(false).await;
+                let _ = admitted.try_send(());
+            });
+        }
+        drop(admitted);
+        for _ in 0..5 {
+            tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+                .await
+                .expect("the first five callers are admitted at once")
+                .expect("a caller reported");
+        }
+        // The other seven have to wait for the window to roll over. Reading
+        // the count and incrementing it in separate steps let them all through.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), arrivals.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(state.window.lock().unwrap().1, 5);
+        callers.abort_all();
+    }
+
+    #[tokio::test]
+    async fn a_schema_less_kev_body_is_an_error_and_is_not_written_to_the_disk_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let (url, server) = serve(vec![("200 OK", "{}")]).await;
+        let state = local_state(&url, offline_http()).with_kev_cache(directory.path());
+        let error = state.kev_set().await.expect_err("{} is not a catalog");
+        server.await.unwrap();
+        assert!(error.contains("vulnerabilities"), "{error}");
+        assert!(state.kev.lock().unwrap().is_none());
+        assert!(!directory.path().join(KEV_CACHE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn cve_detail_reports_each_signal_source_that_could_not_be_checked() {
+        let detail = detail_with(vec![
+            ("200 OK", NVD_PAGE),
+            ("503 Service Unavailable", "down"),
+            ("500 Internal Server Error", ""),
+        ])
+        .await;
+        // The flags stay at "not present"; the warnings are what separates
+        // "not evaluated" from "checked and absent".
+        assert!(!detail.item.known_exploited);
+        assert!(!detail.item.ransomware);
+        assert_eq!(detail.item.epss, None);
+        assert_eq!(
+            detail.enrichment_warnings,
+            vec![
+                "Known-exploited (KEV) signal unavailable: CISA KEV catalog returned 503 Service Unavailable".to_string(),
+                "EPSS signal unavailable: EPSS returned 500 Internal Server Error".to_string(),
+            ]
+        );
+        assert!(
+            detail.osv.is_none(),
+            "the OSV lookup must fail closed here; if its host moved, repin it"
+        );
+    }
+
+    #[tokio::test]
+    async fn cve_detail_reports_nothing_when_every_signal_source_answered() {
+        let detail = detail_with(vec![
+            ("200 OK", NVD_PAGE),
+            ("200 OK", KEV_BODY),
+            ("200 OK", EPSS_BODY),
+        ])
+        .await;
+        assert!(detail.enrichment_warnings.is_empty());
+        assert!(detail.item.known_exploited);
+        assert!(detail.item.ransomware);
+        assert_eq!(detail.item.epss, Some(0.5));
+        assert_eq!(detail.item.epss_percentile, Some(0.9));
+        assert_eq!(
+            detail.raw["totalResults"], 1,
+            "the unmodified NVD response is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_schema_less_epss_body_is_a_warning_not_an_absent_score() {
+        let detail = detail_with(vec![
+            ("200 OK", NVD_PAGE),
+            ("200 OK", KEV_BODY),
+            ("200 OK", "{}"),
+        ])
+        .await;
+        assert!(
+            detail.item.known_exploited,
+            "a source that answered is not dragged down by one that did not"
+        );
+        assert_eq!(detail.item.epss, None);
+        assert_eq!(
+            detail.enrichment_warnings.len(),
+            1,
+            "{:?}",
+            detail.enrichment_warnings
+        );
+        assert!(
+            detail.enrichment_warnings[0].starts_with("EPSS signal unavailable:"),
+            "{:?}",
+            detail.enrichment_warnings
+        );
+    }
+
+    #[test]
+    fn cve_detail_always_carries_its_enrichment_warnings() {
+        // The dossier reads the list unconditionally: a field that vanished
+        // when empty would read as "not sent", and crash, rather than "checked".
+        let page: Value = serde_json::from_str(NVD_PAGE).unwrap();
+        let detail = CveDetail {
+            item: parse_cve_items(nvd_page(&page).unwrap().1).remove(0),
+            raw: Value::Null,
+            osv: None,
+            enrichment_warnings: Vec::new(),
+        };
+        let wire = serde_json::to_value(detail).unwrap();
+        assert_eq!(wire["enrichmentWarnings"], json!([]));
     }
 }

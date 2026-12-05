@@ -33,10 +33,32 @@ mod paging;
 
 #[path = "inventory_repository.rs"]
 mod inventory_paging;
+pub(crate) use self::inventory_paging::holds_inventory;
 
 #[cfg(test)]
 #[path = "inventory_repository_tests.rs"]
 mod inventory_tests;
+
+/// Kinds whose stored projection carries a `state` field of its own. The
+/// projection is written before the run's terminal transition, so a run that
+/// was cancelled or failed after that write must not read back as completed.
+const RUN_STATE_IN_PROJECTION: [&str; 4] = ["image", "history", "yara", "template"];
+
+/// A stored projection with its `state` replaced by the canonical run's
+/// current state, for the kinds that store one. Every other projection is
+/// returned as stored.
+pub(super) fn projection_with_run_state(
+    mut projection: serde_json::Value,
+    kind: &str,
+    state: &str,
+) -> serde_json::Value {
+    if RUN_STATE_IN_PROJECTION.contains(&kind) {
+        if let Some(object) = projection.as_object_mut() {
+            object.insert("state".into(), serde_json::Value::String(state.to_owned()));
+        }
+    }
+    projection
+}
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE projects (
@@ -979,6 +1001,42 @@ impl FindingsRepository {
         transaction.commit().map_err(persistence_error)
     }
 
+    /// Replace a run's projection with the outcome a recovery path reached.
+    /// A projection saying a run completed must not outlive a run that did
+    /// not, so this is the one writer allowed to disagree with what is
+    /// stored — and only where a projection already exists.
+    pub(crate) fn canonical_replace_projection(
+        &self,
+        run_id: &oxaudit_domain::RunId,
+        projection_kind: &str,
+        schema_version: u32,
+        payload: &impl Serialize,
+    ) -> Result<(), CommandError> {
+        if projection_kind.trim().is_empty() || schema_version == 0 {
+            return Err(CommandError::persistence_unavailable());
+        }
+        let payload = to_json(payload)?;
+        let connection = self.connection.lock().map_err(persistence_error)?;
+        let updated = connection
+            .execute(
+                r#"UPDATE canonical_projections
+                   SET projection_kind = ?2, schema_version = ?3, payload_json = ?4
+                   WHERE run_id = ?1"#,
+                params![
+                    run_id.as_str(),
+                    projection_kind,
+                    i64::from(schema_version),
+                    payload
+                ],
+            )
+            .map_err(persistence_error)?;
+        if updated == 1 {
+            Ok(())
+        } else {
+            Err(CommandError::persistence_unavailable())
+        }
+    }
+
     pub(crate) fn canonical_load_projection(
         &self,
         run_id: &oxaudit_domain::RunId,
@@ -1001,14 +1059,9 @@ impl FindingsRepository {
             .map_err(persistence_error)?;
         payload
             .map(|(payload, kind, state)| {
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&payload).map_err(persistence_error)?;
-                if matches!(kind.as_str(), "image" | "history") {
-                    if let Some(object) = value.as_object_mut() {
-                        object.insert("state".into(), serde_json::Value::String(state));
-                    }
-                }
-                Ok(value)
+                let projection = serde_json::from_str::<serde_json::Value>(&payload)
+                    .map_err(persistence_error)?;
+                Ok(projection_with_run_state(projection, &kind, &state))
             })
             .transpose()
     }
@@ -1112,6 +1165,35 @@ impl FindingsRepository {
         payloads
             .into_iter()
             .map(|payload| serde_json::from_str(&payload).map_err(persistence_error))
+            .collect()
+    }
+
+    /// Every run of one kind, newest first.
+    ///
+    /// [`Self::canonical_list_runs`] is deliberately capped at a hundred
+    /// rows for UI-style listings. A reader that must not silently lose
+    /// runs reads the complete set here: a VEX document that falls off the
+    /// capped listing can no longer be trusted, and one already trusted
+    /// stops contributing suggestions with nothing to show for it.
+    pub(crate) fn canonical_runs_of_kind(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<oxaudit_domain::Run>, CommandError> {
+        let connection = self.connection.lock().map_err(persistence_error)?;
+        let mut statement = connection
+            .prepare(
+                r#"SELECT payload_json FROM canonical_runs
+                   WHERE kind = ?1 ORDER BY updated_at_ms DESC, id DESC"#,
+            )
+            .map_err(persistence_error)?;
+        let rows = statement
+            .query_map([kind], |row| row.get::<_, String>(0))
+            .map_err(persistence_error)?;
+        rows.map(|row| row.map_err(persistence_error))
+            .map(|payload| {
+                payload
+                    .and_then(|payload| serde_json::from_str(&payload).map_err(persistence_error))
+            })
             .collect()
     }
 
@@ -1387,16 +1469,8 @@ impl FindingsRepository {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(persistence_error)?;
-        let last_completed_run_id = transaction
-            .query_row(
-                r#"SELECT id FROM scan_runs
-                   WHERE project_id = ?1 AND status = 'completed'
-                   ORDER BY completed_at DESC, id DESC LIMIT 1"#,
-                [&persisted_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(persistence_error)?;
+        let last_completed_run_id =
+            latest_completed_run_id_from_connection(&transaction, &persisted_id)?;
         let context = ProjectContext {
             project_id: persisted_id,
             canonical_path: stored_path,
@@ -1429,16 +1503,8 @@ impl FindingsRepository {
             .optional()
             .map_err(persistence_error)?
             .ok_or_else(CommandError::not_found)?;
-        let last_completed_run_id = connection
-            .query_row(
-                r#"SELECT id FROM scan_runs
-                   WHERE project_id = ?1 AND status = 'completed'
-                   ORDER BY completed_at DESC, id DESC LIMIT 1"#,
-                [project_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(persistence_error)?;
+        let last_completed_run_id =
+            latest_completed_run_id_from_connection(&connection, project_id)?;
         Ok(ProjectContext {
             project_id: project_id.to_owned(),
             canonical_path: stored.0,
@@ -1852,6 +1918,7 @@ impl FindingsRepository {
             .map_err(persistence_error)
     }
 
+    #[cfg(test)]
     pub fn latest_completed_run(
         &self,
         project_id: &str,
@@ -1919,17 +1986,6 @@ impl FindingsRepository {
         .ok_or_else(CommandError::not_found)
     }
 
-    /// Returns one authoritative newest completed observation per stable
-    /// identity for policy reconciliation on project load.
-    pub fn latest_project_observations(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<Finding>, CommandError> {
-        let connection = self.connection.lock().map_err(persistence_error)?;
-        latest_project_observations_from_connection(&connection, project_id)
-            .map(|(observations, _)| observations)
-    }
-
     /// Enriches a bounded finding slice from one project-level review query.
     /// This is the service boundary for unsaved observations, which do not yet
     /// have durable rows from which `load_run` could build their projection.
@@ -1967,15 +2023,6 @@ impl FindingsRepository {
     ) -> Result<Vec<ReviewRecord>, CommandError> {
         let connection = self.connection.lock().map_err(persistence_error)?;
         current_project_policy_reviews_from_connection(&connection, project_id)
-    }
-
-    #[cfg(test)]
-    fn latest_project_observations_with_work(
-        &self,
-        project_id: &str,
-    ) -> Result<(Vec<Finding>, ProjectObservationWork), CommandError> {
-        let connection = self.connection.lock().map_err(persistence_error)?;
-        latest_project_observations_from_connection(&connection, project_id)
     }
 
     /// Test-only Local event injection for projection/history fixtures. Policy
@@ -2092,31 +2139,38 @@ impl FindingsRepository {
         let connection = self.connection.lock().map_err(persistence_error)?;
         let projects = {
             let mut statement = connection
-                .prepare(
-                    r#"SELECT id, canonical_path, display_name, last_opened_at
-                       FROM projects ORDER BY last_opened_at DESC, id LIMIT ?1 OFFSET ?2"#,
-                )
+                .prepare("SELECT id, canonical_path, display_name, last_opened_at FROM projects")
                 .map_err(persistence_error)?;
             let rows = statement
-                .query_map(
-                    [
-                        limit.min(i64::MAX as usize) as i64,
-                        offset.min(i64::MAX as usize) as i64,
-                    ],
-                    |row| {
-                        Ok(StoredProject {
-                            id: row.get(0)?,
-                            canonical_path: row.get(1)?,
-                            display_name: row.get(2)?,
-                            last_opened_at: row.get(3)?,
-                        })
-                    },
-                )
+                .query_map([], |row| {
+                    Ok(StoredProject {
+                        id: row.get(0)?,
+                        canonical_path: row.get(1)?,
+                        display_name: row.get(2)?,
+                        last_opened_at: row.get(3)?,
+                    })
+                })
                 .map_err(persistence_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(persistence_error)?;
             rows
         };
+        // Newest first by instant: a stored RFC3339 value may carry an
+        // offset or a shorter fraction, and neither sorts as text. The id
+        // breaks exact ties, so pages are stable.
+        let mut projects = projects
+            .into_iter()
+            .map(|project| Ok((parse_utc_timestamp(&project.last_opened_at)?, project)))
+            .collect::<Result<Vec<_>, CommandError>>()?;
+        projects.sort_by(|(left_at, left), (right_at, right)| {
+            right_at.cmp(left_at).then_with(|| left.id.cmp(&right.id))
+        });
+        let projects = projects
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, project)| project)
+            .collect::<Vec<_>>();
 
         projects
             .into_iter()
@@ -2378,6 +2432,7 @@ impl FindingsRepository {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn apply_retention(
         &self,
         now: DateTime<Utc>,
@@ -2845,10 +2900,9 @@ fn require_owner_only(metadata: &std::fs::Metadata) -> Result<(), CommandError> 
 pub(in crate::findings) fn is_open_finding(finding: &Finding) -> bool {
     match finding.review.as_ref().map(|review| review.state) {
         Some(ReviewState::Confirmed) => true,
-        None | Some(ReviewState::Candidate) => matches!(
-            finding.scope,
-            Some(FindingScope::Production | FindingScope::Infrastructure | FindingScope::Unknown)
-        ),
+        None | Some(ReviewState::Candidate) => {
+            finding.scope.is_some_and(FindingScope::is_reportable)
+        }
         Some(ReviewState::FalsePositive | ReviewState::AcceptedRisk | ReviewState::Suppressed) => {
             false
         }
@@ -3072,21 +3126,58 @@ fn latest_completed_run_from_connection(
     connection: &Connection,
     project_id: &str,
 ) -> Result<Option<ScanRunDetail>, CommandError> {
-    let run_id = connection
-        .query_row(
-            r#"SELECT id FROM scan_runs
-               WHERE project_id = ?1 AND status = 'completed'
-               ORDER BY completed_at DESC, id DESC LIMIT 1"#,
-            [project_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(persistence_error)?;
+    let run_id = latest_completed_run_id_from_connection(connection, project_id)?;
     run_id
         .as_deref()
         .map(|run_id| load_run_from_connection(connection, run_id))
         .transpose()
         .map(Option::flatten)
+}
+
+/// The project's newest completed run, chosen by instant rather than by
+/// timestamp text: a stored RFC3339 value may carry an offset or a shorter
+/// fraction, and neither sorts chronologically as text. The run id breaks
+/// exact ties.
+fn latest_completed_run_id_from_connection(
+    connection: &Connection,
+    project_id: &str,
+) -> Result<Option<String>, CommandError> {
+    let candidates = {
+        let mut statement = connection
+            .prepare(
+                "SELECT id, completed_at FROM scan_runs
+                 WHERE project_id = ?1 AND status = 'completed'",
+            )
+            .map_err(persistence_error)?;
+        let rows = statement
+            .query_map([project_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(persistence_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(persistence_error)?;
+        rows
+    };
+    let mut newest = None::<(DateTime<Utc>, String)>;
+    for (run_id, completed_at) in candidates {
+        // A completed run whose timestamp is missing or unreadable is not a
+        // candidate for "newest": these are read/ordering helpers, and the
+        // write-time validation happens in `complete_run` before a baseline
+        // is chosen.
+        let Some(completed_at) = completed_at.as_deref() else {
+            continue;
+        };
+        let Ok(completed_at) = parse_utc_timestamp(completed_at) else {
+            continue;
+        };
+        let replace = newest.as_ref().is_none_or(|(newest_at, newest_run)| {
+            completed_at > *newest_at || (completed_at == *newest_at && run_id > *newest_run)
+        });
+        if replace {
+            newest = Some((completed_at, run_id));
+        }
+    }
+    Ok(newest.map(|(_, run_id)| run_id))
 }
 
 fn latest_observation_from_connection(
@@ -3119,10 +3210,16 @@ fn latest_observation_from_connection(
     };
     let mut newest = None::<(DateTime<Utc>, String)>;
     for (run_id, completed_at) in candidates {
-        let completed_at = completed_at
-            .as_deref()
-            .ok_or_else(CommandError::persistence_unavailable)
-            .and_then(parse_utc_timestamp)?;
+        // A completed run whose timestamp is missing or unreadable is not a
+        // candidate for "newest": these are read/ordering helpers, and the
+        // write-time validation happens in `complete_run` before a baseline
+        // is chosen.
+        let Some(completed_at) = completed_at.as_deref() else {
+            continue;
+        };
+        let Ok(completed_at) = parse_utc_timestamp(completed_at) else {
+            continue;
+        };
         let replace = newest.as_ref().is_none_or(|(newest_at, newest_run)| {
             completed_at > *newest_at || (completed_at == *newest_at && run_id > *newest_run)
         });
@@ -3142,17 +3239,9 @@ fn latest_observation_from_connection(
     Ok(Some(observation))
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ProjectObservationWork {
-    queries: usize,
-    rows_visited: usize,
-    payloads_deserialized: usize,
-}
-
 struct RawProjectObservation {
     id: String,
     run_id: String,
-    completed_at: DateTime<Utc>,
     fingerprint_version: u16,
     fingerprint: String,
     category: String,
@@ -3160,94 +3249,6 @@ struct RawProjectObservation {
     payload: String,
     scope: String,
     scope_reason: String,
-}
-
-fn latest_project_observations_from_connection(
-    connection: &Connection,
-    project_id: &str,
-) -> Result<(Vec<Finding>, ProjectObservationWork), CommandError> {
-    let mut work = ProjectObservationWork {
-        queries: 1,
-        ..ProjectObservationWork::default()
-    };
-    let mut winners = BTreeMap::<(u16, String), RawProjectObservation>::new();
-    {
-        let mut statement = connection
-            .prepare(
-                r#"SELECT f.id, f.run_id, r.completed_at, f.fingerprint_version, f.fingerprint,
-                          f.category, f.rule_id, f.payload_json, f.scope, f.scope_reason
-                   FROM findings f
-                   JOIN scan_runs r ON r.id = f.run_id
-                   WHERE r.project_id = ?1 AND r.status = 'completed'"#,
-            )
-            .map_err(persistence_error)?;
-        let rows = statement
-            .query_map([project_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, u16>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                ))
-            })
-            .map_err(persistence_error)?;
-        for candidate in rows {
-            work.rows_visited += 1;
-            let (
-                id,
-                run_id,
-                completed_at,
-                fingerprint_version,
-                fingerprint,
-                category,
-                rule_id,
-                payload,
-                scope,
-                scope_reason,
-            ) = candidate.map_err(persistence_error)?;
-            let completed_at = completed_at
-                .as_deref()
-                .ok_or_else(CommandError::persistence_unavailable)
-                .and_then(parse_utc_timestamp)?;
-            let identity = (fingerprint_version, fingerprint.clone());
-            let replace = winners.get(&identity).is_none_or(|current| {
-                completed_at > current.completed_at
-                    || (completed_at == current.completed_at && run_id > current.run_id)
-            });
-            if replace {
-                winners.insert(
-                    identity,
-                    RawProjectObservation {
-                        id,
-                        run_id,
-                        completed_at,
-                        fingerprint_version,
-                        fingerprint,
-                        category,
-                        rule_id,
-                        payload,
-                        scope,
-                        scope_reason,
-                    },
-                );
-            }
-        }
-    };
-
-    let observations = winners
-        .into_values()
-        .map(|observation| {
-            work.payloads_deserialized += 1;
-            finding_from_raw_project_observation(observation)
-        })
-        .collect::<Result<Vec<_>, CommandError>>()?;
-    Ok((observations, work))
 }
 
 fn finding_from_raw_project_observation(

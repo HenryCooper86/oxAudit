@@ -326,6 +326,15 @@ fn final_segment(path: &str) -> &str {
     path.rsplit(['.', ':']).next().unwrap_or(path).trim()
 }
 
+/// Whether a member access reads the process environment: `process.env.X`,
+/// `os.environ.X`, or the environment map itself (`os.environ` as a
+/// receiver).
+fn is_environment_read(node: Node<'_>, source: &str) -> bool {
+    matches!(final_segment(text(node, source)), "env" | "environ")
+        || member_object(node)
+            .is_some_and(|object| matches!(final_segment(text(object, source)), "env" | "environ"))
+}
+
 /// Does this name follow the universal convention for a compile-time constant?
 ///
 /// Deliberately strict: at least two characters, and nothing but uppercase,
@@ -764,6 +773,17 @@ fn classify_with_depth(
             {
                 return tainted;
             }
+        }
+        // `process.env.TARGET`, `os.environ.TARGET`. An environment read is an
+        // inbound source whatever it is called, and its name usually follows
+        // the SCREAMING_SNAKE_CASE convention below — which read a value set
+        // by whoever launched the program as a compile-time constant, and
+        // cleared `fetch(process.env.TARGET_URL)` and
+        // `child_process.exec(process.env.CMD)`.
+        if is_environment_read(node, source) {
+            return Taint::Tainted {
+                origin: Origin::External,
+            };
         }
         // `java.sql.Statement.RETURN_GENERATED_KEYS`, `StandardCharsets.UTF_8`.
         //

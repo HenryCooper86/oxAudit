@@ -21,7 +21,6 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn registry_wait<F: std::future::Future>(
@@ -147,14 +146,52 @@ fn api_name(reference: &RegistryRef) -> String {
     }
 }
 
-/// localhost registries speak plain HTTP; everything else is HTTPS.
+/// Only a registry on this machine speaks plain HTTP; everything else is
+/// HTTPS, credentials included.
 fn scheme_for(registry: &str) -> &'static str {
-    let host = registry.split(':').next().unwrap_or(registry);
-    if host == "localhost" || host.starts_with("127.") {
+    // `[::1]:5000` keeps its brackets; a bare `host:port` loses its port.
+    let host = match registry.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => registry,
+    };
+    let loopback = match host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        Some(address) => address == "::1",
+        None => host == "localhost" || is_ipv4_loopback(host),
+    };
+    if loopback {
         "http"
     } else {
         "https"
     }
+}
+
+/// A dotted-quad address in `127.0.0.0/8`, and nothing that merely starts
+/// like one: `127.registry.example` is an ordinary hostname, and plain HTTP
+/// to it would hand a stranger the docker config's Basic credentials.
+fn is_ipv4_loopback(host: &str) -> bool {
+    let mut octets = host.split('.');
+    if octets.next() != Some("127") {
+        return false;
+    }
+    let mut count = 1;
+    for octet in octets.by_ref() {
+        if octet.is_empty()
+            || octet.len() > 3
+            || !octet.bytes().all(|byte| byte.is_ascii_digit())
+            || octet.parse::<u8>().is_err()
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
 }
 
 /// What `docker login` recorded for a registry, from the docker config —
@@ -224,21 +261,6 @@ pub fn load_docker_config_auth(registry: &str) -> DockerConfigAuth {
         };
     }
     DockerConfigAuth::default()
-}
-
-/// One downloaded layer: the name its members should carry
-/// (`layer-0000.tar.gz`) and its bytes.
-pub struct Layer {
-    pub name: String,
-    pub bytes: Vec<u8>,
-}
-
-/// A pulled image, ready for the native scanner.
-pub struct ImageLayers {
-    /// Human-facing identity, used as the finding-path prefix.
-    pub display: String,
-    pub digest: String,
-    pub layers: Vec<Layer>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -443,10 +465,12 @@ impl<'a> RegistryClient<'a> {
         if !response.status().is_success() {
             return Err(format!("registry answered {} for {url}", response.status()));
         }
-        let digest = response
+        let advertised = response
             .headers()
             .get("Docker-Content-Digest")
             .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|digest| !digest.is_empty())
             .map(String::from);
         let bytes = self
             .read_capped(response, MAX_MANIFEST_BYTES, "manifest")
@@ -455,7 +479,18 @@ impl<'a> RegistryClient<'a> {
         if let Some(expected) = reference.strip_prefix("sha256:") {
             verify_digest(&format!("sha256:{expected}"), &bytes)?;
         }
-        let digest = digest.unwrap_or_else(|| format!("sha256:{}", sha256_hex(&bytes)));
+        // From here on the image is identified by the digest of the bytes
+        // received, never by the header alone: a tag asks for whatever the
+        // registry serves, and what it says it served has to agree with what
+        // it did serve. A mismatch means nothing downstream can be trusted.
+        let digest = format!("sha256:{}", sha256_hex(&bytes));
+        if let Some(advertised) = advertised {
+            if !advertised.eq_ignore_ascii_case(&digest) {
+                return Err(format!(
+                    "manifest digest mismatch for {url}: registry advertised {advertised}, served bytes hash to {digest}"
+                ));
+            }
+        }
         Ok(Manifest { bytes, digest })
     }
 }
@@ -504,36 +539,6 @@ fn layer_suffix(media_type: &str) -> Option<&'static str> {
         | "application/vnd.docker.image.rootfs.diff.tar" => Some(".tar"),
         _ => None,
     }
-}
-
-/// Fetch the manifest (following an index to this host's platform) and every
-/// layer, digest-verified, under the size and count budgets.
-pub async fn fetch_image_layers<F>(
-    http: &reqwest::Client,
-    reference: &RegistryRef,
-    on_progress: F,
-) -> Result<ImageLayers, String>
-where
-    F: FnMut(String),
-{
-    let image = fetch_image_layer_files(http, reference, &NEVER_CANCEL, on_progress).await?;
-    let layers = image
-        .layers
-        .iter()
-        .map(|(name, path)| {
-            std::fs::read(path)
-                .map(|bytes| Layer {
-                    name: name.clone(),
-                    bytes,
-                })
-                .map_err(|error| format!("cannot read verified layer: {error}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ImageLayers {
-        display: image.display,
-        digest: image.digest,
-        layers,
-    })
 }
 
 pub async fn fetch_image_layer_files<F: FnMut(String)>(
@@ -814,6 +819,101 @@ mod tests {
     }
 
     #[test]
+    fn only_an_exact_loopback_registry_gets_plain_http() {
+        // `127.registry.example` starts like a loopback address but is an
+        // ordinary hostname; plain HTTP there would hand it the docker
+        // config's Basic credentials.
+        assert_eq!(scheme_for("127.registry.example"), "https");
+        assert_eq!(scheme_for("localhost.registry.example"), "https");
+        assert_eq!(scheme_for("127.0.0.1.registry.example"), "https");
+        assert_eq!(scheme_for("1270.0.0.1:5000"), "https");
+        assert_eq!(scheme_for("127.999.0.1:5000"), "https");
+        assert_eq!(scheme_for("127.1:5000"), "https");
+
+        assert_eq!(scheme_for("localhost:5000"), "http");
+        assert_eq!(scheme_for("localhost"), "http");
+        assert_eq!(scheme_for("127.0.0.1:5000"), "http");
+        assert_eq!(scheme_for("127.255.255.254:5000"), "http");
+        assert_eq!(scheme_for("[::1]:5000"), "http");
+        assert_eq!(scheme_for("[::1]"), "http");
+        assert_eq!(scheme_for("[::ffff:127.0.0.1]:5000"), "https");
+        assert_eq!(scheme_for("registry.example.com"), "https");
+        // The scheme is decided from the registry a reference was parsed into.
+        let reference = parse_ref("127.registry.example/app").unwrap();
+        assert_eq!(scheme_for(&reference.registry), "https");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_whose_advertised_digest_disagrees_with_its_bytes_fails_the_pull() {
+        let mut replies = vec![
+            ("/v2/".into(), RegistryReply::Body(Vec::new())),
+            (
+                "/v2/app/manifests/latest".into(),
+                RegistryReply::Advertised(
+                    local_manifest(&[3]),
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                        .into(),
+                ),
+            ),
+        ];
+        // The layer is on offer too, so a pull that trusted the header would
+        // run all the way to a result.
+        replies.push((
+            format!("/v2/app/blobs/{ABC_DIGEST}"),
+            RegistryReply::Chunked(b"abc".to_vec()),
+        ));
+        let server = local_registry(replies).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = fetch_image_files_bounded(
+            &http,
+            &server.reference,
+            &AtomicBool::new(false),
+            4,
+            64,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("a manifest that does not hash to its advertised digest must not be scanned");
+        assert!(error.contains("manifest digest mismatch"), "{error}");
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            2,
+            "no layer may be requested on the strength of an unverified manifest"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_image_is_identified_by_the_digest_of_the_manifest_bytes_it_received() {
+        let digest = format!("sha256:{}", sha256_hex(&local_manifest(&[3])));
+        let mut replies = vec![
+            ("/v2/".into(), RegistryReply::Body(Vec::new())),
+            (
+                "/v2/app/manifests/latest".into(),
+                RegistryReply::Advertised(local_manifest(&[3]), digest.clone()),
+            ),
+        ];
+        replies.push((
+            format!("/v2/app/blobs/{ABC_DIGEST}"),
+            RegistryReply::Chunked(b"abc".to_vec()),
+        ));
+        let server = local_registry(replies).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let image = fetch_image_files_bounded(
+            &http,
+            &server.reference,
+            &AtomicBool::new(false),
+            4,
+            64,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(image.digest, digest);
+        assert!(image.display.ends_with(&format!("@{}", &digest[7..19])));
+    }
+
+    #[test]
     fn bearer_challenges_parse_with_and_without_service() {
         let (realm, service) =
             parse_bearer_challenge("Bearer realm=\"https://auth.example/token\",service=\"reg\"")
@@ -910,6 +1010,8 @@ mod tests {
 
     enum RegistryReply {
         Body(Vec<u8>),
+        /// A body served under a `Docker-Content-Digest` of the caller's choosing.
+        Advertised(Vec<u8>, String),
         Chunked(Vec<u8>),
         StallHeaders(std::sync::Arc<tokio::sync::Notify>),
         StallBody(std::sync::Arc<tokio::sync::Notify>),
@@ -955,6 +1057,14 @@ mod tests {
                     RegistryReply::Body(body) => {
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(header.as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                    }
+                    RegistryReply::Advertised(body, digest) => {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
                         stream.write_all(header.as_bytes()).await.unwrap();

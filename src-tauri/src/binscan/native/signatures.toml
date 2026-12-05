@@ -24,6 +24,12 @@
 #  3. If a library has no version string at all — zstd, sqlite3, pcre2, lzma —
 #     do not invent a weak pattern for it. The ELF package note picks those up
 #     exactly, and a guess here would be worse than the silence.
+#  4. Never put an exported symbol name in `contains`. The dynamic linker
+#     writes the name into every object that *imports* the symbol too, so
+#     Homebrew's libcurl carries 46 nghttp2 names and libgnutls 281 nettle
+#     ones. Such names belong in `symbols`, where they count only beside a
+#     `contains` string, a filename match, or a byte pattern that read a
+#     version — something that puts the library's own code in the file.
 
 # --- TLS and crypto ---------------------------------------------------------
 
@@ -307,17 +313,22 @@ version_patterns = [
 # ICU, re-derived from Debian's libicu 76.1 and 78.3: the banner this entry
 # used to anchor on ('%s v2.1  ICU 76.1') exists in no modern library —
 # measured across every libicu*.so in both packages. What every build does
-# carry is the versioned C++ symbol namespace, `_ZN6icu_78…` (identity), and
-# libicuuc alone embeds U_ICU_VERSION as the only bare `major.minor` string
-# in its string table. libicui18n's bare dotted strings are ln(2)/log10(e)
+# carry is the versioned C++ symbol namespace, `_ZN6icu_78…`, and libicuuc
+# alone embeds U_ICU_VERSION as the only bare `major.minor` string in its
+# string table. libicui18n's bare dotted strings are ln(2)/log10(e)
 # constants with one-digit majors, which the two-digit-major pattern
 # excludes — so libicui18n identifies without a version. The bare-digits
 # version line is deliberately NOT allowed to imply identity (rule 2).
+#
+# The symbol namespace is a `symbols` lead, not identity (rule 4): a C++
+# program that uses ICU carries the same mangled names as imports. Identity
+# is the filename, so a build renamed away from libicuuc/libicui18n is not
+# recognised — the deliberate trade for not reporting every ICU user as ICU.
 [[signature]]
 vendor = "unicode"
 product = "international_components_for_unicode"
 filename_patterns = ['^libicuuc\.so', '^libicui18n\.so']
-contains = ['icu_[0-9]{2}']
+symbols = ['icu_[0-9]{2}']
 version_patterns = ['(?m)^([0-9]{2}\.[0-9]+)$']
 version_implies_identity = false
 
@@ -661,7 +672,9 @@ aliases = ["u-boot", "u-boot-tools", "uboot"]
 vendor = "nghttp2"
 product = "nghttp2"
 filename_patterns = ['^libnghttp2\.so', '^libnghttp2\.[0-9.]*dylib']
-contains = ['nghttp2_session_', 'nghttp2_submit_']
+# Exported symbol names (rule 4): an importer carries them too, so they count
+# only beside the filename or the accessor below.
+symbols = ['nghttp2_session_', 'nghttp2_submit_']
 version_patterns = []
 aliases = ["libnghttp2-14", "nghttp2"]
 
@@ -680,7 +693,7 @@ aliases = ["libnghttp2-14", "nghttp2"]
 vendor = "c-ares"
 product = "c-ares"
 filename_patterns = ['^libcares\.so', '^libcares\.[0-9.]*dylib']
-contains = ['ares_init_options', 'ares_getaddrinfo']
+symbols = ['ares_init_options', 'ares_getaddrinfo']
 version_patterns = []
 aliases = ["libc-ares2", "c-ares", "libcares2"]
 
@@ -700,7 +713,8 @@ aliases = ["libc-ares2", "c-ares", "libcares2"]
 vendor = "arm"
 product = "mbed_tls"
 filename_patterns = ['^libmbedtls\.so', '^libmbedcrypto\.so', '^libmbedx509\.so']
-contains = ['mbedtls_ssl_', 'mbedtls_x509_', 'MBEDTLS_ERR_']
+contains = ['MBEDTLS_ERR_']
+symbols = ['mbedtls_ssl_', 'mbedtls_x509_']
 version_patterns = []
 aliases = ["libmbedtls21", "libmbedcrypto16", "libmbedx509-7", "mbedtls", "mbed_tls", "polarssl"]
 
@@ -719,7 +733,8 @@ aliases = ["libmbedtls21", "libmbedcrypto16", "libmbedx509-7", "mbedtls", "mbed_
 vendor = "eclipse"
 product = "mosquitto"
 filename_patterns = ['^libmosquitto\.so', '^mosquitto$']
-contains = ['mosquitto_lib_version', 'mosquitto is an MQTT']
+contains = ['mosquitto is an MQTT']
+symbols = ['mosquitto_lib_version']
 version_patterns = []
 aliases = ["libmosquitto1", "mosquitto"]
 
@@ -740,7 +755,7 @@ aliases = ["libmosquitto1", "mosquitto"]
 vendor = "nettle_project"
 product = "nettle"
 filename_patterns = ['^libnettle\.so', '^libhogweed\.so']
-contains = ['nettle_get_secp_', 'nettle_pbkdf2', 'nettle_version_major']
+symbols = ['nettle_get_secp_', 'nettle_pbkdf2', 'nettle_version_major']
 version_patterns = []
 aliases = ["libnettle8", "libnettle8t64", "nettle"]
 
@@ -761,7 +776,8 @@ aliases = ["libnettle8", "libnettle8t64", "nettle"]
 vendor = "gnu"
 product = "libmicrohttpd"
 filename_patterns = ['^libmicrohttpd\.so']
-contains = ['MHD-worker', 'MHD_start_daemon', 'MHD_get_version']
+contains = ['MHD-worker']
+symbols = ['MHD_start_daemon', 'MHD_get_version']
 version_patterns = ['\n([0-9]+\.[0-9]+\.[0-9]+)\n@LIBMICROHTTPD']
 version_implies_identity = false
 aliases = ["libmicrohttpd12", "libmicrohttpd12t64", "libmicrohttpd"]
@@ -963,7 +979,8 @@ aliases = ["libcap2", "libcap-ng0", "libcap"]
 vendor = "libevent_project"
 product = "libevent"
 filename_patterns = ['^libevent[_.-][0-9]', '^libevent\.so', '^libevent-[0-9]']
-contains = ['[0-9]+\.[0-9]+\.[0-9]+-stable', 'event_config_new']
+contains = ['[0-9]+\.[0-9]+\.[0-9]+-stable']
+symbols = ['event_config_new']
 version_patterns = ['([0-9]+\.[0-9]+\.[0-9]+)-stable']
 aliases = ["libevent-2.1-7", "libevent-2.1-7t64", "libevent", "libevent-core-2.1-7"]
 
@@ -1057,7 +1074,8 @@ aliases = ["libnftnl11", "libnftnl"]
 vendor = "json-c"
 product = "json-c"
 filename_patterns = ['^libjson-c\.so', '^libjson-c\.[0-9.]*dylib']
-contains = ['json-c aborts with error: %s', 'json_c_set_serialization_double_format']
+contains = ['json-c aborts with error: %s']
+symbols = ['json_c_set_serialization_double_format']
 version_patterns = []
 aliases = ["libjson-c5", "libjson-c4", "json-c"]
 

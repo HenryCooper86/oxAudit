@@ -43,6 +43,12 @@ use crate::findings::repository::FindingsRepository;
 use crate::findings::service::{FindingsService, ScanEventSink};
 use crate::models::{Dependency, ScanOptions};
 
+#[cfg(test)]
+thread_local! {
+    /// One-shot fault for exercising the real `run_scan` persistence path.
+    static FAIL_NEXT_SCAN_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FINDINGS: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -951,7 +957,7 @@ pub fn run() -> i32 {
         Command::Vex { command } => run_vex(command),
         Command::Languages => run_languages(),
         Command::Hook { command } => staged::run_hook(command),
-        Command::ExternalBenchmark(args) => run_external_benchmark(args),
+        Command::ExternalBenchmark(args) => run_external_benchmark(args, cli.quiet),
         Command::Monitor(args) => run_monitor(args, cli.quiet),
         Command::Compliance { command } => compliance::run_compliance(command, cli.quiet),
         Command::Sca(args) => sca::run_sca(args, cli.quiet),
@@ -1460,6 +1466,10 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
             .map_err(|error| failure(format!("could not prepare storage: {error}")))?,
     };
     let service = FindingsService::new(repository);
+    #[cfg(test)]
+    if FAIL_NEXT_SCAN_SAVE.with(|flag| flag.replace(false)) {
+        service.fail_next_completions_for_test(1);
+    }
 
     let mut options = ScanOptions {
         path: path.to_string_lossy().into_owned(),
@@ -1500,10 +1510,7 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
     // that cannot be applied fails loudly (exit 3) rather than letting a
     // pipeline report clean with rules silently missing.
     let mut compiled_packs = Vec::new();
-    for pack_path in &merged.rule_pack_files {
-        let pack_path = pack_path
-            .canonicalize()
-            .map_err(|error| usage(format!("cannot resolve the rule pack: {error}")))?;
+    for pack_path in canonical_rule_pack_files(&merged.rule_pack_files)? {
         let (compiled, _) = crate::rulepack_store::compile_pack_file(&pack_path).map_err(usage)?;
         options
             .extra_rule_pack_files
@@ -1561,6 +1568,9 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
                 failure(format!("scan failed: {error}"))
             }
         })?;
+    let persistence_exit = report_scan_persistence(&detail, args.db.as_deref(), quiet, |line| {
+        eprintln!("{line}");
+    });
 
     let summary = &detail.summary;
     if !quiet {
@@ -1570,20 +1580,50 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
         );
     }
 
+    let comparison = previous.as_ref().map(|previous| {
+        let comparison = baseline::compare(previous, &detail.findings);
+        if !quiet {
+            eprintln!(
+                "Against {}: {}",
+                args.baseline.as_ref().unwrap().display(),
+                baseline::describe(&comparison)
+            );
+        }
+        comparison
+    });
+
     let rendered = match args.format {
         OutputFormat::Text => render_findings_text(&detail),
         OutputFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&serde_json::json!({
             "summary": summary,
             "findings": detail.findings,
+            "persistence": &detail.persistence,
         }))
         .map_err(|error| failure(error.to_string()))?,
         OutputFormat::Junit => {
             let threshold = fail_on.threshold();
+            let new_threshold = merged.fail_on_new.threshold();
+            let introduced = comparison
+                .as_ref()
+                .map(|comparison| {
+                    comparison
+                        .introduced
+                        .iter()
+                        .map(|finding| (finding.fingerprint_version, finding.fingerprint.as_str()))
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+                .unwrap_or_default();
             ci::junit(
                 "oxaudit scan",
                 &ci::source_cases(&detail.findings, &ci::workspace_prefix(path), |finding| {
+                    let rank = severity_rank(&finding.severity);
+                    let introduced = introduced
+                        .contains(&(finding.fingerprint_version, finding.fingerprint.as_str()));
                     gates_the_build(finding)
-                        && threshold.is_some_and(|rank| severity_rank(&finding.severity) >= rank)
+                        && (threshold.is_some_and(|rank_threshold| rank >= rank_threshold)
+                            || (introduced
+                                && new_threshold
+                                    .is_some_and(|rank_threshold| rank >= rank_threshold)))
                 }),
             )
         }
@@ -1623,24 +1663,6 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
     }
     write_step_summary(&step_summary, quiet);
 
-    if let Some(db_path) = &args.db {
-        if !quiet {
-            eprintln!("Run {} saved to {}", detail.run_id, db_path.display());
-        }
-    }
-
-    let comparison = previous.as_ref().map(|previous| {
-        let comparison = baseline::compare(previous, &detail.findings);
-        if !quiet {
-            eprintln!(
-                "Against {}: {}",
-                args.baseline.as_ref().unwrap().display(),
-                baseline::describe(&comparison)
-            );
-        }
-        comparison
-    });
-
     let gated = gate(
         detail
             .findings
@@ -1664,10 +1686,51 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
         None => EXIT_OK,
     };
 
-    // Either gate failing fails the run. They answer different questions —
-    // "is this codebase clean?" and "did this change make it worse?" — and a
-    // pipeline may reasonably ask both.
-    Ok(if gated == EXIT_OK { gated_new } else { gated })
+    let findings_exit = if gated == EXIT_OK { gated_new } else { gated };
+    Ok(scan_exit_code(findings_exit, persistence_exit))
+}
+
+fn scan_exit_code(findings_exit: i32, persistence_exit: i32) -> i32 {
+    if findings_exit == EXIT_OK {
+        persistence_exit
+    } else {
+        findings_exit
+    }
+}
+
+/// Report durability as soon as the scan returns, before report rendering or
+/// output can fail. The report is still written; an unsaved run exits 3 unless
+/// a findings gate supplies the more specific exit 1.
+fn report_scan_persistence(
+    detail: &crate::findings::domain::ScanRunDetail,
+    db_path: Option<&Path>,
+    quiet: bool,
+    mut note: impl FnMut(String),
+) -> i32 {
+    use crate::findings::domain::RunPersistence;
+
+    if let Some(warning) = &detail.maintenance_warning {
+        note(format!("warning: {warning}"));
+    }
+    match &detail.persistence {
+        RunPersistence::Saved => {
+            if let Some(db_path) = db_path.filter(|_| !quiet) {
+                note(format!(
+                    "Run {} saved to {}",
+                    detail.run_id,
+                    db_path.display()
+                ));
+            }
+            EXIT_OK
+        }
+        RunPersistence::NotSaved { retry_token } => {
+            note(format!(
+                "Run {} completed but its results were not saved (retry token: {retry_token})",
+                detail.run_id
+            ));
+            EXIT_FAILURE
+        }
+    }
 }
 
 // ------------------------------------------------------------------ history
@@ -1695,12 +1758,10 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
         None => FindingsRepository::open_in_memory().map_err(|error| failure(error.to_string()))?,
     };
     let service = FindingsService::new(repository);
-    let http = build_http_client()?;
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let events = StderrEvents { quiet };
     let outcome = block_on(crate::commands::history::scan_history_workflow(
         service.repository(),
-        &http,
         args.path.to_string_lossy().into_owned(),
         args.validate_secrets,
         &cancel,
@@ -2176,6 +2237,15 @@ fn run_image(args: &ImageArgs, quiet: bool) -> CliResult {
             eprintln!("Run {} saved to {}", outcome.run_id, path.display());
         }
     }
+    // An image run that could not examine everything is not complete, and a
+    // partial inventory/advisory-coverage result must not read as a green CI
+    // exit regardless of what it did or did not find.
+    if outcome.state != oxaudit_domain::RunState::Completed {
+        return Err(failure(format!(
+            "Image run {} ended {:?}; output contains partial evidence",
+            outcome.run_id, outcome.state
+        )));
+    }
     Ok(gate(
         outcome
             .result
@@ -2370,14 +2440,55 @@ fn run_runs(args: &RunsArgs) -> CliResult {
 // ------------------------------------------------------------------ monitor
 
 fn run_monitor(args: &MonitorArgs, quiet: bool) -> CliResult {
+    if !matches!(args.format, OutputFormat::Text | OutputFormat::Json) {
+        return Err(usage(format!(
+            "monitor supports --format text or json, not {:?}",
+            args.format
+        )));
+    }
+    if let Some(output) = &args.output {
+        if output.is_dir() {
+            return Err(usage(format!(
+                "--output {} is a directory",
+                output.display()
+            )));
+        }
+        if output
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())
+        {
+            return Err(usage(format!(
+                "the directory for --output {} does not exist",
+                output.display()
+            )));
+        }
+    }
+    let fail_on = args.fail_on.unwrap_or(FailOn::None);
     let repository = open_repository(&args.db)?;
     let selected = crate::monitor::select_runs(&repository, &args.runs).map_err(usage)?;
+    if args.update {
+        if let Some(parent) = args
+            .advisory_db
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            crate::private_storage::ensure_private_dir(parent)
+                .map_err(|error| failure(error.to_string()))?;
+        }
+    }
+    let mut advisory_db =
+        crate::advisories::store::AdvisoryDb::open(&args.advisory_db).map_err(|error| {
+            failure(format!(
+                "cannot open {}: {error}",
+                args.advisory_db.display()
+            ))
+        })?;
     if selected.is_empty() {
         println!(
             "No completed dependency runs stored in {}.",
             args.db.display()
         );
-        return Ok(EXIT_OK);
+        return Ok(EXIT_FAILURE);
     }
     let note = |line: String| {
         if !quiet {
@@ -2397,21 +2508,6 @@ fn run_monitor(args: &MonitorArgs, quiet: bool) -> CliResult {
                     .into(),
             );
         } else {
-            if let Some(parent) = args
-                .advisory_db
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                crate::private_storage::ensure_private_dir(parent)
-                    .map_err(|error| failure(error.to_string()))?;
-            }
-            let mut store =
-                crate::advisories::store::AdvisoryDb::open(&args.advisory_db).map_err(|error| {
-                    failure(format!(
-                        "cannot open {}: {error}",
-                        args.advisory_db.display()
-                    ))
-                })?;
             let http = build_http_client()?;
             let mut fetcher = match &args.source {
                 Some(base) => crate::advisories::ingest::HttpDumpFetcher::with_base(http, base),
@@ -2422,7 +2518,7 @@ fn run_monitor(args: &MonitorArgs, quiet: bool) -> CliResult {
                 ecosystems.join(", ")
             ));
             let report = block_on(crate::advisories::ingest::update(
-                &mut store,
+                &mut advisory_db,
                 &ecosystems,
                 &mut fetcher,
                 note,
@@ -2435,24 +2531,13 @@ fn run_monitor(args: &MonitorArgs, quiet: bool) -> CliResult {
         }
     }
 
-    let advisory_db =
-        crate::advisories::store::AdvisoryDb::open(&args.advisory_db).map_err(|error| {
-            failure(format!(
-                "cannot open {}: {error}",
-                args.advisory_db.display()
-            ))
-        })?;
     let outcome = crate::monitor::monitor(&advisory_db, &inventories).map_err(failure)?;
 
     let rendered = match args.format {
         OutputFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&outcome)
             .map_err(|error| failure(error.to_string()))?,
         OutputFormat::Text => render_monitor_text(&outcome, &args.advisory_db),
-        other => {
-            return Err(usage(format!(
-                "monitor supports --format text or json, not {other:?}"
-            )))
-        }
+        _ => unreachable!("monitor formats validated before opening storage"),
     };
     write_output(args.output.as_deref(), &rendered)?;
 
@@ -2481,7 +2566,7 @@ fn run_monitor(args: &MonitorArgs, quiet: bool) -> CliResult {
             .iter()
             .flat_map(|run| run.newly_matching.iter())
             .map(|advisory| severity_rank(advisory.severity.as_deref().unwrap_or(""))),
-        args.fail_on.unwrap_or(FailOn::None),
+        fail_on,
         quiet,
     ))
 }
@@ -2648,6 +2733,8 @@ fn run_languages() -> CliResult {
 }
 
 fn run_benchmark(args: &BenchmarkArgs, quiet: bool) -> CliResult {
+    validate_threshold(args.min_precision, "--min-precision", 0.0, 100.0)?;
+    validate_threshold(args.min_recall, "--min-recall", 0.0, 100.0)?;
     let suite =
         crate::quality::load_suite(&args.corpus).map_err(|error| usage(error.to_string()))?;
     let report =
@@ -2700,6 +2787,20 @@ fn run_benchmark(args: &BenchmarkArgs, quiet: bool) -> CliResult {
 
 // ------------------------------------------------------------------ helpers
 
+fn validate_threshold(
+    value: Option<f64>,
+    flag: &str,
+    minimum: f64,
+    maximum: f64,
+) -> Result<(), CliError> {
+    if value.is_some_and(|value| !value.is_finite() || !(minimum..=maximum).contains(&value)) {
+        return Err(usage(format!(
+            "{flag} must be a finite number between {minimum} and {maximum}"
+        )));
+    }
+    Ok(())
+}
+
 /// Make sure `--cache-dir` is a directory this user owns the contents of:
 /// create it owner-only when missing, and refuse a path that is not a
 /// directory. An existing directory is used as it is.
@@ -2733,6 +2834,22 @@ fn open_repository(path: &Path) -> Result<FindingsRepository, CliError> {
     // generic create_dir_all here creates an insecure parent that it rejects.
     FindingsRepository::open(path)
         .map_err(|error| failure(format!("cannot open {}: {error}", path.display())))
+}
+
+/// Resolve rule packs once each, preserving the config-then-flags order.
+/// Config paths are already canonical; flag paths may name the same file by
+/// a relative spelling or a symlink.
+fn canonical_rule_pack_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> {
+    let mut resolved = Vec::new();
+    for path in paths {
+        let path = path
+            .canonicalize()
+            .map_err(|error| usage(format!("cannot resolve the rule pack: {error}")))?;
+        if !resolved.contains(&path) {
+            resolved.push(path);
+        }
+    }
+    Ok(resolved)
 }
 
 fn render_stored_run(
@@ -3457,7 +3574,8 @@ fn percent(value: Option<f64>) -> String {
 /// The committed corpus asks "does it still do what we meant?" and is written
 /// by the same people who write the rules. This asks "is it any good?" against
 /// 2,740 cases labelled by somebody else, and the honest answer is lower.
-fn run_external_benchmark(args: &ExternalBenchmarkArgs) -> CliResult {
+fn run_external_benchmark(args: &ExternalBenchmarkArgs, quiet: bool) -> CliResult {
+    validate_threshold(args.min_score, "--min-score", -1.0, 1.0)?;
     let cases =
         crate::external::load_expectations(&args.path).map_err(|error| usage(error.to_string()))?;
     let report =
@@ -3481,9 +3599,10 @@ fn run_external_benchmark(args: &ExternalBenchmarkArgs) -> CliResult {
     if let Some(minimum) = args.min_score {
         let achieved = report.covered_totals.youden_index().unwrap_or(0.0);
         if achieved < minimum {
-            return Err(failure(format!(
-                "Youden index {achieved:.3} is below the required {minimum:.3}"
-            )));
+            if !quiet {
+                eprintln!("Failing: Youden index {achieved:.3} is below the required {minimum:.3}");
+            }
+            return Ok(EXIT_FINDINGS);
         }
     }
     Ok(EXIT_OK)
@@ -3718,6 +3837,134 @@ mod tests {
             Command::Scan(args) => args,
             _ => panic!("scan"),
         }
+    }
+
+    fn scan_detail(
+        persistence: crate::findings::domain::RunPersistence,
+    ) -> crate::findings::domain::ScanRunDetail {
+        crate::findings::domain::ScanRunDetail {
+            project_id: "project".into(),
+            run_id: "run-1".into(),
+            baseline_run_id: None,
+            status: crate::findings::domain::RunStatus::Completed,
+            persistence,
+            policy: crate::findings::domain::PolicyStatus::Missing,
+            started_at: "2026-12-05T00:00:00Z".into(),
+            completed_at: Some("2026-12-05T00:00:01Z".into()),
+            summary: serde_json::from_value(serde_json::json!({
+                "path": ".", "filesScanned": 1, "filesSkipped": 0,
+                "bytesScanned": 10, "durationMs": 1, "secretsFound": 0,
+                "vulnerabilitiesFound": 0, "totalFindings": 0,
+                "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0,
+                "rulesFired": {}
+            }))
+            .unwrap(),
+            findings: Vec::new(),
+            maintenance_warning: None,
+        }
+    }
+
+    #[test]
+    fn unsaved_scans_report_the_failure_even_when_quiet_without_overriding_findings() {
+        use crate::findings::domain::RunPersistence;
+
+        let mut detail = scan_detail(RunPersistence::NotSaved {
+            retry_token: "retry-1".into(),
+        });
+        detail.maintenance_warning = Some("retention needs attention".into());
+        let mut notes = Vec::new();
+        let exit = report_scan_persistence(&detail, Some(Path::new("runs.sqlite")), true, |line| {
+            notes.push(line)
+        });
+        assert_eq!(exit, EXIT_FAILURE);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("retention needs attention"));
+        assert!(notes[1].contains("were not saved"));
+        assert!(notes[1].contains("retry-1"));
+        assert!(!notes.iter().any(|line| line.contains(" saved to ")));
+        assert_eq!(scan_exit_code(EXIT_OK, exit), EXIT_FAILURE);
+        assert_eq!(scan_exit_code(EXIT_FINDINGS, exit), EXIT_FINDINGS);
+
+        let saved = scan_detail(RunPersistence::Saved);
+        let mut notes = Vec::new();
+        assert_eq!(
+            report_scan_persistence(&saved, Some(Path::new("runs.sqlite")), false, |line| notes
+                .push(line),),
+            EXIT_OK
+        );
+        assert_eq!(notes, ["Run run-1 saved to runs.sqlite"]);
+    }
+
+    #[test]
+    fn run_scan_writes_unsaved_findings_and_preserves_findings_gate_precedence() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".env"),
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        )
+        .unwrap();
+        let report = project.path().join("unsaved.json");
+        let args = scan_args(&[
+            project.path().to_str().unwrap(),
+            "--format",
+            "json",
+            "--output",
+            report.to_str().unwrap(),
+            "--quiet",
+        ]);
+        FAIL_NEXT_SCAN_SAVE.with(|flag| flag.set(true));
+        assert_eq!(run_scan(&args, true).unwrap(), EXIT_FAILURE);
+        let document: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert_eq!(document["persistence"]["status"], "notSaved");
+        assert!(document["persistence"]["retryToken"].is_string());
+        assert!(!document["findings"].as_array().unwrap().is_empty());
+
+        let gated_report = project.path().join("unsaved-gated.json");
+        let args = scan_args(&[
+            project.path().to_str().unwrap(),
+            "--format",
+            "json",
+            "--output",
+            gated_report.to_str().unwrap(),
+            "--fail-on",
+            "high",
+            "--quiet",
+        ]);
+        FAIL_NEXT_SCAN_SAVE.with(|flag| flag.set(true));
+        assert_eq!(run_scan(&args, true).unwrap(), EXIT_FINDINGS);
+        let document: Value =
+            serde_json::from_slice(&std::fs::read(&gated_report).unwrap()).unwrap();
+        assert_eq!(document["persistence"]["status"], "notSaved");
+        assert!(!document["findings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rule_pack_paths_are_deduplicated_only_after_canonicalization() {
+        let directory = tempfile::tempdir().unwrap();
+        let pack = directory.path().join("pack.toml");
+        std::fs::write(&pack, "pack").unwrap();
+        let mut paths = vec![pack.clone(), directory.path().join("./pack.toml")];
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("pack-link.toml");
+            std::os::unix::fs::symlink(&pack, &link).unwrap();
+            paths.push(link);
+        }
+        assert_eq!(
+            canonical_rule_pack_files(&paths).unwrap(),
+            [pack.canonicalize().unwrap()]
+        );
+    }
+
+    #[test]
+    fn non_finite_and_out_of_range_thresholds_are_usage_errors() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
+            let error = validate_threshold(Some(value), "--min-precision", 0.0, 100.0)
+                .expect_err("invalid threshold");
+            assert_eq!(error.exit_code, EXIT_USAGE);
+        }
+        assert!(validate_threshold(Some(0.0), "--min-score", -1.0, 1.0).is_ok());
+        assert!(validate_threshold(None, "--min-score", -1.0, 1.0).is_ok());
     }
 
     #[test]

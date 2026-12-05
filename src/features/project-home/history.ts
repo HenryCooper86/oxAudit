@@ -35,6 +35,9 @@ export interface HomeProject {
   updatedAt: number;
 }
 export async function loadProjectHome(): Promise<HomeProject[]> {
+  // The canonical window is bounded (list_canonical_runs caps its rows), so a
+  // project absent from it is not proof it was never scanned; the home summary
+  // reports "history not loaded" rather than "no completed scan".
   const [projects, canonical] = await Promise.all([
     api.listSourceProjects(50),
     api.listCanonicalRuns(undefined, 200),

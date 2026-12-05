@@ -217,11 +217,6 @@ impl BytePattern {
         }
         found
     }
-
-    /// The bytes a match covers, for capture extraction.
-    pub fn slice_at<'a>(&self, haystack: &'a [u8], offset: usize) -> Option<&'a [u8]> {
-        haystack.get(offset..offset + self.bytes.len())
-    }
 }
 
 /// Minimal byte search. `memchr` is not a dependency here and the loop is

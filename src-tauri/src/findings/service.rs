@@ -99,6 +99,10 @@ pub struct FindingsService {
     #[cfg(test)]
     scanner_failures: Mutex<HashSet<String>>,
     #[cfg(test)]
+    panicking_scanner_paths: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    canonical_begin_failure: AtomicBool,
+    #[cfg(test)]
     mark_incomplete_failures: AtomicUsize,
     #[cfg(test)]
     retention_maintenance_failures: AtomicUsize,
@@ -274,6 +278,10 @@ impl FindingsService {
             pending_eviction_pause: Mutex::new(None),
             #[cfg(test)]
             scanner_failures: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            panicking_scanner_paths: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            canonical_begin_failure: AtomicBool::new(false),
             #[cfg(test)]
             mark_incomplete_failures: AtomicUsize::new(0),
             #[cfg(test)]
@@ -662,6 +670,17 @@ impl FindingsService {
         };
         self.repository
             .start_run(&running, SCANNER_VERSION, &options)?;
+        // Armed before the next fallible step rather than after the canonical
+        // run exists: when that run cannot be created, the legacy row above is
+        // the only record of the attempt, and it must not stay `Running` until
+        // a restart happens to recover it.
+        #[cfg(test)]
+        self.started_run_ids.lock().unwrap().push(run_id.clone());
+        let mut run_attempt = RunAttemptGuard {
+            service: self,
+            run_id: run_id.clone(),
+            armed: true,
+        };
         let canonical_repository = CanonicalSqliteRepository::new(&self.repository);
         let canonical_events = CanonicalRunEvents::new(events);
         let coordinator =
@@ -688,18 +707,14 @@ impl FindingsService {
                         message: message.clone(),
                     }),
             );
+        if self.fail_canonical_begin_for_test() {
+            return Err(CommandError::persistence_unavailable());
+        }
         let mut managed_run = Some(
             coordinator
                 .begin(canonical_run)
                 .map_err(|_| CommandError::persistence_unavailable())?,
         );
-        #[cfg(test)]
-        self.started_run_ids.lock().unwrap().push(run_id.clone());
-        let mut run_attempt = RunAttemptGuard {
-            service: self,
-            run_id: run_id.clone(),
-            armed: true,
-        };
         let result = async {
             self.run_test_scan_seam(&canonical_path)?;
 
@@ -851,6 +866,8 @@ impl FindingsService {
                 // skipped, not abort the run and poison the collector for
                 // every file still waiting on it.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    self.panic_injected_scanner_for_test(&relative);
                     scanners::scan_file_in_project_with_packs(
                         &file.canonical_path,
                         &relative,
@@ -871,10 +888,19 @@ impl FindingsService {
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
                     Err(_) => {
+                        // The file enters the coverage manifest with no
+                        // family, like a file no scanner could evaluate: it is
+                        // one of the skipped, and a finding a baseline run
+                        // made at this path is not reported as resolved.
                         panicked_files
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push(format!("{relative}: scanner panicked; file skipped"));
+                        aggregate
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .1
+                            .push((relative, Vec::new()));
                         return;
                     }
                 };
@@ -931,14 +957,14 @@ impl FindingsService {
             if let Some(error) = limit_error {
                 return Err(error);
             }
-            for message in panicked_files
+            let panic_warnings = panicked_files
                 .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-            {
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for message in &panic_warnings {
                 managed_run
                     .as_mut()
                     .expect("managed run exists until terminal handling")
-                    .warning("source_file_panic", message);
+                    .warning("source_file_panic", message.clone());
             }
             coverage_entries.sort_by(|a, b| a.0.cmp(&b.0));
             if cancel.load(Ordering::Relaxed) {
@@ -1078,6 +1104,9 @@ impl FindingsService {
             );
             summary.coverage_warnings = coverage_warnings.to_vec();
             summary.coverage_warnings.extend(enrichment_warnings);
+            // The receipt says what the canonical run says: a file whose
+            // scanner panicked was not evaluated.
+            summary.coverage_warnings.extend(panic_warnings);
             let git_after = crate::git_context::snapshot(&canonical).ok();
             if git_before.is_some() || git_after.is_some() {
                 summary.git_context = Some(crate::git_context::GitEvidence {
@@ -1592,6 +1621,43 @@ impl FindingsService {
     #[cfg(test)]
     fn fail_next_scanner_for_test(&self, canonical_path: String) {
         self.scanner_failures.lock().unwrap().insert(canonical_path);
+    }
+
+    /// Makes the file scanner for one relative path panic on the next scan,
+    /// as a parser defect in a crafted file would.
+    #[cfg(test)]
+    fn panic_scanner_for_test(&self, relative_path: &str) {
+        self.panicking_scanner_paths
+            .lock()
+            .unwrap()
+            .insert(relative_path.to_owned());
+    }
+
+    #[cfg(test)]
+    fn panic_injected_scanner_for_test(&self, relative_path: &str) {
+        if self
+            .panicking_scanner_paths
+            .lock()
+            .unwrap()
+            .contains(relative_path)
+        {
+            panic!("injected scanner panic for {relative_path}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_canonical_begin_for_test(&self) {
+        self.canonical_begin_failure.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn fail_canonical_begin_for_test(&self) -> bool {
+        self.canonical_begin_failure.swap(false, Ordering::SeqCst)
+    }
+
+    #[cfg(not(test))]
+    fn fail_canonical_begin_for_test(&self) -> bool {
+        false
     }
 
     #[cfg(test)]

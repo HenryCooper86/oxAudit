@@ -13,8 +13,6 @@
  * ignored, so those users start with the sidebar shown.
  */
 export const NAVIGATION_HIDDEN_CACHE_KEY = "oxaudit.navigationHidden.v1";
-/** The retired icon-rail preference. Read by nothing; named so tests can prove that. */
-export const LEGACY_NAVIGATION_COLLAPSED_CACHE_KEY = "oxaudit.navigationCollapsed.v1";
 
 export function parseNavigationHidden(value: unknown): boolean | null {
   if (value === "true") return true;

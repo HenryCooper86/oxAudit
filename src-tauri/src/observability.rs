@@ -22,8 +22,8 @@ use std::sync::OnceLock;
 
 use serde::Serialize;
 
-/// Where the log file lives, once logging has started.
-static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// The directory the daily log files are written to, once logging has started.
+static LOG_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the non-blocking writer alive for the process's lifetime.
 static GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
@@ -33,13 +33,14 @@ static GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::
 /// Enough to cover a failed scan, small enough to paste into an issue.
 const TAIL_BYTES: u64 = 256 * 1024;
 
-/// Start logging to `<app_data>/logs/oxaudit.log`.
+/// Start logging to `<app_data>/logs/oxaudit.log.<date>`: the appender rolls
+/// the file over daily, so the undated name alone is never a file.
 ///
 /// Safe to call more than once; later calls do nothing. Failing to open the
 /// file is not fatal — the application runs without a log rather than refusing
 /// to start, which is the right trade for a diagnostic aid.
 pub fn init(app_data_root: &Path) {
-    if LOG_PATH.get().is_some() {
+    if LOG_DIRECTORY.get().is_some() {
         return;
     }
     let directory = app_data_root.join("logs");
@@ -68,16 +69,9 @@ pub fn init(app_data_root: &Path) {
         return;
     }
     let _ = GUARD.set(guard);
-    let _ = LOG_PATH.set(directory.join("oxaudit.log"));
+    let _ = LOG_DIRECTORY.set(directory);
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "oxAudit started");
-}
-
-/// The directory logs are written to, if logging started.
-pub fn log_directory() -> Option<PathBuf> {
-    LOG_PATH
-        .get()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
 /// What a person needs in order to reproduce a problem, and nothing else.
@@ -100,7 +94,17 @@ pub struct Diagnostics {
 /// Build a diagnostics bundle from the current process state.
 pub fn collect(ai_configured: bool, home: Option<&Path>) -> Diagnostics {
     let mut notes = Vec::new();
-    let log_path = LOG_PATH.get().cloned();
+    let log_path = match LOG_DIRECTORY.get() {
+        Some(directory) => latest_log_file(directory),
+        None => {
+            notes.push(
+                "logging is not running, so no log is included; the rest of the bundle still \
+                 applies"
+                    .to_string(),
+            );
+            None
+        }
+    };
 
     let (log_bytes, log_tail) = match &log_path {
         Some(path) => match read_tail(path, TAIL_BYTES) {
@@ -110,14 +114,15 @@ pub fn collect(ai_configured: bool, home: Option<&Path>) -> Diagnostics {
                 (0, String::new())
             }
         },
-        None => {
+        None if LOG_DIRECTORY.get().is_some() => {
             notes.push(
-                "logging is not running, so no log is included; the rest of the bundle still \
-                 applies"
+                "no log file has been written yet, so no log is included; the rest of the bundle \
+                 still applies"
                     .to_string(),
             );
             (0, String::new())
         }
+        None => (0, String::new()),
     };
 
     notes.push(
@@ -150,6 +155,21 @@ fn read_tail(path: &Path, limit: u64) -> std::io::Result<(u64, String)> {
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer)?;
     Ok((size, String::from_utf8_lossy(&buffer).into_owned()))
+}
+
+/// The log file the daily appender is currently writing: the newest
+/// `oxaudit.log.<date>` in the directory. The dates sort as text, so the
+/// last name is the latest file.
+fn latest_log_file(directory: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("oxaudit.log."))
+        })
+        .max()
 }
 
 /// Remove anything credential-shaped, plus the user's home directory.
@@ -312,6 +332,24 @@ mod tests {
             "{:?}",
             diagnostics.notes
         );
+    }
+
+    #[test]
+    fn the_bundle_reads_the_dated_file_the_appender_writes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        for (name, body) in [
+            ("oxaudit.log.2026-12-04", "yesterday\n"),
+            ("oxaudit.log.2026-12-05", "today\n"),
+            ("other.log.2026-12-06", "not the log\n"),
+        ] {
+            std::fs::write(directory.path().join(name), body).expect("write");
+        }
+        assert_eq!(
+            latest_log_file(directory.path()),
+            Some(directory.path().join("oxaudit.log.2026-12-05"))
+        );
+        let empty = tempfile::tempdir().expect("temp dir");
+        assert_eq!(latest_log_file(empty.path()), None);
     }
 
     #[test]
