@@ -86,6 +86,7 @@ requests whose compressed sizes it could then compare.
 | `--web-root` | `OXAUDIT_SERVER_WEB_ROOT` | none | The built frontend (`dist/`). Without it only the API is served. |
 | `--token` | `OXAUDIT_SERVER_TOKEN` | generated | The access token every API call must present. |
 | `--allow-live-targets` | `OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1` | off | Serve template scans against live targets. Without it the server refuses them; local-path template scans work either way. |
+| `--allow-tool-paths` | `OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1` | off | Let the API change the binary-scanner settings that name programs the server runs (`binaryScannerPath`, `grypePath`, `binaryScannerRuntime`). Without it the server refuses changes to them; set them in `settings.json` in the config directory as the operator. |
 
 ## Security posture
 
@@ -106,6 +107,16 @@ requests whose compressed sizes it could then compare.
   hosts, cloud metadata, services bound to its loopback). The refusal happens
   before the request is validated or any target is parsed or contacted. The
   `/env.js` bootstrap tells the GUI whether the switch is on.
+- What the token does let a holder do, spelled out: read the local paths the
+  server process can read (scan targets, imports, reports) and write exports
+  and reports wherever the server process can write; with
+  `--allow-live-targets`, it can also make the server send traffic to targets
+  the holder names. It cannot make the server run a program of the holder's
+  choosing: binary scans run the executables the operator configured (or the
+  standard tools the server finds on PATH), and a request that changes
+  `binaryScannerPath`, `grypePath` or `binaryScannerRuntime` is refused unless
+  the server was started with `--allow-tool-paths`. To configure those without
+  the switch, edit `settings.json` in the config directory as the operator.
 
 ## Stated limits
 

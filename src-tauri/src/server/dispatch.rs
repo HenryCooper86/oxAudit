@@ -969,10 +969,22 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 request: crate::models::SaveSettingsRequest,
             }
             let a: Args = from_args(&args)?;
-            // Hold the settings lock across the durable save and the in-memory
-            // replacement so two concurrent saves cannot persist one value while
-            // leaving the other in memory.
+            // Hold the settings lock across the tool-program comparison and
+            // the durable save, so two concurrent saves cannot race the check
+            // or persist one value while leaving the other in memory.
             let mut current = ctx.app.settings.lock().unwrap();
+            // These three fields name programs the server would run at a
+            // token holder's word: binary_tool_status probes them, and a
+            // binary scan executes them. Refused unless the operator opted in
+            // at startup, before anything (credentials included) is touched; a
+            // request that leaves them as stored still saves everything else.
+            if !ctx.allow_tool_paths {
+                let incoming = ToolPrograms::of(&a.request.settings);
+                let stored = ToolPrograms::of(&current);
+                if incoming != stored {
+                    return Err(tool_paths_refusal(&incoming.changed_fields(&stored)));
+                }
+            }
             let result = crate::settings::save_secure_to_path(
                 &ctx.settings_path(),
                 ctx.app.credentials.as_ref(),
@@ -1220,6 +1232,67 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
 /// started with live targets allowed.
 pub(crate) const LIVE_TARGETS_REFUSED: &str = "This server does not run template scans against live targets: it would send traffic from the server's network position. Start oxaudit-server with --allow-live-targets (or OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1) to allow it. Local-path template scans work without it.";
 
+/// The refusal a tool-program change gets from a server that was not started
+/// with tool paths allowed.
+const TOOL_PATHS_REFUSED: &str = "This server does not let a settings request change the programs its binary scans run: binaryScannerPath, grypePath and binaryScannerRuntime each select or name a program the server would execute. Start oxaudit-server with --allow-tool-paths (or OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1) to allow changing them, or set them in the server's settings.json as the operator.";
+
+/// The structured refusal a `save_settings` request gets, naming the fields
+/// it would change. The base message already names all three fields and the
+/// switch; this appends the precise ones so the caller can revert them.
+fn tool_paths_refusal(changed: &[&str]) -> Value {
+    disabled(&format!(
+        "{TOOL_PATHS_REFUSED} This request would change: {}.",
+        changed.join(", ")
+    ))
+}
+
+/// The three settings fields that choose which programs a binary scan runs,
+/// normalized exactly as the engines read them (`binary_tool_status_engine`
+/// and `scan_context_dirs` trim the two paths, and `Runtime::parse` folds
+/// the runtime string). Compared in this form so a value that differs only
+/// in spelling — surrounding whitespace, or `"auto"` versus unset — is not
+/// refused as a different program.
+#[derive(PartialEq, Eq)]
+struct ToolPrograms {
+    cve_bin_tool: Option<String>,
+    grype: Option<String>,
+    runtime: crate::binscan::runtime::Runtime,
+}
+
+impl ToolPrograms {
+    fn of(settings: &crate::models::AppSettings) -> Self {
+        let trimmed = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            cve_bin_tool: trimmed(&settings.binary_scanner_path),
+            grype: trimmed(&settings.grype_path),
+            runtime: crate::binscan::runtime::Runtime::parse(
+                settings.binary_scanner_runtime.as_deref(),
+            ),
+        }
+    }
+
+    /// The request field names whose values differ from `stored`.
+    fn changed_fields(&self, stored: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.cve_bin_tool != stored.cve_bin_tool {
+            changed.push("binaryScannerPath");
+        }
+        if self.grype != stored.grype {
+            changed.push("grypePath");
+        }
+        if self.runtime != stored.runtime {
+            changed.push("binaryScannerRuntime");
+        }
+        changed
+    }
+}
+
 fn default_u32_limit() -> u32 {
     50
 }
@@ -1335,6 +1408,7 @@ mod tests {
             config_dir,
             web_root: None,
             allow_live_targets: false,
+            allow_tool_paths: false,
         };
         (ctx, dir)
     }
