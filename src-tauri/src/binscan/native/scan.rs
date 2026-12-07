@@ -2243,8 +2243,32 @@ fn scan_tree_database(
             strings::MAX_FILE_BYTES
         ));
     }
-    scan_os_metadata(&display, &capped.bytes, notes, distro, &mut detections);
+    // The metadata rules are written for the `/`-separated form every
+    // archive member has. A native Windows path joins the same components
+    // with `\`, and under it no rule names a database.
+    scan_os_metadata(
+        &tree_rule_path(path),
+        &capped.bytes,
+        notes,
+        distro,
+        &mut detections,
+    );
     detections
+}
+
+/// The spelling of a tree file's path the package-metadata rules match. On
+/// Windows a native path is `var\lib\dpkg\status`; elsewhere `\` is an
+/// ordinary filename character, so the native spelling is kept.
+fn tree_rule_path(path: &Path) -> String {
+    let native = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        native.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        native
+    }
 }
 
 /// Scan an image's layers bottom first, as the files a registry pull or an
@@ -4484,6 +4508,20 @@ mod tests {
             "{:?}",
             scanned.notes
         );
+    }
+
+    #[test]
+    fn a_tree_database_is_named_for_the_rules_with_forward_slashes() {
+        // `scan_dir` builds native paths. On Windows those join with `\`,
+        // which no package-metadata rule matches, so the rules must see the
+        // components joined with `/`.
+        let path = Path::new("rootfs")
+            .join("var")
+            .join("lib")
+            .join("dpkg")
+            .join("status");
+        assert_eq!(tree_rule_path(&path), "rootfs/var/lib/dpkg/status");
+        assert!(os_packages::is_dpkg_status_path(&tree_rule_path(&path)));
     }
 
     fn jar(members: &[(&str, &[u8])]) -> Vec<u8> {
