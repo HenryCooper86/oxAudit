@@ -13,6 +13,7 @@ pub struct HistoryScanResponse {
     pub findings: Vec<Finding>,
     pub blobs_scanned: usize,
     pub blobs_skipped: usize,
+    pub filtered_oversized_blob_count: usize,
     pub truncated: bool,
     pub limit_note: Option<String>,
     pub duration_ms: u64,
@@ -105,8 +106,8 @@ fn save_projection(
     payload.as_object_mut().expect("history response is an object").insert("coverage".into(), json!({
         "scope":"unique reachable blobs; no dangling objects; first enumerated path per blob",
         "maxBlobBytes":1048576, "maxTotalTextBytes":268435456, "maxBlobs":100000,
-        "maxFindings":10000, "filteredOversizedBlobCount":null,
-        "notes":"Oversized blobs are filtered by Git; their exact count is unknown. Non-UTF-8 and quoted paths are not scanned."
+        "maxFindings":10000, "filteredOversizedBlobCount":outcome.filtered_oversized_blob_count,
+        "notes":"Oversized blobs filtered by Git and C-quoted paths are counted in blobsSkipped and explained by limitNote. Non-UTF-8 blobs are skipped without implying incomplete coverage."
     }));
     repository
         .canonical_save_projection(identity, "history", 1, &payload)
@@ -188,12 +189,13 @@ pub(crate) async fn scan_history_workflow(
             observations.push(observation);
         }
         managed.as_mut().expect("history run exists").append_observations(observations).map_err(|error| error.to_string())?;
-        managed.as_mut().expect("history run exists").warning("history_scope", "Historical Git object locations do not identify current working-tree content. Oversized filtered blobs have an unknown count; dangling objects are not covered.");
+        managed.as_mut().expect("history run exists").warning("history_scope", "Historical Git object locations do not identify current working-tree content. Oversized filtered blobs and C-quoted paths are counted in coverage; dangling objects are not covered.");
         if let Some(note) = &outcome.limit_note { managed.as_mut().expect("history run exists").warning("history_coverage", note.clone()); }
         managed.as_mut().expect("history run exists").transition(RunState::Assessing, epoch_millis()).map_err(|error| error.to_string())?;
         managed.as_mut().expect("history run exists").transition(RunState::Persisting, epoch_millis()).map_err(|error| error.to_string())?;
         let state = if outcome.cancelled || cancel.load(Ordering::SeqCst) { RunState::Cancelled } else if outcome.truncated { RunState::Incomplete } else { RunState::Completed };
         let response = HistoryScanResponse { run_id: identity.to_string(), state, target: label.clone(), findings: outcome.findings, blobs_scanned: outcome.blobs_scanned, blobs_skipped: outcome.blobs_skipped,
+            filtered_oversized_blob_count: outcome.filtered_oversized_blob_count,
             truncated: outcome.truncated || state != RunState::Completed, limit_note: outcome.limit_note, duration_ms: started.elapsed().as_millis() as u64,
             validation_enabled: validate_secrets, validation, git_context: outcome.git_context, blobs: outcome.blobs, finding_blob_ids: outcome.finding_blob_ids };
         save_projection(repository, &identity, &response)?;
@@ -219,6 +221,7 @@ pub(crate) async fn scan_history_workflow(
                 findings: Vec::new(),
                 blobs_scanned: 0,
                 blobs_skipped: 0,
+                filtered_oversized_blob_count: 0,
                 truncated: true,
                 limit_note: Some(error.clone()),
                 duration_ms: started.elapsed().as_millis() as u64,

@@ -81,6 +81,11 @@ pub enum AnalysisTier {
     /// A grammar parsed the file and the match sits in code, not in a comment
     /// or a string literal.
     Syntax,
+    /// The dataflow analysis could not decide whether the value reaching the
+    /// sink is attacker-controlled — a weakness class that is only worth
+    /// reporting when it is. Reported rather than suppressed, because a false
+    /// negative in a security scanner is worse than a false positive.
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

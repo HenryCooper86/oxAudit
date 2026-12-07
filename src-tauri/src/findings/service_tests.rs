@@ -158,6 +158,55 @@ async fn source_summary_counts_only_files_with_detector_coverage() {
     assert_eq!(run.summary.files_scanned, 1);
     assert_eq!(run.summary.files_skipped, 1);
     assert_eq!(run.summary.total_findings, 0);
+    // A binary file is a normal skip, not a "not evaluated" gap: the run stays
+    // completed and gains no size-cap warning.
+    assert_eq!(run.status, RunStatus::Completed);
+    assert!(!run
+        .summary
+        .coverage_warnings
+        .iter()
+        .any(|warning| warning.contains("size cap")));
+}
+
+#[tokio::test]
+async fn an_oversized_file_is_skipped_and_marks_the_run_incomplete() {
+    let directory = tempfile::tempdir().unwrap();
+    // Over the 1 KB cap but valid text: skipped by size, not by binary check.
+    std::fs::write(directory.path().join("big.js"), "a".repeat(2048)).unwrap();
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                max_file_size_kb: 1,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.summary.files_scanned, 0);
+    assert_eq!(run.summary.files_skipped, 1);
+    assert_eq!(run.summary.total_findings, 0);
+    assert_eq!(run.status, RunStatus::Incomplete);
+    assert!(
+        run.summary
+            .coverage_warnings
+            .iter()
+            .any(|warning| warning.contains("1 KB")),
+        "{:?}",
+        run.summary.coverage_warnings
+    );
+    // The stored run keeps the incomplete verdict, not a clean one.
+    assert_eq!(
+        service.load_run(&run.run_id).unwrap().status,
+        RunStatus::Incomplete
+    );
 }
 
 #[tokio::test]

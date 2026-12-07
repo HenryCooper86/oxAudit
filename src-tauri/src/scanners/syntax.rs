@@ -492,6 +492,31 @@ pub fn compiled_grammars() -> &'static [&'static str] {
     ]
 }
 
+/// The Cargo feature that compiles this language's grammar, if the language is
+/// one oxAudit can ever parse.
+///
+/// `None` for languages that are text-only in every build (SQL, shell, YAML,
+/// ...). Those are not a coverage gap: their rules were written to fire on raw
+/// text. The distinction matters because "no grammar for this language" must
+/// warn only when a full build would have had one.
+pub fn grammar_feature(language: &str) -> Option<&'static str> {
+    match language {
+        "javascript" | "typescript" => Some("grammar-javascript"),
+        "python" => Some("grammar-python"),
+        "java" => Some("grammar-java"),
+        "rust" => Some("grammar-rust"),
+        "go" => Some("grammar-go"),
+        "php" => Some("grammar-php"),
+        "ruby" => Some("grammar-ruby"),
+        "c" => Some("grammar-c"),
+        "cpp" => Some("grammar-cpp"),
+        "csharp" => Some("grammar-csharp"),
+        "kotlin" => Some("grammar-kotlin"),
+        "swift" => Some("grammar-swift"),
+        _ => None,
+    }
+}
+
 /// Languages that get syntax filtering, for reporting a rule's confidence.
 pub fn is_supported(language: &str) -> bool {
     language_for(language).is_some()

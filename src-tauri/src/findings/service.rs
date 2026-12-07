@@ -149,6 +149,7 @@ pub struct PendingSave {
     pub coverage: CoverageManifest,
     pub policy: PolicyStatus,
     pub baseline_run_id: Option<String>,
+    status: RunStatus,
     started_at: String,
     completed_at: String,
     retry_token: String,
@@ -773,6 +774,10 @@ impl FindingsService {
                 .transition(oxaudit_domain::RunState::Detecting, epoch_millis())
                 .map_err(|_| CommandError::persistence_unavailable())?;
             let total = collection.files.len();
+            // The cap every file is read under; a file beyond it was selected
+            // for scanning and then never examined, which must not read as a
+            // clean verdict.
+            let max_bytes = options.max_file_size_kb.max(1).saturating_mul(1024);
             let _ = events.emit(
                 "scan://progress",
                 serde_json::json!({"total": total, "done": 0, "phase": "scanning"}),
@@ -812,6 +817,11 @@ impl FindingsService {
             // enforces the run limit as findings are produced, before later files run.
             let aggregate = std::sync::Mutex::new((Vec::new(), Vec::new(), None));
             let panicked_files = std::sync::Mutex::new(Vec::<String>::new());
+            // Files selected but never examined: over the size cap, or in a
+            // language this build cannot parse. Collected beside the panic
+            // list so the run can say it was incomplete rather than clean.
+            let oversized_files = std::sync::Mutex::new(Vec::<String>::new());
+            let scanner_warnings = std::sync::Mutex::new(Vec::<String>::new());
             let stopped = AtomicBool::new(false);
             // The exploitation signal needs the KEV catalog only when a
             // finding carries a CWE, and that fetch is a network round trip.
@@ -862,6 +872,18 @@ impl FindingsService {
                     .project_relative_path
                     .to_string_lossy()
                     .replace('\\', "/");
+                // A file over the cap is selected and then never read. Record
+                // it here rather than after the scanner: the scanner returns
+                // the same empty outcome for a binary file, which is a normal
+                // skip and must not be reported as not evaluated.
+                if std::fs::metadata(&file.canonical_path)
+                    .is_ok_and(|metadata| metadata.len() > max_bytes)
+                {
+                    oversized_files
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(relative.clone());
+                }
                 // The scanners parse untrusted input; a panicking file must be
                 // skipped, not abort the run and poison the collector for
                 // every file still waiting on it.
@@ -904,6 +926,12 @@ impl FindingsService {
                         return;
                     }
                 };
+                for warning in &outcome.coverage_warnings {
+                    scanner_warnings
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(warning.clone());
+                }
                 let mut aggregate = aggregate
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -966,6 +994,25 @@ impl FindingsService {
                     .expect("managed run exists until terminal handling")
                     .warning("source_file_panic", message.clone());
             }
+            let oversized_files = oversized_files
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let oversized_warning = (!oversized_files.is_empty()).then(|| {
+                format!(
+                    "{} file(s) exceeded the {} KB size cap and were not evaluated; raise \
+                     --max-file-size to include them",
+                    oversized_files.len(),
+                    options.max_file_size_kb.max(1),
+                )
+            });
+            let scanner_warnings = scanner_warnings
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Any file selected but never examined — too large, unparsable by
+            // this build, or a panicking scanner — makes the run incomplete.
+            let not_evaluated = oversized_warning.is_some()
+                || !scanner_warnings.is_empty()
+                || !panic_warnings.is_empty();
             coverage_entries.sort_by(|a, b| a.0.cmp(&b.0));
             if cancel.load(Ordering::Relaxed) {
                 return Err(CommandError::scan_cancelled());
@@ -1107,6 +1154,10 @@ impl FindingsService {
             // The receipt says what the canonical run says: a file whose
             // scanner panicked was not evaluated.
             summary.coverage_warnings.extend(panic_warnings);
+            summary.coverage_warnings.extend(scanner_warnings);
+            if let Some(warning) = &oversized_warning {
+                summary.coverage_warnings.push(warning.clone());
+            }
             let git_after = crate::git_context::snapshot(&canonical).ok();
             if git_before.is_some() || git_after.is_some() {
                 summary.git_context = Some(crate::git_context::GitEvidence {
@@ -1137,7 +1188,11 @@ impl FindingsService {
                 baseline_run_id: advisory_baseline
                     .as_ref()
                     .map(|baseline| baseline.run_id.clone()),
-                status: RunStatus::Completed,
+                status: if not_evaluated {
+                    RunStatus::Incomplete
+                } else {
+                    RunStatus::Completed
+                },
                 persistence: RunPersistence::Saved,
                 policy: loaded_policy.status().clone(),
                 started_at,
@@ -1208,6 +1263,10 @@ impl FindingsService {
             Ok(mut detail) => {
                 if let Some(mut canonical) = managed_run.take() {
                     let canonical_result = match &detail.persistence {
+                        RunPersistence::Saved if detail.status == RunStatus::Incomplete => {
+                            canonical
+                                .terminate(oxaudit_domain::RunState::Incomplete, epoch_millis())
+                        }
                         RunPersistence::Saved => canonical.complete(epoch_millis()),
                         RunPersistence::NotSaved { .. } => {
                             canonical.warning(
@@ -1259,7 +1318,12 @@ impl FindingsService {
         if let Ok(run_id) = oxaudit_domain::RunId::parse(pending.run_id.clone()) {
             if let Some(mut run) = self.repository.canonical_load_run(&run_id)? {
                 if run.state == oxaudit_domain::RunState::Persisting {
-                    run.transition(oxaudit_domain::RunState::Completed, epoch_millis())
+                    let terminal = if detail.status == RunStatus::Incomplete {
+                        oxaudit_domain::RunState::Incomplete
+                    } else {
+                        oxaudit_domain::RunState::Completed
+                    };
+                    run.transition(terminal, epoch_millis())
                         .map_err(|_| CommandError::persistence_unavailable())?;
                     self.repository.canonical_save_run(&run)?;
                 }
@@ -1401,6 +1465,7 @@ impl FindingsService {
             coverage,
             policy: detail.policy.clone(),
             baseline_run_id: detail.baseline_run_id.clone(),
+            status: detail.status,
             started_at: detail.started_at.clone(),
             completed_at,
             retry_token: retry_token.clone(),
@@ -1821,7 +1886,7 @@ impl PendingSave {
             project_id: self.project_id.clone(),
             run_id: self.run_id.clone(),
             baseline_run_id: self.baseline_run_id.clone(),
-            status: RunStatus::Completed,
+            status: self.status,
             persistence: RunPersistence::Saved,
             policy: self.policy.clone(),
             started_at: self.started_at.clone(),

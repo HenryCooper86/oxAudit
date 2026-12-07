@@ -143,11 +143,13 @@ pub struct HistoryScanOutcome {
     pub findings: Vec<Finding>,
     /// Distinct blobs whose content was scanned.
     pub blobs_scanned: usize,
-    /// Blobs skipped: non-UTF-8, non-blob objects at a path (trees), or
-    /// C-quoted non-straightforward names.
+    /// Blobs skipped: oversized, non-UTF-8, non-blob objects at a path
+    /// (trees), or C-quoted non-straightforward names.
     pub blobs_skipped: usize,
-    /// True when a budget stopped the scan early. Findings collected so far
-    /// are returned, never discarded.
+    /// Distinct blobs Git omitted because they exceed MAX_BLOB_BYTES.
+    pub filtered_oversized_blob_count: usize,
+    /// True when a budget stopped the scan early or selected blobs were not
+    /// evaluated. Findings collected so far are returned, never discarded.
     pub truncated: bool,
     pub limit_note: Option<String>,
     /// Raw credential values, present only when the caller asked for them so
@@ -362,6 +364,19 @@ fn scan_history_secrets_bounded(
 ) -> Result<(HistoryScanOutcome, HashMap<String, [u8; 32]>), String> {
     let candidates = enumerate_history_blobs(target, deadline, cancel)?;
     let mut truncated_note = candidates.truncation_note;
+    let mut coverage_notes = Vec::new();
+    if candidates.filtered_oversized_count > 0 {
+        coverage_notes.push(format!(
+            "{} blob(s) over the 1 MiB limit were not evaluated; history coverage admits blobs up to 1 MiB",
+            candidates.filtered_oversized_count
+        ));
+    }
+    if candidates.skipped_count > 0 {
+        coverage_notes.push(format!(
+            "{} blob(s) with C-quoted paths were not evaluated; straightforward UTF-8 paths are required to evaluate them",
+            candidates.skipped_count
+        ));
+    }
 
     // rev-list lists each distinct object once, but defensive dedup costs
     // nothing and guarantees the writer never feeds a duplicate.
@@ -376,7 +391,7 @@ fn scan_history_secrets_bounded(
     let mut findings: Vec<Finding> = Vec::new();
     let mut raw_secrets: Vec<crate::secrets_validation::RawSecret> = Vec::new();
     let mut blobs_scanned = 0usize;
-    let mut blobs_skipped = candidates.skipped_count;
+    let mut blobs_skipped = candidates.skipped_count + candidates.filtered_oversized_count;
     let mut total_bytes = 0u64;
     let mut cancelled = false;
     let mut blobs = Vec::new();
@@ -514,13 +529,23 @@ fn scan_history_secrets_bounded(
         }
     }
 
+    if let Some(note) = truncated_note {
+        coverage_notes.push(note);
+    }
+    let limit_note = if coverage_notes.is_empty() {
+        None
+    } else {
+        Some(coverage_notes.join("; "))
+    };
+
     Ok((
         HistoryScanOutcome {
             findings,
             blobs_scanned,
             blobs_skipped,
-            truncated: truncated_note.is_some(),
-            limit_note: truncated_note,
+            filtered_oversized_blob_count: candidates.filtered_oversized_count,
+            truncated: limit_note.is_some(),
+            limit_note,
             raw_secrets,
             cancelled,
             blobs,
@@ -534,6 +559,7 @@ fn scan_history_secrets_bounded(
 struct Enumeration {
     entries: Vec<(String, String)>,
     skipped_count: usize,
+    filtered_oversized_count: usize,
     truncation_note: Option<String>,
 }
 
@@ -541,6 +567,7 @@ struct Enumeration {
 /// object, `<oid> <path>` where a path exists. Commits and root trees print
 /// without paths and are dropped here; subtrees and blobs carry paths and are
 /// separated later by object type from the `cat-file --batch` header.
+/// `--filter-print-omitted` adds one `~<oid>` line per oversized blob.
 fn enumerate_history_blobs(
     target: &Path,
     deadline: Instant,
@@ -560,6 +587,7 @@ fn enumerate_history_blobs(
             "--all",
             "--objects",
             &filter,
+            "--filter-print-omitted",
         ],
         deadline,
         cancel,
@@ -567,8 +595,18 @@ fn enumerate_history_blobs(
 
     let mut entries = Vec::new();
     let mut skipped = 0usize;
+    let mut filtered_oversized = 0usize;
     let mut truncated = None;
     for line in String::from_utf8_lossy(&bytes).lines() {
+        // This filter omits only blobs. Git prints their omitted object IDs
+        // without paths; ignoring those lines would understate the blind spot.
+        if let Some(oid) = line.strip_prefix('~') {
+            if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(UNAVAILABLE.into());
+            }
+            filtered_oversized += 1;
+            continue;
+        }
         let Some((oid, path)) = line.split_once(' ') else {
             continue;
         };
@@ -599,6 +637,7 @@ fn enumerate_history_blobs(
     Ok(Enumeration {
         entries,
         skipped_count: skipped,
+        filtered_oversized_count: filtered_oversized,
         truncation_note: truncated,
     })
 }
@@ -981,6 +1020,56 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_blob_is_not_evaluated_or_reported_as_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        git(temp.path(), &["init", "-b", "main"]);
+        git(
+            temp.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(temp.path(), &["config", "user.name", "Test"]);
+        let mut content = "A".repeat(MAX_BLOB_BYTES as usize);
+        content.push_str(&format!("\nAWS_ACCESS_KEY_ID={LEAKED_KEY}\n"));
+        fs::write(temp.path().join("oversized.env"), content).unwrap();
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "oversized blob"]);
+
+        let outcome = scan_history_secrets_with_options(temp.path(), false).expect("history scan");
+        assert!(outcome.findings.is_empty());
+        assert_eq!(outcome.blobs_scanned, 0);
+        assert_eq!(outcome.blobs_skipped, 1);
+        assert_eq!(outcome.filtered_oversized_blob_count, 1);
+        assert!(outcome.truncated, "an unevaluated blob is not a clean scan");
+        assert!(
+            outcome.limit_note.as_deref().is_some_and(
+                |note| note.contains("1 blob(s) over the 1 MiB limit were not evaluated")
+            )
+        );
+        assert!(outcome.blobs.is_empty());
+    }
+
+    #[test]
+    fn non_utf8_blobs_remain_skipped_without_making_coverage_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        git(temp.path(), &["init", "-b", "main"]);
+        git(
+            temp.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(temp.path(), &["config", "user.name", "Test"]);
+        fs::write(temp.path().join("binary.bin"), [0xff, 0x00, 0xfe]).unwrap();
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "binary blob"]);
+
+        let outcome = scan_history_secrets_with_options(temp.path(), false).expect("history scan");
+        assert!(outcome.findings.is_empty());
+        assert_eq!(outcome.blobs_scanned, 0);
+        assert_eq!(outcome.blobs_skipped, 1);
+        assert!(!outcome.truncated);
+        assert!(outcome.limit_note.is_none());
+    }
+
+    #[test]
     fn clean_history_reports_nothing_and_scans_blobs() {
         let temp = tempfile::tempdir().unwrap();
         git(temp.path(), &["init", "-b", "main"]);
@@ -1142,5 +1231,11 @@ mod tests {
                 .map(|finding| &finding.file_path)
                 .collect::<Vec<_>>()
         );
+        assert_eq!(outcome.blobs_skipped, 1);
+        assert!(outcome.truncated);
+        assert!(outcome
+            .limit_note
+            .as_deref()
+            .is_some_and(|note| note.contains("1 blob(s) with C-quoted paths were not evaluated")));
     }
 }

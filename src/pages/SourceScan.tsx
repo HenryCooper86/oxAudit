@@ -1079,7 +1079,7 @@ export function SourceScanPage(): JSX.Element {
       {run && <EvidenceSummary label="Source" evidence={sourceEvidence(run)} running={running} cancelling={cancelling}
         operation={cancelled ? "Latest operation cancelled" : operationError && operationRetry?.kind === "scan" ? "Latest operation failed" : null}>
         <p>Target: <span className="break-all font-mono">{run.summary.path}</span></p>
-        {!pagedRun && <p>Analysis tiers on recorded findings: {run.findings.filter(finding => finding.analysis === "syntax").length} syntax · {run.findings.filter(finding => finding.analysis === "text").length} text. These counts describe findings, not coverage of every file.</p>}
+        {!pagedRun && <p>Analysis tiers on recorded findings: {run.findings.filter(finding => finding.analysis === "syntax").length} syntax · {run.findings.filter(finding => finding.analysis === "text").length} text · {run.findings.filter(finding => finding.analysis === "unknown").length} unknown. These counts describe findings, not coverage of every file.</p>}
         {run.baselineRunId && <p>Baseline run: <span className="break-all font-mono">{run.baselineRunId}</span></p>}
       </EvidenceSummary>}
 

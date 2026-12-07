@@ -251,13 +251,16 @@ fn run_staged_within(args: &ScanArgs, quiet: bool, mut limits: Limits) -> CliRes
         merged.fail_on,
         quiet,
     );
-    // A scan that stopped early is no verdict on the stage, whatever it
-    // kept: exit 3 outranks the clean and the findings exits alike.
-    Ok(if scanned.truncated_note.is_some() {
-        EXIT_FAILURE
-    } else {
-        gated
-    })
+    // A scan that stopped early, or that read past a blob over the cap, is
+    // no verdict on the stage whatever it kept: exit 3 outranks the clean
+    // and the findings exits alike.
+    Ok(
+        if scanned.truncated_note.is_some() || !scanned.oversized.is_empty() {
+            EXIT_FAILURE
+        } else {
+            gated
+        },
+    )
 }
 
 /// The sentence that says a staged scan did not evaluate the whole stage. It
@@ -1709,6 +1712,30 @@ mod tests {
         let warnings = coverage_warnings(&document);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("big.log"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_staged_blob_over_the_cap_is_not_evaluated_even_beside_a_gated_secret() {
+        let root = repository();
+        stage(
+            root.path(),
+            "small.env",
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        );
+        stage(
+            root.path(),
+            "big.log",
+            &"inert fixture text\n".repeat(2 * 1024 * 1024 / 20),
+        );
+        let path = root.path().join("staged.json");
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(
+            code,
+            super::super::EXIT_FAILURE,
+            "exit 3 outranks the findings exit"
+        );
+        assert_eq!(document["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(document["summary"]["filesSkipped"], 1);
     }
 
     #[test]

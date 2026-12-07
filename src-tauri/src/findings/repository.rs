@@ -1634,7 +1634,7 @@ impl FindingsRepository {
             return Ok(stored);
         }
         if status != "running"
-            || detail.status != RunStatus::Completed
+            || !matches!(detail.status, RunStatus::Completed | RunStatus::Incomplete)
             || detail.project_id != project_id
             || detail.started_at != stored_started_at
             || coverage.fingerprint_version != fingerprint_version
@@ -1737,12 +1737,17 @@ impl FindingsRepository {
                 params![detail.run_id, baseline_run_id, coverage_json, summary_json],
             )
             .map_err(persistence_error)?;
+        let status_name = match detail.status {
+            RunStatus::Completed => "completed",
+            RunStatus::Incomplete => "incomplete",
+            RunStatus::Running => return Err(CommandError::persistence_unavailable()),
+        };
         let changed = transaction
             .execute(
                 r#"UPDATE scan_runs
-                   SET status = 'completed', completed_at = ?2, error_code = NULL
+                   SET status = ?3, completed_at = ?2, error_code = NULL
                    WHERE id = ?1 AND status = 'running'"#,
-                params![detail.run_id, detail.completed_at],
+                params![detail.run_id, detail.completed_at, status_name],
             )
             .map_err(persistence_error)?;
         if changed != 1 {

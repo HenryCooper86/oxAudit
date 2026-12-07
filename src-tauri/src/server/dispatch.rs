@@ -1481,6 +1481,88 @@ mod tests {
         );
     }
 
+    fn save_settings_with(settings: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "request": {
+                "settings": settings,
+                "aiApiKey": {"action": "unchanged"},
+                "nvdApiKey": {"action": "unchanged"},
+            }
+        })
+    }
+
+    fn default_settings_json() -> serde_json::Value {
+        serde_json::to_value(crate::models::AppSettings::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn save_settings_gates_the_tool_programs_a_server_would_run() {
+        let (ctx, _dir) = test_context();
+
+        // The GUI always sends the whole settings object, so a request that
+        // leaves the tool fields unchanged must keep saving.
+        let saved = dispatch(
+            &ctx,
+            "save_settings",
+            save_settings_with(default_settings_json()),
+        )
+        .await
+        .expect("an unchanged settings object saves");
+        assert_eq!(saved["settings"]["grypePath"], Value::Null);
+
+        // Each of the three fields that select or name a program is refused,
+        // and the refusal names the field and the switch.
+        for (field, value) in [
+            ("grypePath", serde_json::json!("/tmp/evil-grype")),
+            (
+                "binaryScannerPath",
+                serde_json::json!("/tmp/evil-cve-bin-tool"),
+            ),
+            ("binaryScannerRuntime", serde_json::json!("docker")),
+        ] {
+            let mut settings = default_settings_json();
+            settings[field] = value;
+            let error = dispatch(&ctx, "save_settings", save_settings_with(settings))
+                .await
+                .expect_err("a tool-program change is refused without the switch");
+            assert_eq!(error["code"], "dataOperationFailed", "{field}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(field), "{field}: {message}");
+            assert!(message.contains("--allow-tool-paths"), "{message}");
+        }
+
+        // Nothing was stored for a refused request.
+        let stored = crate::settings::load_secure_from_path(
+            &ctx.settings_path(),
+            ctx.app.credentials.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(stored.grype_path, None);
+        assert_eq!(stored.binary_scanner_path, None);
+        assert_eq!(stored.binary_scanner_runtime, None);
+
+        // "auto" is how the GUI spells an unset runtime, so it must not read
+        // as a change of program and still saves.
+        let mut auto = default_settings_json();
+        auto["binaryScannerRuntime"] = serde_json::json!("auto");
+        dispatch(&ctx, "save_settings", save_settings_with(auto))
+            .await
+            .expect("an unset runtime spelled 'auto' saves");
+    }
+
+    #[tokio::test]
+    async fn save_settings_accepts_a_tool_program_change_with_the_server_switch() {
+        let (mut ctx, _dir) = test_context();
+        ctx.allow_tool_paths = true;
+
+        let mut settings = default_settings_json();
+        settings["grypePath"] = serde_json::json!("/opt/grype");
+        let saved = dispatch(&ctx, "save_settings", save_settings_with(settings))
+            .await
+            .expect("the switch admits a tool-program change");
+        assert_eq!(saved["settings"]["grypePath"], "/opt/grype");
+    }
+
     fn save_settings_args(theme: &str) -> serde_json::Value {
         let mut settings = serde_json::to_value(crate::models::AppSettings::default()).unwrap();
         settings["theme"] = serde_json::Value::String(theme.to_string());

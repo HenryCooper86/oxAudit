@@ -30,6 +30,11 @@ pub(super) enum Outcome {
     Skipped {
         message: String,
     },
+    /// The scan could not produce a complete verdict: files were not
+    /// evaluated. Rendered as a JUnit `<error>` element.
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,16 +70,33 @@ fn xml(text: &str) -> String {
 /// named `completed`: CI test publishers treat a report with no tests as an
 /// error, and the scan did run.
 pub(super) fn junit(suite: &str, cases: &[Case]) -> Vec<u8> {
+    junit_incomplete(suite, cases, false)
+}
+
+/// As [`junit`], but an incomplete run with nothing to report renders an
+/// `<error>` case rather than a passing `completed` case: zero findings must
+/// not read as a clean scan when files were not evaluated.
+pub(super) fn junit_incomplete(suite: &str, cases: &[Case], incomplete: bool) -> Vec<u8> {
     let completed = [Case {
         classname: suite.to_string(),
         name: "completed with nothing to report".into(),
         outcome: Outcome::Passed,
     }];
-    let cases = if cases.is_empty() {
-        &completed[..]
+    let not_evaluated = [Case {
+        classname: suite.to_string(),
+        name: "run incomplete: files were not evaluated".into(),
+        outcome: Outcome::Error {
+            message: "not evaluated: some files were skipped or could not be analysed, so this \
+                      is not a clean verdict"
+                .into(),
+        },
+    }];
+    let fallback = if incomplete {
+        &not_evaluated[..]
     } else {
-        cases
+        &completed[..]
     };
+    let cases = if cases.is_empty() { fallback } else { cases };
     let failures = cases
         .iter()
         .filter(|case| matches!(case.outcome, Outcome::Failed { .. }))
@@ -83,10 +105,14 @@ pub(super) fn junit(suite: &str, cases: &[Case]) -> Vec<u8> {
         .iter()
         .filter(|case| matches!(case.outcome, Outcome::Skipped { .. }))
         .count();
+    let errors = cases
+        .iter()
+        .filter(|case| matches!(case.outcome, Outcome::Error { .. }))
+        .count();
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"oxAudit\" tests=\"{total}\" \
          failures=\"{failures}\" skipped=\"{skipped}\">\n  <testsuite name=\"{name}\" \
-         tests=\"{total}\" failures=\"{failures}\" errors=\"0\" skipped=\"{skipped}\">\n",
+         tests=\"{total}\" failures=\"{failures}\" errors=\"{errors}\" skipped=\"{skipped}\">\n",
         total = cases.len(),
         name = xml(suite),
     );
@@ -105,6 +131,10 @@ pub(super) fn junit(suite: &str, cases: &[Case]) -> Vec<u8> {
             )),
             Outcome::Skipped { message } => out.push_str(&format!(
                 "{open}>\n      <skipped message=\"{}\"/>\n    </testcase>\n",
+                xml(message)
+            )),
+            Outcome::Error { message } => out.push_str(&format!(
+                "{open}>\n      <error message=\"{}\"/>\n    </testcase>\n",
                 xml(message)
             )),
         }
@@ -679,8 +709,26 @@ mod tests {
     #[test]
     fn an_empty_junit_report_still_has_one_passing_case() {
         let text = String::from_utf8(junit("oxaudit deps", &[])).unwrap();
-        assert!(text.contains("tests=\"1\" failures=\"0\""), "{text}");
+        assert!(
+            text.contains("tests=\"1\" failures=\"0\" errors=\"0\""),
+            "{text}"
+        );
         assert!(text.contains("name=\"completed with nothing to report\"/>"));
+    }
+
+    #[test]
+    fn an_incomplete_empty_junit_report_has_an_error_case_naming_not_evaluated() {
+        let text = String::from_utf8(junit_incomplete("oxaudit scan", &[], true)).unwrap();
+        assert!(
+            text.contains("tests=\"1\" failures=\"0\" errors=\"1\""),
+            "{text}"
+        );
+        assert!(text.contains("<error message=\"not evaluated"), "{text}");
+        assert!(
+            text.contains("run incomplete: files were not evaluated"),
+            "{text}"
+        );
+        assert!(!text.contains("completed with nothing to report"), "{text}");
     }
 
     #[test]

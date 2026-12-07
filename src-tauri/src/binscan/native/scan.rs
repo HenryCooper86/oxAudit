@@ -3364,6 +3364,17 @@ mod tests {
         builder.into_inner().expect("tar bytes")
     }
 
+    /// Write the hostile spelling directly: `append_data` rejects `..`.
+    fn tar_with_raw_name(path: &str, body: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_cksum();
+        builder.append(&header, body).expect("raw tar member");
+        builder.into_inner().expect("tar bytes")
+    }
+
     #[test]
     fn package_databases_inside_an_image_are_matched_to_their_distribution() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3515,6 +3526,87 @@ mod tests {
 
     fn scan_dir(dir: &std::path::Path) -> NativeScan {
         scan(dir, Arc::new(AtomicBool::new(false)), Arc::new(|_| {})).expect("scan")
+    }
+
+    fn zlib_binary() -> Vec<u8> {
+        let mut bytes = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(b"inflate 1.2.11 Copyright 1995-2012 Mark Adler\0");
+        bytes
+    }
+
+    fn ar_with(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut bytes = b"!<arch>\n".to_vec();
+        for (name, body) in members {
+            let header = format!(
+                "{name:<16}{0:<12}{0:<6}{0:<6}{0:<8}{1:<10}`\n",
+                0,
+                body.len()
+            );
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                bytes.push(b'\n');
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_traversal_named_member_is_scanned_under_its_sanitized_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("image.tar"),
+            tar_with_raw_name("../../usr/lib/libz.so.1.2.11", &zlib_binary()),
+        )
+        .expect("write image");
+
+        let scanned = scan_dir(dir.path());
+
+        let zlib = scanned
+            .result
+            .components
+            .iter()
+            .find(|component| component.product == "zlib")
+            .expect("zlib inside the traversal-named member");
+        assert_eq!(zlib.version, "1.2.11");
+        assert!(zlib.paths[0].ends_with("image.tar!/usr/lib/libz.so.1.2.11"));
+        assert!(!zlib.paths[0].contains(".."));
+        assert!(scanned.coverage.is_complete(), "{:?}", scanned.notes);
+    }
+
+    #[test]
+    fn a_malformed_ar_keeps_readable_components_and_reports_the_unread_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut archive = ar_with(&[
+            ("libz.so.1", zlib_binary()),
+            ("broken.o", b"not read".to_vec()),
+            ("later.o", b"also not read".to_vec()),
+        ]);
+        let broken_offset = ar_with(&[("libz.so.1", zlib_binary())]).len();
+        archive[broken_offset + 48..broken_offset + 58].copy_from_slice(b"twenty    ");
+        std::fs::write(dir.path().join("broken.a"), archive).expect("write archive");
+
+        let scanned = scan_dir(dir.path());
+
+        let zlib = scanned
+            .result
+            .components
+            .iter()
+            .find(|component| component.product == "zlib")
+            .expect("the member before the bad header remains evidence");
+        assert_eq!(zlib.version, "1.2.11");
+        assert_eq!(scanned.coverage.unexamined_content, 1);
+        assert!(!scanned.coverage.is_complete());
+        assert!(
+            scanned.notes.iter().any(|note| {
+                note.contains("broken.o")
+                    && note.contains(&format!("offset {broken_offset}"))
+                    && note.contains("all later members were not read")
+            }),
+            "{:?}",
+            scanned.notes
+        );
     }
 
     #[test]

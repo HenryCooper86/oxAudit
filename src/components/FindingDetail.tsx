@@ -187,11 +187,13 @@ export function FindingDetail({
         <section aria-labelledby="finding-analysis-evidence" className="mt-4 rounded-md border border-border bg-surface-primary p-3">
           <h3 id="finding-analysis-evidence" className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-text-muted">Analysis evidence</h3>
           <p className="mt-1.5 text-[13px] leading-relaxed text-text-secondary">
-            {finding.analysis === "syntax"
-              ? finding.category === "secret"
-                ? "The parsed source was checked for comment-only matches. Secret detection can still match a literal value; review where the credential is used and whether it is active."
-                : "The match is in parsed code, not a comment or string literal. This does not prove exploitability; review the data flow and application context."
-              : "Syntax was not verified for this match. Treat it as text-only evidence and review the surrounding code."}
+            {finding.analysis === "unknown"
+              ? "This build could not analyse the language's syntax, so the match could not be qualified as code or text. Treat it as evidence that needs review rather than a clean or a confirmed result."
+              : finding.analysis === "syntax"
+                ? finding.category === "secret"
+                  ? "The parsed source was checked for comment-only matches. Secret detection can still match a literal value; review where the credential is used and whether it is active."
+                  : "The match is in parsed code, not a comment or string literal. This does not prove exploitability; review the data flow and application context."
+                : "Syntax was not verified for this match. Treat it as text-only evidence and review the surrounding code."}
           </p>
           {finding.analysisGates.length > 0 && (
             <ul className="mt-3 space-y-1 border-t border-border pt-3 text-[12px] text-text-secondary">
