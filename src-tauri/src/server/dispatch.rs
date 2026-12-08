@@ -495,6 +495,14 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 output_path: String,
             }
             let a: Args = from_args(&args)?;
+            // The server adopts its own configuration at every start, so an
+            // export written into its directories could name the programs
+            // the next start runs, or replace a database with a forged one.
+            if inside_server_directories(ctx, &a.output_path) {
+                return Err(disabled(
+                    "Exports cannot be written into the server's own configuration or data directories.",
+                ));
+            }
             ok_st(crate::commands::reporting::write_run_export_inner(
                 &ctx.findings,
                 a.run_id,
@@ -950,11 +958,32 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             Ok(Value::Null)
         }
         "load_settings" => {
-            // Hold the settings lock across the durable load and the in-memory
-            // replacement so a load that read the older durable file can never
-            // overwrite a newer in-memory value left by a concurrent save.
+            // Hold the settings lock across the read, the tool-program check,
+            // the adoption and the in-memory replacement so a load that read
+            // the older durable file can never overwrite a newer in-memory
+            // value left by a concurrent save, and the check always compares
+            // against the value it would replace.
             let mut current = ctx.app.settings.lock().unwrap();
-            let settings = crate::settings::load_secure_from_path(
+            // The settings file is writable wherever the server can write, and
+            // an export goes wherever a token holder names, so reloading it
+            // must not be the way around the save gate: a tool field missing
+            // from a replaced file loads as its default, which names no
+            // program and sends binary scans to whatever cve-bin-tool, python
+            // or docker the server finds on PATH.
+            let file =
+                crate::settings::read_settings_file(&ctx.settings_path()).map_err(ce_err)?;
+            if let Some(changed) = refused_tool_programs(ctx, &file.settings, &current) {
+                return Err(tool_paths_refusal(
+                    TOOL_PATHS_RELOAD_REFUSED,
+                    "reload",
+                    &changed,
+                ));
+            }
+            // Refused whole: adopting the file would move a plaintext
+            // credential into protected storage and rewrite the file, and a
+            // reload turned away must have changed neither.
+            let settings = crate::settings::adopt_settings_file(
+                file,
                 &ctx.settings_path(),
                 ctx.app.credentials.as_ref(),
             )
@@ -978,12 +1007,8 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             // binary scan executes them. Refused unless the operator opted in
             // at startup, before anything (credentials included) is touched; a
             // request that leaves them as stored still saves everything else.
-            if !ctx.allow_tool_paths {
-                let incoming = ToolPrograms::of(&a.request.settings);
-                let stored = ToolPrograms::of(&current);
-                if incoming != stored {
-                    return Err(tool_paths_refusal(&incoming.changed_fields(&stored)));
-                }
+            if let Some(changed) = refused_tool_programs(ctx, &a.request.settings, &current) {
+                return Err(tool_paths_refusal(TOOL_PATHS_REFUSED, "request", &changed));
             }
             let result = crate::settings::save_secure_to_path(
                 &ctx.settings_path(),
@@ -1236,12 +1261,17 @@ pub(crate) const LIVE_TARGETS_REFUSED: &str = "This server does not run template
 /// with tool paths allowed.
 const TOOL_PATHS_REFUSED: &str = "This server does not let a settings request change the programs its binary scans run: binaryScannerPath, grypePath and binaryScannerRuntime each select or name a program the server would execute. Start oxaudit-server with --allow-tool-paths (or OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1) to allow changing them, or set them in the server's settings.json as the operator.";
 
-/// The structured refusal a `save_settings` request gets, naming the fields
-/// it would change. The base message already names all three fields and the
-/// switch; this appends the precise ones so the caller can revert them.
-fn tool_paths_refusal(changed: &[&str]) -> Value {
+/// The refusal a settings reload gets for the same reason. It cannot point at
+/// settings.json as the place to set the programs: that file is what differs.
+const TOOL_PATHS_RELOAD_REFUSED: &str = "This server does not let a settings reload change the programs its binary scans run: the settings file on disk names different programs for binaryScannerPath, grypePath or binaryScannerRuntime than the server is using. Reloading it needs the operator: ask them to check settings.json and either restore it or restart the server, which starts from settings.json as written. Start the server with --allow-tool-paths (or OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1) to let reloads load the file.";
+
+/// The structured refusal a `save_settings` request or a `load_settings` call
+/// gets, naming the fields that would change. The base message already names
+/// all three fields and the switch; this appends the precise ones so the
+/// caller can revert them.
+fn tool_paths_refusal(base: &str, subject: &str, changed: &[&str]) -> Value {
     disabled(&format!(
-        "{TOOL_PATHS_REFUSED} This request would change: {}.",
+        "{base} This {subject} would change: {}.",
         changed.join(", ")
     ))
 }
@@ -1252,7 +1282,6 @@ fn tool_paths_refusal(changed: &[&str]) -> Value {
 /// the runtime string). Compared in this form so a value that differs only
 /// in spelling — surrounding whitespace, or `"auto"` versus unset — is not
 /// refused as a different program.
-#[derive(PartialEq, Eq)]
 struct ToolPrograms {
     cve_bin_tool: Option<String>,
     grype: Option<String>,
@@ -1277,7 +1306,7 @@ impl ToolPrograms {
         }
     }
 
-    /// The request field names whose values differ from `stored`.
+    /// The field names whose values differ from `stored`.
     fn changed_fields(&self, stored: &Self) -> Vec<&'static str> {
         let mut changed = Vec::new();
         if self.cve_bin_tool != stored.cve_bin_tool {
@@ -1291,6 +1320,21 @@ impl ToolPrograms {
         }
         changed
     }
+}
+
+/// The tool-program fields in which `candidate` differs from `stored`, when
+/// the server was not started with tool paths allowed and so refuses the
+/// change. `None` when the switch is on or both name the same programs.
+fn refused_tool_programs(
+    ctx: &ServerContext,
+    candidate: &crate::models::AppSettings,
+    stored: &crate::models::AppSettings,
+) -> Option<Vec<&'static str>> {
+    if ctx.allow_tool_paths {
+        return None;
+    }
+    let changed = ToolPrograms::of(candidate).changed_fields(&ToolPrograms::of(stored));
+    (!changed.is_empty()).then_some(changed)
 }
 
 fn default_u32_limit() -> u32 {
@@ -1349,6 +1393,39 @@ fn disabled(message: &str) -> Value {
         "detail": null,
         "retryable": false,
     })
+}
+
+/// Whether an export destination sits inside the server's configuration or
+/// data directory. Resolved through its nearest existing ancestor, so a
+/// symlinked path is judged by where it lands and a directory that does not
+/// exist yet by where it would be.
+fn inside_server_directories(ctx: &ServerContext, destination: &str) -> bool {
+    let parent = match std::path::Path::new(destination).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    let Some(parent) = resolved(parent) else {
+        return false;
+    };
+    [&ctx.config_dir, &ctx.data_dir]
+        .iter()
+        .any(|dir| resolved(dir).is_some_and(|dir| parent.starts_with(dir)))
+}
+
+/// `path` with every existing component resolved, the rest appended as
+/// written. `None` when no ancestor exists at all.
+fn resolved(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut ancestor = path;
+    let mut missing = Vec::new();
+    while !ancestor.exists() {
+        missing.push(ancestor.file_name()?.to_owned());
+        ancestor = ancestor.parent()?;
+    }
+    let mut resolved = std::fs::canonicalize(ancestor).ok()?;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    Some(resolved)
 }
 
 fn ok<T: serde::Serialize>(value: T) -> Result<Value, Value> {
