@@ -704,11 +704,16 @@ async function main() {
     }
     console.log("\nNot covered:");
     for (const [what, why] of NOT_COVERED) console.log(`  - ${what}: ${why}`);
+    // A `--only` selection that skips the advisory update asks nothing of the
+    // dump server, so there is no request to judge.
+    const askedForDump = outcomes.on.some((record) => !record.skipped && record.args.includes("--source"));
+    if (!askedForDump) console.log("  - advisory-db update dump URL: no selected step asked the dump server");
+    if (!options.only && !askedForDump) throw new Error("the scenario no longer runs advisory-db update; its dump URL would go unchecked");
     if (refused.length) console.log(`\n(${refused.length} outbound request(s) were refused by the harness proxy.)`);
 
     // A wrong dump URL fails the same way on every build, so the outputs
     // would still compare equal: the URL itself is what is checked here.
-    if (dumpPaths.length === 0 || dumpPaths.some((url) => !isDumpPath(url))) {
+    if (askedForDump && (dumpPaths.length === 0 || dumpPaths.some((url) => !isDumpPath(url)))) {
       failures.push({ label: "advisory-db update", name: "dump URL", diff: `requested ${JSON.stringify(dumpPaths)}` });
     }
     if (failures.length) {

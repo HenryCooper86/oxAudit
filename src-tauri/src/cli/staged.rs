@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::{
-    emit_github_annotations, failure, gate, render_scan_text, render_summary_markdown,
+    emit_github_annotations, failure, gate, render_scan_text_with_status, render_summary_markdown,
     severity_rank, usage, write_output, write_step_summary, CliError, CliResult, FailOn,
     HookCommand, OutputFormat, ScanArgs, EXIT_FAILURE, EXIT_OK,
 };
@@ -212,15 +212,11 @@ fn run_staged_within(args: &ScanArgs, quiet: bool, mut limits: Limits) -> CliRes
         eprintln!("oxaudit: {warning}");
     }
     let rendered = match args.format {
-        OutputFormat::Text => {
-            let mut text = render_scan_text(&summary, &scanned.findings);
-            // A text report is often kept on its own; it must not read as a
-            // clean stage.
-            for warning in &summary.coverage_warnings {
-                text.extend_from_slice(format!("\n{warning}\n").as_bytes());
-            }
-            text
-        }
+        OutputFormat::Text => render_scan_text_with_status(
+            &summary,
+            &scanned.findings,
+            scanned.truncated_note.is_some() || !scanned.oversized.is_empty(),
+        ),
         OutputFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&serde_json::json!({
             "summary": summary,
             "findings": scanned.findings,
@@ -524,7 +520,9 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
 }
 
 /// One staged blob from `cat-file --batch`, with its repository-relative
-/// path. A blob over the per-blob cap arrives drained, without content.
+/// path. A blob over the per-blob cap arrives without content when its first
+/// bytes are text: the one skip the consumer can account for, by name. A
+/// large binary arrives as the ordinary binary skip, with only its first bytes.
 struct StagedBlob {
     path: String,
     bytes: Vec<u8>,
@@ -603,8 +601,9 @@ fn spawn_batch_reader(
 }
 
 /// Parse a `cat-file --batch` response stream into whole blobs, in request
-/// order. An object over the per-blob cap is drained and handed on without
-/// its content: the one skip the consumer can account for, by name.
+/// order. An object over the per-blob cap is handed on without its content
+/// when text: the one skip the consumer can account for, by name. A binary
+/// one is the ordinary binary skip, read at no size.
 /// Everything else — an object the database no longer holds, a malformed
 /// header, an object that is not a blob — is an error: the index then names
 /// content nobody evaluated.
@@ -648,21 +647,33 @@ fn read_batch(
             break;
         }
         if size > max_blob_bytes {
-            // Content plus the unconditional trailing LF, so the stream
-            // stays aligned on the next header.
-            if size
-                .checked_add(1)
-                .is_none_or(|size| !drain(&mut stdout, size))
-            {
+            // The first bytes decide: binary content is read at no size and
+            // is the ordinary binary skip, while large text was left
+            // unevaluated and must be named. The rest of the body plus the
+            // unconditional trailing LF is drained, so the stream stays
+            // aligned on the next header.
+            let mut probe = [0u8; 8192];
+            let want = size.min(probe.len() as u64) as usize;
+            let aligned = stdout.read_exact(&mut probe[..want]).is_ok()
+                && size
+                    .checked_sub(want as u64)
+                    .and_then(|rest| rest.checked_add(1))
+                    .is_some_and(|rest| drain(&mut stdout, rest));
+            if !aligned {
                 let _ = sender.send(Err("Incomplete Git index object body".into()));
                 break;
             }
+            let oversized = crate::fs_utils::is_text_head(&probe[..want]);
             if let Some(path) = paths.get(oid) {
                 if sender
                     .send(Ok(StagedBlob {
                         path: path.clone(),
-                        bytes: Vec::new(),
-                        oversized: true,
+                        bytes: if oversized {
+                            Vec::new()
+                        } else {
+                            probe[..want].to_vec()
+                        },
+                        oversized,
                     }))
                     .is_err()
                 {
@@ -1353,6 +1364,27 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_binary_blob_is_the_ordinary_binary_skip() {
+        // Binary from its second byte: read at no size, so it is the ordinary
+        // skip. Text whose head is cut inside a multibyte character is not
+        // mistaken for binary: it stays the skip the summary names.
+        let binary = [0u8, 0x9f, 0x92, 0x96].repeat(50);
+        let mut stream = object("blob", &binary);
+        stream.extend(object("blob", "€".repeat(4000).as_bytes()));
+        let read = read_stream(&stream, 100);
+        assert_eq!(read.len(), 2);
+        let binary = read[0].as_ref().unwrap();
+        assert!(!binary.oversized);
+        assert!(
+            std::str::from_utf8(&binary.bytes).is_err(),
+            "the consumer skips it as binary"
+        );
+        let text = read[1].as_ref().unwrap();
+        assert!(text.oversized);
+        assert!(text.bytes.is_empty());
+    }
+
+    #[test]
     fn a_batch_stream_fails_on_a_missing_malformed_or_non_blob_object() {
         let mut unreadable = format!("{BLOB} ").into_bytes();
         unreadable.extend_from_slice(b"\xff\n");
@@ -1736,6 +1768,21 @@ mod tests {
         );
         assert_eq!(document["findings"].as_array().unwrap().len(), 1);
         assert_eq!(document["summary"]["filesSkipped"], 1);
+    }
+
+    #[test]
+    fn a_staged_binary_blob_over_the_cap_is_not_unevaluated() {
+        let root = repository();
+        let font: Vec<u8> = std::iter::repeat_n([0u8, 0x9f, 0x92, 0x96], 2 * 1024 * 1024 / 4)
+            .flatten()
+            .collect();
+        std::fs::write(root.path().join("font.bin"), &font).unwrap();
+        crate::git_context::tests::git(root.path(), &["add", "--", "font.bin"]);
+        let path = root.path().join("staged.json");
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(code, super::super::EXIT_OK);
+        assert_eq!(document["summary"]["filesSkipped"], 1);
+        assert!(coverage_warnings(&document).is_empty());
     }
 
     #[test]

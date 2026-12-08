@@ -1631,9 +1631,21 @@ impl FindingsRepository {
             .optional()
             .map_err(persistence_error)?
             .ok_or_else(CommandError::not_found)?;
-        if status == "completed" {
+        if matches!(status.as_str(), "completed" | "incomplete") {
+            // A retry can re-enter after the completion was committed but the
+            // post-completion work failed (e.g. the policy refresh in
+            // `retry_save`), leaving the pending save in place. The stored
+            // terminal row is authoritative: the same completion is answered
+            // with it again, and a different one is refused rather than
+            // dropped in silence.
             let stored = load_run_with_comparison_from_connection(&transaction, &detail.run_id)?
                 .ok_or_else(CommandError::not_found)?;
+            if !is_same_completion(&stored, detail) {
+                return Err(CommandError::data_operation_failed(
+                    "This run is already stored with a different completion than the \
+                     scan result being saved. Scan again to store the current result.",
+                ));
+            }
             transaction.commit().map_err(persistence_error)?;
             return Ok(stored);
         }

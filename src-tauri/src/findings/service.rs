@@ -923,13 +923,11 @@ impl FindingsService {
                     .project_relative_path
                     .to_string_lossy()
                     .replace('\\', "/");
-                // A file over the cap is selected and then never read. Record
-                // it here rather than after the scanner: the scanner returns
-                // the same empty outcome for a binary file, which is a normal
-                // skip and must not be reported as not evaluated.
-                if std::fs::metadata(&file.canonical_path)
-                    .is_ok_and(|metadata| metadata.len() > max_bytes)
-                {
+                // A text file over the cap is selected and then never read.
+                // Record it here rather than after the scanner: the scanner
+                // returns the same empty outcome for a binary file, which is
+                // read at no size and is the ordinary skip.
+                if fs_utils::is_oversized_text(&file.canonical_path, max_bytes) {
                     oversized_files
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1036,29 +1034,44 @@ impl FindingsService {
             if let Some(error) = limit_error {
                 return Err(error);
             }
-            let panic_warnings = panicked_files
+            let mut panic_warnings = panicked_files
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic_warnings.sort_unstable();
+            panic_warnings.dedup();
             for message in &panic_warnings {
                 managed_run
                     .as_mut()
                     .expect("managed run exists until terminal handling")
                     .warning("source_file_panic", message.clone());
             }
-            let oversized_files = oversized_files
+            let mut oversized_files = oversized_files
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            oversized_files.sort_unstable();
+            oversized_files.dedup();
             let oversized_warning = (!oversized_files.is_empty()).then(|| {
+                const MAX_NAMED_FILES: usize = 10;
+                let named = oversized_files.len().min(MAX_NAMED_FILES);
+                let mut names = oversized_files[..named].join(", ");
+                if oversized_files.len() > named {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut names,
+                        format_args!(", and {} more", oversized_files.len() - named),
+                    );
+                }
                 format!(
-                    "{} file(s) exceeded the {} KB size cap and were not evaluated; raise \
+                    "{} file(s) exceeded the {} KB size cap and were not evaluated: {names}. Raise \
                      --max-file-size to include them",
                     oversized_files.len(),
                     options.max_file_size_kb.max(1),
                 )
             });
-            let scanner_warnings = scanner_warnings
+            let mut scanner_warnings = scanner_warnings
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            scanner_warnings.sort_unstable();
+            scanner_warnings.dedup();
             // Any file selected but never examined — too large, unparsable by
             // this build, or a panicking scanner — makes the run incomplete.
             let not_evaluated = oversized_warning.is_some()

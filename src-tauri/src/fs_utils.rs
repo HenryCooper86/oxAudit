@@ -335,32 +335,13 @@ fn tracked_source_file_roots(
     let project_prefix = project_root.strip_prefix(&repository_root).ok()?;
     let listing = ignored_tracked_index_listing(&repository_root)?;
     let mut roots = BTreeSet::new();
-    for record in listing.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
-        let text = std::str::from_utf8(record).ok()?;
-        let (header, path) = text.split_once('\t')?;
-        let fields: Vec<_> = header.split(' ').collect();
-        if fields.len() != 3 || fields[2].parse::<u8>().is_err() {
-            return None;
-        }
-        // Gitlinks name directories, not source files. Symlinks remain walk
-        // entries so the existing follow/containment policy decides them.
-        if !matches!(fields[0], "100644" | "100755" | "120000") {
-            continue;
-        }
-        let repository_relative = PathBuf::from(path);
-        if path.is_empty()
-            || repository_relative.is_absolute()
-            || repository_relative
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return None;
-        }
+    for repository_relative in tracked_listing_paths(&listing) {
         let Ok(project_relative) = repository_relative.strip_prefix(project_prefix) else {
             continue;
         };
+        // A record that names the project root itself is no file inside it.
         if project_relative.as_os_str().is_empty() {
-            return None;
+            continue;
         }
         let lexical_path = project_root.join(project_relative);
         if !lexical_path.starts_with(collection_root)
@@ -394,6 +375,56 @@ fn tracked_source_file_roots(
         }
     }
     Some(roots.into_iter().collect())
+}
+
+/// Paths of the file and symlink entries in a `git ls-files --stage -z`
+/// listing, relative to the repository root.
+///
+/// Each record stands on its own: one that is malformed or does not name a
+/// plain path inside the repository is skipped, because refusing the listing
+/// would hand every other tracked file back to the ignore rule it escapes.
+fn tracked_listing_paths(listing: &[u8]) -> Vec<PathBuf> {
+    listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .filter_map(tracked_listing_record_path)
+        .collect()
+}
+
+/// One record is `<mode> <object> <stage>\t<path>`.
+fn tracked_listing_record_path(record: &[u8]) -> Option<PathBuf> {
+    let tab = record.iter().position(|byte| *byte == b'\t')?;
+    let header = std::str::from_utf8(&record[..tab]).ok()?;
+    let path = &record[tab + 1..];
+    let fields: Vec<_> = header.split(' ').collect();
+    if fields.len() != 3 || fields[2].parse::<u8>().is_err() {
+        return None;
+    }
+    // Gitlinks name directories, not source files. Symlinks remain walk
+    // entries so the existing follow/containment policy decides them.
+    if !matches!(fields[0], "100644" | "100755" | "120000") {
+        return None;
+    }
+    // Git prints the path unquoted, so the bytes are kept as printed: a Unix
+    // file system addresses names by bytes, and a name that is not UTF-8
+    // still reaches the file the ordinary walk reports. Elsewhere Git prints
+    // UTF-8.
+    #[cfg(unix)]
+    let repository_relative = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(path))
+    };
+    #[cfg(not(unix))]
+    let repository_relative = PathBuf::from(std::str::from_utf8(path).ok()?);
+    if path.is_empty()
+        || repository_relative.is_absolute()
+        || repository_relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(repository_relative)
 }
 
 /// Collect source files while enforcing a hard inventory budget and optional
@@ -928,6 +959,37 @@ pub fn read_text_file(path: &Path, max_bytes: u64) -> Option<String> {
     read_text_bounded(std::fs::File::open(path).ok()?, max_bytes)
 }
 
+/// Whether a file is over the size cap and text: the one case a scan leaves
+/// unevaluated. Binary content is never read at any size, so a large binary
+/// is the ordinary binary skip, not input that was missed. Decided from the
+/// same first bytes by the same rule as [`read_text_file`].
+pub fn is_oversized_text(path: &Path, max_bytes: u64) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .map(|metadata| metadata.len() > max_bytes)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let mut probe = [0u8; 8192];
+    let read = (&mut file).take(8192).read(&mut probe).unwrap_or(0);
+    !is_binary(&probe[..read])
+}
+
+/// Whether a blob's leading bytes can be text: valid UTF-8 up to a character
+/// the cut may have truncated. The history and staged readers take a whole
+/// blob as text by this rule, so a blob this refuses would have been skipped
+/// as binary at any size.
+pub fn is_text_head(probe: &[u8]) -> bool {
+    std::str::from_utf8(probe)
+        .map(|_| true)
+        .unwrap_or_else(|error| error.error_len().is_none())
+}
+
 fn read_text_bounded(reader: impl std::io::Read, max_bytes: u64) -> Option<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -1274,6 +1336,78 @@ mod tests {
         assert!(
             files.contains(&PathBuf::from("config/production.json")),
             "Git never ignores a tracked file: {files:?}",
+        );
+    }
+
+    #[test]
+    fn a_listing_name_that_is_not_utf8_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let listing = b"100644 0123456789abcdef0123456789abcdef01234567 0\tconfig/keys-\xff.env\0";
+
+        assert_eq!(
+            tracked_listing_paths(listing),
+            [PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"config/keys-\xff.env"
+            ))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_file_with_a_non_utf8_name_does_not_hide_the_tracked_files_beside_it() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let odd_name = OsStr::from_bytes(b"config/keys-\xff.env");
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::write(root.path().join(".gitignore"), "config/\n").unwrap();
+        fs::write(
+            root.path().join("config/production.json"),
+            "{\"awsAccessKey\":\"secret\"}\n",
+        )
+        .unwrap();
+        if let Err(error) = fs::write(root.path().join(odd_name), "key=secret\n") {
+            // Filesystems such as APFS reject names that are not valid UTF-8
+            // (EILSEQ), so the fixture this test pins cannot exist there; the
+            // Linux CI still exercises it for real.
+            if error.raw_os_error() == Some(92) {
+                return;
+            }
+            panic!("could not create the invalid-utf-8 fixture: {error}");
+        }
+        for args in [
+            vec![OsStr::new("init"), OsStr::new("--quiet")],
+            vec![
+                OsStr::new("add"),
+                OsStr::new("--force"),
+                OsStr::new("--"),
+                odd_name,
+                OsStr::new("config/production.json"),
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let files = relative_files(root.path(), false);
+
+        assert!(
+            files.contains(&PathBuf::from("config/production.json")),
+            "the tracked file beside the odd name: {files:?}"
+        );
+        assert!(
+            files.contains(&PathBuf::from(odd_name)),
+            "the tracked file with the odd name: {files:?}"
         );
     }
 

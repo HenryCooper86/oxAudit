@@ -19,7 +19,7 @@ stderr; report output on stdout is unaffected. `-h`/`--help` and
 | Code | Meaning |
 | --- | --- |
 | `0` | Ran to completion; nothing at or above the failure threshold |
-| `1` | Findings at or above `--fail-on` (or `--fail-on-new`, `--min-*` thresholds); this takes precedence over incomplete-coverage exit 3 |
+| `1` | Findings at or above `--fail-on` (or `--fail-on-new`, `--min-*` thresholds); this takes precedence over incomplete-coverage exit 3, except for `scan --staged`, where incomplete coverage exits 3 whatever the findings |
 | `2` | Usage error: bad path, flag or format |
 | `3` | The scan or command itself failed, or ended incomplete because some selected files were not evaluated |
 
@@ -172,13 +172,15 @@ repository and defaults to the current directory.
 | `--rule-pack <ID>` | — | Apply these pack ids from the store named by `--rule-pack-db`. Explicit selection applies the pack as stored, enabled or not |
 | `--rule-pack-db <FILE>` | — | Rule-pack store holding the packs `--rule-pack` selects |
 
-A file larger than `--max-file-size` is not read at all: it produces no
+A text file larger than `--max-file-size` is not read at all: it produces no
 findings and claims no rule coverage, and the JSON summary counts it in
 `filesSkipped` rather than `filesScanned`. A clean result therefore says
 nothing about such files; raise the limit to include them. Such a skip also
 marks the run incomplete and exits 3 (or 1 when a findings gate fires first),
-and the text report names the file as not evaluated. A value of `0` is
-treated as `1`, so the option cannot silently skip every file.
+and the text report names the file as not evaluated. A binary file is skipped
+at any size and is not reported as not evaluated: no cap would have read it.
+A value of `0` is treated as `1`, so the option cannot silently skip every
+file.
 
 Files already tracked in Git's index are scanned even when a repository
 ignore file matches them; oxAudit's configured ignore directories
@@ -201,11 +203,13 @@ oxaudit-cli history [OPTIONS] <PATH>
 | `--baseline <FILE>` | — | A previous `history --format json` report to compare against |
 | `--fail-on-new <SEVERITY>` | `none` | Exit 1 only for findings this run added over `--baseline` |
 | `--validate-secrets` | off | Send each found credential to its own provider (fixed endpoints, TLS) and record whether it was accepted. Opt-in: a default run never puts a credential on the wire |
-| `--max-file-size <KB>` | `1024` | Read blobs of up to this size. Larger blobs are not evaluated |
+| `--max-file-size <KB>` | `1024` | Read text blobs of up to this size. Larger text blobs are not evaluated |
 
-Blobs over `--max-file-size` and names that are not straightforward UTF-8
-text make coverage incomplete and are reported even under `--quiet`; the
-command exits 3 unless a findings gate returns 1.
+Text blobs over `--max-file-size` (256 MiB at most) and blobs whose names are
+not plain UTF-8 text (invalid bytes or a control character) make coverage
+incomplete and are reported even under `--quiet`; the command exits 3 unless a
+findings gate returns 1. A binary blob is skipped at any size. Any other name,
+non-ASCII included, is carried exactly and scanned.
 
 ## deps
 

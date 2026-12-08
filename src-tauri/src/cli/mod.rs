@@ -1987,6 +1987,30 @@ fn render_history_text(
 
 // --------------------------------------------------------------------- deps
 
+fn render_deps_junit(
+    result: &crate::models::DependencyScanResult,
+    root: &Path,
+    gates: impl Fn(&crate::models::Vulnerability) -> bool,
+) -> Vec<u8> {
+    let mut cases = ci::advisory_cases(result, &ci::workspace_prefix(root), gates);
+    cases.extend(
+        result
+            .summary
+            .inventory_notes
+            .iter()
+            .chain(&result.summary.advisory_notes)
+            .filter(|note| !note.trim().is_empty())
+            .map(|note| ci::Case {
+                classname: "oxaudit deps".into(),
+                name: "dependency coverage incomplete".into(),
+                outcome: ci::Outcome::Error {
+                    message: note.clone(),
+                },
+            }),
+    );
+    ci::junit("oxaudit deps", &cases)
+}
+
 fn run_deps(args: &DepsArgs, quiet: bool) -> CliResult {
     if !args.path.is_dir() {
         return Err(usage(format!("{} is not a directory", args.path.display())));
@@ -2042,18 +2066,15 @@ fn run_deps(args: &DepsArgs, quiet: bool) -> CliResult {
     let rendered = match args.format {
         OutputFormat::Junit => {
             let (threshold, new_threshold) = (fail_on.threshold(), fail_on_new.threshold());
-            ci::junit(
-                "oxaudit deps",
-                &ci::advisory_cases(&result, &ci::workspace_prefix(&root), |vulnerability| {
-                    let rank = severity_rank(vulnerability.severity.as_deref().unwrap_or(""));
-                    vulnerability.review.is_none()
-                        && (threshold.is_some_and(|level| rank >= level)
-                            || (new_threshold.is_some_and(|level| rank >= level)
-                                && previous
-                                    .as_ref()
-                                    .is_some_and(|p| !p.contains(vulnerability))))
-                }),
-            )
+            render_deps_junit(&result, &root, |vulnerability| {
+                let rank = severity_rank(vulnerability.severity.as_deref().unwrap_or(""));
+                vulnerability.review.is_none()
+                    && (threshold.is_some_and(|level| rank >= level)
+                        || (new_threshold.is_some_and(|level| rank >= level)
+                            && previous
+                                .as_ref()
+                                .is_some_and(|p| !p.contains(vulnerability))))
+            })
         }
         OutputFormat::GitlabCodeQuality => {
             oxaudit_parsers::stable_json::to_vec_pretty(&Value::Array(ci::code_quality_advisories(
@@ -3214,15 +3235,9 @@ fn render_findings_text(detail: &crate::findings::domain::ScanRunDetail) -> Vec<
 }
 
 /// The shared text rendering: summary header, findings grouped by file,
-/// severity counts at the end. `scan --staged` renders through this too, so
-/// a leak looks identical whether it was found in the tree or in the index.
-fn render_scan_text(
-    summary: &crate::models::ScanSummary,
-    findings: &[crate::models::Finding],
-) -> Vec<u8> {
-    render_scan_text_with_status(summary, findings, false)
-}
-
+/// severity counts at the end and, when the run is incomplete, what was not
+/// evaluated. `scan --staged` renders through this too, so a leak looks
+/// identical whether it was found in the tree or in the index.
 fn render_scan_text_with_status(
     summary: &crate::models::ScanSummary,
     findings: &[crate::models::Finding],
@@ -3245,40 +3260,46 @@ fn render_scan_text_with_status(
         } else {
             let _ = writeln!(out, "No findings in {} file(s).", summary.files_scanned);
         }
-        return out.into_bytes();
+    } else {
+        for (file, mut findings) in findings_by_file(findings) {
+            findings.sort_by_key(|finding| (finding.line, finding.column));
+            let _ = writeln!(out, "\n{file}");
+            for finding in findings {
+                let _ = writeln!(
+                    out,
+                    "  {}:{}  {:<8} {}  [{}]{}",
+                    finding.line,
+                    finding.column,
+                    finding.severity.to_uppercase(),
+                    finding.title,
+                    finding.rule_id,
+                    finding
+                        .cwe
+                        .as_deref()
+                        .map(|cwe| format!(" {cwe}"))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "\n{} finding(s): {} critical, {} high, {} medium, {} low, {} info",
+            summary.total_findings,
+            summary.critical,
+            summary.high,
+            summary.medium,
+            summary.low,
+            summary.info
+        );
     }
 
-    for (file, mut findings) in findings_by_file(findings) {
-        findings.sort_by_key(|finding| (finding.line, finding.column));
-        let _ = writeln!(out, "\n{file}");
-        for finding in findings {
-            let _ = writeln!(
-                out,
-                "  {}:{}  {:<8} {}  [{}]{}",
-                finding.line,
-                finding.column,
-                finding.severity.to_uppercase(),
-                finding.title,
-                finding.rule_id,
-                finding
-                    .cwe
-                    .as_deref()
-                    .map(|cwe| format!(" {cwe}"))
-                    .unwrap_or_default(),
-            );
+    if incomplete {
+        let _ = writeln!(out, "\nNot evaluated:");
+        for warning in &summary.coverage_warnings {
+            let _ = writeln!(out, "{warning}");
         }
     }
-
-    let _ = writeln!(
-        out,
-        "\n{} finding(s): {} critical, {} high, {} medium, {} low, {} info",
-        summary.total_findings,
-        summary.critical,
-        summary.high,
-        summary.medium,
-        summary.low,
-        summary.info
-    );
     out.into_bytes()
 }
 
@@ -4158,6 +4179,11 @@ mod tests {
     fn run_scan_on_an_oversized_file_exits_failure_and_says_not_evaluated() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("big.js"), "a".repeat(2048)).unwrap();
+        std::fs::write(
+            project.path().join(".env"),
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        )
+        .unwrap();
         let report = project.path().join("oversized.txt");
         let args = scan_args(&[
             project.path().to_str().unwrap(),
@@ -4168,13 +4194,37 @@ mod tests {
             "--max-file-size",
             "1",
         ]);
-        assert_eq!(run_scan(&args, false).unwrap(), EXIT_FAILURE);
+        assert_eq!(run_scan(&args, true).unwrap(), EXIT_FAILURE);
         let rendered = std::fs::read_to_string(report).expect("text report");
-        assert!(rendered.contains("not evaluated"), "{rendered}");
+        assert!(rendered.contains("Not evaluated"), "{rendered}");
+        assert!(rendered.contains("big.js"), "{rendered}");
+        assert!(rendered.contains(".env"), "{rendered}");
+        assert!(rendered.contains("AWS Access Key ID"), "{rendered}");
+        assert!(rendered.contains("1 finding(s)"), "{rendered}");
         assert!(
             !rendered.contains("No findings in 0 file(s)."),
             "{rendered}"
         );
+
+        std::fs::remove_file(project.path().join(".env")).unwrap();
+        let empty_report = project.path().join("oversized-empty.txt");
+        let args = scan_args(&[
+            project.path().to_str().unwrap(),
+            "--format",
+            "text",
+            "--output",
+            empty_report.to_str().unwrap(),
+            "--max-file-size",
+            "1",
+        ]);
+        assert_eq!(run_scan(&args, true).unwrap(), EXIT_FAILURE);
+        let rendered = std::fs::read_to_string(empty_report).expect("empty text report");
+        assert!(
+            rendered.contains("No findings among the files that were evaluated"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Not evaluated"), "{rendered}");
+        assert!(rendered.contains("big.js"), "{rendered}");
     }
 
     #[test]

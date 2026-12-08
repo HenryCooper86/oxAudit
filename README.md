@@ -1237,13 +1237,15 @@ Four limits, stated because they bound what the result means:
   vendor-prefixed tokens and private keys inside comments too, but suppress
   generic `password =`-style matches there.)
 - **Bounded work.** Distinct blobs (100,000), per-blob size (1 MiB, raised by
-  `history --max-file-size`), total scanned bytes (256 MiB), and wall clock
-  (120 s) all have budgets. Exceeding one keeps the findings already collected
-  and reports `truncated` with the reason; a history that silently stopped
-  early would be worse than one that says so. Oversized blobs and names that
-  are not straightforward UTF-8 text are counted as unevaluated and make the
-  run incomplete; CLI history exits 3 for incomplete coverage unless a
-  findings gate returns 1. Non-ASCII file names are decoded and scanned.
+  `history --max-file-size`, 256 MiB at most), total scanned bytes (256 MiB),
+  and wall clock (120 s) all have budgets. Exceeding one keeps the findings
+  already collected and reports `truncated` with the reason; a history that
+  silently stopped early would be worse than one that says so. Oversized text
+  blobs and blobs whose names are not plain UTF-8 text are counted as
+  unevaluated and make the run incomplete; CLI history exits 3 for incomplete
+  coverage unless a findings gate returns 1. A binary blob is skipped at any
+  size. Any other name, non-ASCII included, is carried exactly by the
+  NUL-delimited listing and scanned.
 - **No introducing commit.** Which commit first carried a blob is not computed
   — per-object `--find-object` walks are prohibitively expensive on real
   histories, and "rotate, then purge" does not need it. `git log --all --

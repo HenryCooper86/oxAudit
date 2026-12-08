@@ -756,6 +756,110 @@ fn completion_is_atomic_allowlisted_and_idempotent() {
 }
 
 #[test]
+fn retry_recognises_a_stored_incomplete_completion_instead_of_failing_forever() {
+    // The first retry_save persists an incomplete completion and commits it;
+    // the post-completion policy refresh then fails, so the pending save
+    // survives and the next retry re-enters complete_run with the identical
+    // detail. That retry must recognise the stored `incomplete` row the same
+    // way it recognises a stored `completed` one.
+    let repository = FindingsRepository::open_in_memory().expect("open repository");
+    prepare_run(&repository, "incomplete-retry");
+    let mut incomplete = run_detail(
+        "incomplete-retry",
+        RunStatus::Incomplete,
+        vec![finding(
+            "incomplete-retry-observation",
+            "incomplete-retry-fingerprint",
+        )],
+    );
+    incomplete.completed_at = Some("2026-08-20T10:00:07Z".into());
+    let coverage = CoverageManifest::from_entries([("src/config.rs", ["secret"])]);
+
+    let first = repository
+        .complete_run(&incomplete, &coverage)
+        .expect("store incomplete completion");
+    assert_eq!(first.status, RunStatus::Incomplete);
+
+    let retried = repository
+        .complete_run(&incomplete, &coverage)
+        .expect("retry must recognise the stored incomplete run");
+
+    assert_eq!(retried.status, RunStatus::Incomplete);
+    assert_eq!(retried.findings.len(), 1);
+    assert_eq!(retried.findings[0].observation_run_id, "incomplete-retry");
+    assert_eq!(retried.findings[0].diff_status, None);
+    assert_eq!(
+        retried.completed_at.as_deref(),
+        Some("2026-08-20T10:00:07Z")
+    );
+    let loaded = repository
+        .load_run("incomplete-retry")
+        .expect("load retried run");
+    assert_eq!(loaded.status, RunStatus::Incomplete);
+    assert_eq!(loaded.findings.len(), 1);
+}
+
+#[test]
+fn a_retry_of_a_different_completion_is_refused_and_leaves_the_stored_one() {
+    // The same run id with other content is not this run's retry: the
+    // stored completion stays as it is, and the caller is told instead of
+    // being handed a result it did not scan.
+    let repository = FindingsRepository::open_in_memory().expect("open repository");
+    prepare_run(&repository, "divergent-retry");
+    let mut stored_detail = run_detail(
+        "divergent-retry",
+        RunStatus::Incomplete,
+        vec![finding(
+            "divergent-retry-observation",
+            "divergent-retry-fingerprint",
+        )],
+    );
+    stored_detail.completed_at = Some("2026-08-20T10:00:07Z".into());
+    let coverage = CoverageManifest::from_entries([("src/config.rs", ["secret"])]);
+    repository
+        .complete_run(&stored_detail, &coverage)
+        .expect("store the completion");
+
+    let mut later = stored_detail.clone();
+    later.completed_at = Some("2026-08-20T10:00:08Z".into());
+    let error = repository
+        .complete_run(&later, &coverage)
+        .expect_err("another completion time is another completion");
+    assert_eq!(
+        error.code,
+        crate::findings::error::ErrorCode::DataOperationFailed
+    );
+
+    let mut other_findings = stored_detail.clone();
+    other_findings.findings = vec![finding(
+        "divergent-retry-observation",
+        "another-fingerprint",
+    )];
+    assert!(repository.complete_run(&other_findings, &coverage).is_err());
+
+    let mut complete = stored_detail.clone();
+    complete.status = RunStatus::Completed;
+    assert!(repository.complete_run(&complete, &coverage).is_err());
+
+    let loaded = repository.load_run("divergent-retry").expect("load run");
+    assert_eq!(loaded.status, RunStatus::Incomplete);
+    assert_eq!(loaded.completed_at.as_deref(), Some("2026-08-20T10:00:07Z"));
+    assert_eq!(loaded.findings.len(), 1);
+    assert_eq!(
+        loaded.findings[0].fingerprint,
+        "divergent-retry-fingerprint"
+    );
+
+    // The stored completion in another spelling of its time is its own retry.
+    let mut respelled = stored_detail.clone();
+    respelled.completed_at = Some("2026-08-20T10:00:07+00:00".into());
+    let retried = repository
+        .complete_run(&respelled, &coverage)
+        .expect("the stored completion is recognised");
+    assert_eq!(retried.findings.len(), 1);
+}
+
+#[test]
 fn failed_completion_rolls_back_observations_and_leaves_run_running() {
     let repository = FindingsRepository::open_in_memory().expect("open repository");
     prepare_run(&repository, "run-rollback");
