@@ -572,6 +572,11 @@ struct HistoryArgs {
     /// credential on the wire.
     #[arg(long)]
     validate_secrets: bool,
+
+    /// Read blobs of up to this size, in kilobytes. Defaults to 1024. Larger
+    /// blobs are not evaluated and make the run incomplete.
+    #[arg(long, value_name = "KB")]
+    max_file_size: Option<u64>,
 }
 
 #[derive(Args, Debug)]
@@ -1785,13 +1790,21 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
     let service = FindingsService::new(repository);
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let events = StderrEvents { quiet };
-    let outcome = block_on(crate::commands::history::scan_history_workflow(
-        service.repository(),
-        args.path.to_string_lossy().into_owned(),
-        args.validate_secrets,
-        &cancel,
-        &events,
-    ))
+    let max_blob_bytes = args
+        .max_file_size
+        .unwrap_or(1024)
+        .max(1)
+        .saturating_mul(1024);
+    let outcome = block_on(
+        crate::commands::history::scan_history_workflow_with_blob_limit(
+            service.repository(),
+            args.path.to_string_lossy().into_owned(),
+            args.validate_secrets,
+            max_blob_bytes,
+            &cancel,
+            &events,
+        ),
+    )
     .map_err(failure)?;
     let validation_summary = outcome.validation.as_ref();
     if !quiet {
@@ -3830,6 +3843,7 @@ mod tests {
             baseline: None,
             fail_on_new: FailOn::None,
             validate_secrets: false,
+            max_file_size: None,
         };
 
         let text_report = output.path().join("history.txt");
@@ -3845,6 +3859,18 @@ mod tests {
         assert!(!text.contains("No secrets in history"));
         assert!(text.contains("unevaluated blobs remain unknown"));
         assert!(text.contains("1 blob(s) over the 1 MiB limit were not evaluated"));
+        assert!(text.contains("--max-file-size"));
+
+        // The remedy the note names: with the limit raised the blob is read,
+        // its credential found, and the run no longer incomplete.
+        let raised_report = output.path().join("history-raised.json");
+        let mut raised = args(OutputFormat::Json, raised_report.clone(), FailOn::None);
+        raised.max_file_size = Some(2048);
+        assert_eq!(run_history(&raised, true).unwrap(), EXIT_OK);
+        let raised: Value = serde_json::from_slice(&std::fs::read(raised_report).unwrap()).unwrap();
+        assert_eq!(raised["state"], "completed");
+        assert_eq!(raised["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(raised["summary"]["blobsSkipped"], 0);
 
         std::fs::write(
             root.path().join("small.env"),

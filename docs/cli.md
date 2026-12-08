@@ -195,6 +195,11 @@ oxaudit-cli history [OPTIONS] <PATH>
 | `--baseline <FILE>` | — | A previous `history --format json` report to compare against |
 | `--fail-on-new <SEVERITY>` | `none` | Exit 1 only for findings this run added over `--baseline` |
 | `--validate-secrets` | off | Send each found credential to its own provider (fixed endpoints, TLS) and record whether it was accepted. Opt-in: a default run never puts a credential on the wire |
+| `--max-file-size <KB>` | `1024` | Read blobs of up to this size. Larger blobs are not evaluated |
+
+Blobs over `--max-file-size` and names that are not straightforward UTF-8
+text make coverage incomplete and are reported even under `--quiet`; the
+command exits 3 unless a findings gate returns 1.
 
 ## deps
 

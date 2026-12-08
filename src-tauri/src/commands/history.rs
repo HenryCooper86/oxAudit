@@ -95,6 +95,7 @@ fn save_projection(
     repository: &crate::findings::repository::FindingsRepository,
     identity: &oxaudit_domain::RunId,
     outcome: &HistoryScanResponse,
+    max_blob_bytes: u64,
 ) -> Result<(), String> {
     let mut payload = serde_json::to_value(outcome).map_err(|error| error.to_string())?;
     // The immutable projection carries observations; canonical lifecycle state
@@ -105,19 +106,41 @@ fn save_projection(
         .remove("state");
     payload.as_object_mut().expect("history response is an object").insert("coverage".into(), json!({
         "scope":"unique reachable blobs; no dangling objects; first enumerated path per blob",
-        "maxBlobBytes":1048576, "maxTotalTextBytes":268435456, "maxBlobs":100000,
+        "maxBlobBytes":max_blob_bytes, "maxTotalTextBytes":268435456, "maxBlobs":100000,
         "maxFindings":10000, "filteredOversizedBlobCount":outcome.filtered_oversized_blob_count,
-        "notes":"Oversized blobs filtered by Git and C-quoted paths are counted in blobsSkipped and explained by limitNote. Non-UTF-8 blobs are skipped without implying incomplete coverage."
+        "notes":"Oversized blobs filtered by Git are counted in blobsSkipped and explained by limitNote. Non-UTF-8 blobs are skipped without implying incomplete coverage."
     }));
     repository
         .canonical_save_projection(identity, "history", 1, &payload)
         .map_err(|error| error.to_string())
 }
 
+/// The desktop history scan: the workflow with the default blob limit.
 pub(crate) async fn scan_history_workflow(
     repository: &crate::findings::repository::FindingsRepository,
     path: String,
     validate_secrets: bool,
+    cancel: &Arc<AtomicBool>,
+    events: &dyn ScanEventSink,
+) -> Result<HistoryScanResponse, String> {
+    scan_history_workflow_with_blob_limit(
+        repository,
+        path,
+        validate_secrets,
+        crate::history::DEFAULT_MAX_BLOB_BYTES,
+        cancel,
+        events,
+    )
+    .await
+}
+
+/// `history` for the desktop and the CLI. `max_blob_bytes` is the largest
+/// blob read; blobs Git omits above it are counted as not evaluated.
+pub(crate) async fn scan_history_workflow_with_blob_limit(
+    repository: &crate::findings::repository::FindingsRepository,
+    path: String,
+    validate_secrets: bool,
+    max_blob_bytes: u64,
     cancel: &Arc<AtomicBool>,
     events: &dyn ScanEventSink,
 ) -> Result<HistoryScanResponse, String> {
@@ -152,7 +175,7 @@ pub(crate) async fn scan_history_workflow(
         let cancellation = cancel.clone();
         // Await the blocking task: cancellation stops Git and the bounded
         // producer queue rather than merely dropping this await.
-        let mut outcome = tokio::task::spawn_blocking(move || crate::history::scan_history_secrets_cancellable(&target, validate_secrets, &cancellation))
+        let mut outcome = tokio::task::spawn_blocking(move || crate::history::scan_history_secrets_cancellable(&target, validate_secrets, &cancellation, max_blob_bytes))
             .await.map_err(|error| format!("history scan task failed: {error}"))??;
         outcome.cancelled |= cancel.load(Ordering::SeqCst);
         managed.as_mut().expect("history run exists").transition(RunState::Normalizing, epoch_millis()).map_err(|error| error.to_string())?;
@@ -189,7 +212,7 @@ pub(crate) async fn scan_history_workflow(
             observations.push(observation);
         }
         managed.as_mut().expect("history run exists").append_observations(observations).map_err(|error| error.to_string())?;
-        managed.as_mut().expect("history run exists").warning("history_scope", "Historical Git object locations do not identify current working-tree content. Oversized filtered blobs and C-quoted paths are counted in coverage; dangling objects are not covered.");
+        managed.as_mut().expect("history run exists").warning("history_scope", "Historical Git object locations do not identify current working-tree content. Oversized filtered blobs and names that are not straightforward UTF-8 text are counted in coverage; dangling objects are not covered.");
         if let Some(note) = &outcome.limit_note { managed.as_mut().expect("history run exists").warning("history_coverage", note.clone()); }
         managed.as_mut().expect("history run exists").transition(RunState::Assessing, epoch_millis()).map_err(|error| error.to_string())?;
         managed.as_mut().expect("history run exists").transition(RunState::Persisting, epoch_millis()).map_err(|error| error.to_string())?;
@@ -198,7 +221,7 @@ pub(crate) async fn scan_history_workflow(
             filtered_oversized_blob_count: outcome.filtered_oversized_blob_count,
             truncated: outcome.truncated || state != RunState::Completed, limit_note: outcome.limit_note, duration_ms: started.elapsed().as_millis() as u64,
             validation_enabled: validate_secrets, validation, git_context: outcome.git_context, blobs: outcome.blobs, finding_blob_ids: outcome.finding_blob_ids };
-        save_projection(repository, &identity, &response)?;
+        save_projection(repository, &identity, &response, max_blob_bytes)?;
         if state == RunState::Completed {
             if cancel.load(Ordering::SeqCst) { return Err("history scan cancelled".into()); }
             managed.as_mut().expect("history run exists").complete_in_place(epoch_millis()).map_err(|error| error.to_string())?;
@@ -236,7 +259,9 @@ pub(crate) async fn scan_history_workflow(
                 .map_err(|persist| persist.to_string())?
                 .is_none()
             {
-                if let Err(persist) = save_projection(repository, &identity, &fallback) {
+                if let Err(persist) =
+                    save_projection(repository, &identity, &fallback, max_blob_bytes)
+                {
                     run.warning("history_projection_unavailable", persist);
                 }
             }

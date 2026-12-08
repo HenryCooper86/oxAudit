@@ -49,8 +49,9 @@ use crate::models::Finding;
 const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
 /// Unique blobs considered. Mirrors the working-tree path budget.
 const MAX_BLOBS: usize = 100_000;
-/// Per-blob cap; the same default the working-tree CLI gives `--max-file-size`.
-const MAX_BLOB_BYTES: u64 = 1024 * 1024;
+/// Per-blob cap unless `history --max-file-size` raises it. The same default
+/// the working-tree CLI gives `--max-file-size`.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 1024 * 1024;
 /// Total scanned text across the whole history before the scan stops early.
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Findings kept before the scan stops early. A history with more leaked
@@ -144,9 +145,9 @@ pub struct HistoryScanOutcome {
     /// Distinct blobs whose content was scanned.
     pub blobs_scanned: usize,
     /// Blobs skipped: oversized, non-UTF-8, non-blob objects at a path
-    /// (trees), or C-quoted non-straightforward names.
+    /// (trees), or names that are not straightforward UTF-8 text.
     pub blobs_skipped: usize,
-    /// Distinct blobs Git omitted because they exceed MAX_BLOB_BYTES.
+    /// Distinct blobs Git omitted because they exceed the blob limit.
     pub filtered_oversized_blob_count: usize,
     /// True when a budget stopped the scan early or selected blobs were not
     /// evaluated. Findings collected so far are returned, never discarded.
@@ -171,13 +172,21 @@ pub fn scan_history_secrets_with_options(
     root: &Path,
     collect_raw_secrets: bool,
 ) -> Result<HistoryScanOutcome, String> {
-    scan_history_secrets_cancellable(root, collect_raw_secrets, &AtomicBool::new(false))
+    scan_history_secrets_cancellable(
+        root,
+        collect_raw_secrets,
+        &AtomicBool::new(false),
+        DEFAULT_MAX_BLOB_BYTES,
+    )
 }
 
+/// Scan every blob reachable from any ref for leaked credentials, reading
+/// at most `max_blob_bytes` of each.
 pub fn scan_history_secrets_cancellable(
     root: &Path,
     collect_raw_secrets: bool,
     cancel: &AtomicBool,
+    max_blob_bytes: u64,
 ) -> Result<HistoryScanOutcome, String> {
     check_cancel(cancel)?;
     let target = root.canonicalize().map_err(|_| UNAVAILABLE.to_owned())?;
@@ -187,8 +196,13 @@ pub fn scan_history_secrets_cancellable(
     let deadline = Instant::now() + TIMEOUT;
 
     let (head_before, refs_before) = read_context(&target, deadline, cancel)?;
-    let (mut outcome, identities) =
-        scan_history_secrets_bounded(&target, deadline, collect_raw_secrets, cancel)?;
+    let (mut outcome, identities) = scan_history_secrets_bounded(
+        &target,
+        deadline,
+        collect_raw_secrets,
+        cancel,
+        max_blob_bytes,
+    )?;
     let note = outcome.limit_note.take();
     dedupe_revisions(&mut outcome.findings, &identities);
     drop(identities);
@@ -361,19 +375,23 @@ fn scan_history_secrets_bounded(
     deadline: Instant,
     collect_raw_secrets: bool,
     cancel: &AtomicBool,
+    max_blob_bytes: u64,
 ) -> Result<(HistoryScanOutcome, HashMap<String, [u8; 32]>), String> {
-    let candidates = enumerate_history_blobs(target, deadline, cancel)?;
+    // No single blob is read larger than the whole scan's text budget.
+    let max_blob_bytes = max_blob_bytes.min(MAX_TOTAL_BYTES);
+    let candidates = enumerate_history_blobs(target, deadline, cancel, max_blob_bytes)?;
     let mut truncated_note = candidates.truncation_note;
     let mut coverage_notes = Vec::new();
     if candidates.filtered_oversized_count > 0 {
         coverage_notes.push(format!(
-            "{} blob(s) over the 1 MiB limit were not evaluated; history coverage admits blobs up to 1 MiB",
-            candidates.filtered_oversized_count
+            "{} blob(s) over the {} limit were not evaluated; raise the limit with --max-file-size to evaluate them",
+            candidates.filtered_oversized_count,
+            blob_limit_label(max_blob_bytes)
         ));
     }
     if candidates.skipped_count > 0 {
         coverage_notes.push(format!(
-            "{} blob(s) with C-quoted paths were not evaluated; straightforward UTF-8 paths are required to evaluate them",
+            "{} blob(s) with names that are not straightforward UTF-8 text were not evaluated",
             candidates.skipped_count
         ));
     }
@@ -387,7 +405,7 @@ fn scan_history_secrets_bounded(
         .filter(|(oid, _)| seen.insert(oid.clone()))
         .collect();
 
-    let mut batch = spawn_batch_reader(target, &by_oid)?;
+    let mut batch = spawn_batch_reader(target, &by_oid, max_blob_bytes)?;
     let mut findings: Vec<Finding> = Vec::new();
     let mut raw_secrets: Vec<crate::secrets_validation::RawSecret> = Vec::new();
     let mut blobs_scanned = 0usize;
@@ -572,12 +590,12 @@ fn enumerate_history_blobs(
     target: &Path,
     deadline: Instant,
     cancel: &AtomicBool,
+    max_blob_bytes: u64,
 ) -> Result<Enumeration, String> {
-    let filter = format!("--filter=blob:limit={MAX_BLOB_BYTES}");
-    // Quoting is forced on. The parser below relies on Git C-quoting every
-    // name that is not straightforward UTF-8, and a repository's own
-    // `core.quotePath=false` would send those bytes raw instead, to be read
-    // as a path under replacement characters.
+    let filter = format!("--filter=blob:limit={max_blob_bytes}");
+    // Quoting is forced on so that bytes that are not UTF-8 never arrive raw,
+    // to be read as a path under replacement characters. It also C-quotes
+    // every non-ASCII name, which is decoded again below.
     let bytes = git_output(
         target,
         &[
@@ -619,20 +637,25 @@ fn enumerate_history_blobs(
         if path.is_empty() {
             continue;
         }
-        // rev-list C-quotes any name that is not straightforward UTF-8 text;
-        // those entries keep their quoted form and are not scanned rather than
-        // reported under an invented path.
-        if path.starts_with('"') {
-            skipped += 1;
-            continue;
-        }
+        // Every non-ASCII name arrives C-quoted. The form is reversible, so
+        // the name is decoded and its blob scanned under the real path; only
+        // a name that is not straightforward UTF-8 text stays skipped rather
+        // than reported under an invented path.
+        let path = match unquote_c_style(path) {
+            Ok(path) => path,
+            Err(name) if name.starts_with('"') => {
+                skipped += 1;
+                continue;
+            }
+            Err(name) => name.to_owned(),
+        };
         if entries.len() >= MAX_BLOBS {
             truncated.get_or_insert_with(|| {
                 format!("object budget of {MAX_BLOBS} distinct paths reached")
             });
             break;
         }
-        entries.push((oid.to_owned(), path.to_owned()));
+        entries.push((oid.to_owned(), path));
     }
     Ok(Enumeration {
         entries,
@@ -642,8 +665,85 @@ fn enumerate_history_blobs(
     })
 }
 
+/// How the per-blob limit reads in a coverage note: whole mebibytes when it
+/// is one, kilobytes otherwise.
+fn blob_limit_label(max_blob_bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if max_blob_bytes.is_multiple_of(MIB) {
+        format!("{} MiB", max_blob_bytes / MIB)
+    } else {
+        format!("{} KB", max_blob_bytes / 1024)
+    }
+}
+
+/// Decode a path Git C-quoted in `rev-list --objects` output (`\ooo` for
+/// every byte above 0x7F, `\"`, `\\` and the usual letter escapes). `Ok` only
+/// when the name decodes to straightforward UTF-8 text, the one form a
+/// historical artifact is reported under. Anything else comes back as `Err`
+/// carrying the input unchanged, a path that was not quoted included.
+fn unquote_c_style(path: &str) -> Result<String, &str> {
+    let Some(body) = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+    else {
+        return Err(path);
+    };
+    let bytes = body.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&escape) = bytes.get(index) else {
+            return Err(path);
+        };
+        index += 1;
+        let value = match escape {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            b'\\' | b'"' => escape,
+            b'0'..=b'7' => {
+                let mut value = u32::from(escape - b'0');
+                for _ in 0..2 {
+                    match bytes.get(index) {
+                        Some(digit @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(digit - b'0');
+                            index += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                // Git writes three digits; a value past one byte is not its.
+                let Ok(value) = u8::try_from(value) else {
+                    return Err(path);
+                };
+                value
+            }
+            _ => return Err(path),
+        };
+        decoded.push(value);
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| path)?;
+    if decoded.chars().all(|character| !character.is_control()) {
+        Ok(decoded)
+    } else {
+        Err(path)
+    }
+}
+
 /// Spawn `git cat-file --batch` with a writer thread feeding every candidate
 /// oid and a reader thread parsing the response stream into whole blobs.
+/// Blobs over `max_blob_bytes` are drained unread: `rev-list` already omits
+/// them, and this keeps the stream aligned should it ever list one.
 ///
 /// The reader enforces the protocol (header, exactly `size` bytes, LF) so the
 /// stream can never desynchronize; the main thread enforces budgets and kills
@@ -671,6 +771,7 @@ impl Drop for BatchReader {
 fn spawn_batch_reader(
     target: &Path,
     by_oid: &HashMap<String, String>,
+    max_blob_bytes: u64,
 ) -> Result<BatchReader, String> {
     let mut command = hardened_git_command(target);
     command
@@ -696,7 +797,7 @@ fn spawn_batch_reader(
         // waiting for more requests.
     });
     let paths: HashMap<String, String> = by_oid.clone();
-    // At most two queued 1 MiB blobs plus the reader/consumer's current blob.
+    // At most two queued blobs at the limit, plus the reader/consumer's current one.
     let (sender, receiver) =
         mpsc::sync_channel::<Result<Option<HistoryBlob>, String>>(READ_AHEAD_BLOBS);
     let reader = std::thread::spawn(move || {
@@ -727,7 +828,7 @@ fn spawn_batch_reader(
                 let _ = sender.send(Err("Malformed Git history blob size".into()));
                 break;
             };
-            if kind != "blob" || size > MAX_BLOB_BYTES {
+            if kind != "blob" || size > max_blob_bytes {
                 // Content plus the unconditional trailing LF, so the stream
                 // stays aligned on the next header.
                 if size
@@ -835,7 +936,13 @@ mod tests {
     fn pre_cancelled_history_never_starts_git_work() {
         let root = repository_with_leak();
         let cancelled = std::sync::atomic::AtomicBool::new(true);
-        let error = scan_history_secrets_cancellable(root.path(), false, &cancelled).unwrap_err();
+        let error = scan_history_secrets_cancellable(
+            root.path(),
+            false,
+            &cancelled,
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .unwrap_err();
         assert!(error.contains("cancelled"));
     }
 
@@ -893,10 +1000,15 @@ mod tests {
             root.path(),
             Instant::now() + Duration::from_secs(10),
             &cancel,
+            DEFAULT_MAX_BLOB_BYTES,
         )
         .unwrap();
-        let mut batch =
-            spawn_batch_reader(root.path(), &candidates.entries.into_iter().collect()).unwrap();
+        let mut batch = spawn_batch_reader(
+            root.path(),
+            &candidates.entries.into_iter().collect(),
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_secs(1));
         assert!(
             batch.child.try_wait().unwrap().is_none(),
@@ -1028,7 +1140,7 @@ mod tests {
             &["config", "user.email", "test@example.invalid"],
         );
         git(temp.path(), &["config", "user.name", "Test"]);
-        let mut content = "A".repeat(MAX_BLOB_BYTES as usize);
+        let mut content = "A".repeat(DEFAULT_MAX_BLOB_BYTES as usize);
         content.push_str(&format!("\nAWS_ACCESS_KEY_ID={LEAKED_KEY}\n"));
         fs::write(temp.path().join("oversized.env"), content).unwrap();
         git(temp.path(), &["add", "."]);
@@ -1236,6 +1348,103 @@ mod tests {
         assert!(outcome
             .limit_note
             .as_deref()
-            .is_some_and(|note| note.contains("1 blob(s) with C-quoted paths were not evaluated")));
+            .is_some_and(|note| note.contains(
+                "1 blob(s) with names that are not straightforward UTF-8 text were not evaluated"
+            )));
+    }
+
+    #[test]
+    fn a_blob_with_a_non_ascii_name_is_scanned_under_its_real_name() {
+        // Every non-ASCII name arrives C-quoted. Decoding it evaluates the
+        // blob instead of leaving it counted as not evaluated.
+        let temp = repository_with_leak();
+        let name = "clés-部署.env";
+        fs::write(
+            temp.path().join(name),
+            format!("AWS_ACCESS_KEY_ID={LEAKED_KEY}\n"),
+        )
+        .unwrap();
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "non-ascii name"]);
+        let outcome = scan_history_secrets_with_options(temp.path(), false).expect("history scan");
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|finding| finding.file_path == name),
+            "{:?}",
+            outcome
+                .findings
+                .iter()
+                .map(|finding| &finding.file_path)
+                .collect::<Vec<_>>()
+        );
+        assert!(outcome.blobs.iter().any(|blob| blob.path == name));
+        assert!(
+            !outcome
+                .limit_note
+                .as_deref()
+                .is_some_and(|note| note.contains("not straightforward")),
+            "{:?}",
+            outcome.limit_note
+        );
+        assert!(!outcome.truncated, "{:?}", outcome.limit_note);
+    }
+
+    #[test]
+    fn a_c_quoted_name_decodes_only_to_straightforward_utf8_text() {
+        use super::unquote_c_style;
+        assert_eq!(
+            unquote_c_style(r#""caf\303\251.md""#).as_deref(),
+            Ok("café.md")
+        );
+        assert_eq!(
+            unquote_c_style(r#""quote\"and\\slash""#).as_deref(),
+            Ok("quote\"and\\slash")
+        );
+        assert_eq!(unquote_c_style(r#""plain""#).as_deref(), Ok("plain"));
+        // A control character, invalid UTF-8 or a byte Git never writes keeps
+        // the quoted form, as does a path that was not quoted at all.
+        for undecodable in [
+            r#""tab\tsep""#,
+            r#""del\177""#,
+            r#""keys-\377.env""#,
+            r#""\777""#,
+            "src/deploy.sh",
+        ] {
+            assert_eq!(unquote_c_style(undecodable).as_deref(), Err(&undecodable));
+        }
+    }
+
+    #[test]
+    fn a_raised_blob_limit_evaluates_a_blob_the_default_limit_skips() {
+        let temp = tempfile::tempdir().unwrap();
+        git(temp.path(), &["init", "-b", "main"]);
+        git(
+            temp.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(temp.path(), &["config", "user.name", "Test"]);
+        let mut content = "A".repeat(DEFAULT_MAX_BLOB_BYTES as usize);
+        content.push_str(&format!("\nAWS_ACCESS_KEY_ID={LEAKED_KEY}\n"));
+        fs::write(temp.path().join("oversized.env"), content).unwrap();
+        git(temp.path(), &["add", "."]);
+        git(temp.path(), &["commit", "-m", "oversized blob"]);
+
+        let cancel = AtomicBool::new(false);
+        let outcome = scan_history_secrets_cancellable(
+            temp.path(),
+            false,
+            &cancel,
+            2 * DEFAULT_MAX_BLOB_BYTES,
+        )
+        .expect("history scan");
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|finding| finding.file_path == "oversized.env"));
+        assert_eq!(outcome.blobs_scanned, 1);
+        assert_eq!(outcome.filtered_oversized_blob_count, 0);
+        assert!(!outcome.truncated, "{:?}", outcome.limit_note);
     }
 }
