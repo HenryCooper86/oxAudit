@@ -59,6 +59,7 @@ Frontend (`src/`): all backend calls go through `src/lib/api.ts`; `src/lib/trans
 - Detection works offline; advisory enrichment is separate.
 - Project config lives in `.oxaudit/` (`policy.json` for reviewed suppressions with reason and expiry). Git inspection is read-only with a cleared environment; `scan --staged` scans index blobs.
 - Live-target template scans send traffic only to targets the user named, after a per-run authorization acknowledgement that is recorded and never remembered; the headless server refuses them unless started with `--allow-live-targets`. All outbound connections go through `livenet/`.
+- The headless server refuses API changes to the binary-scanner settings that name programs it runs (`binaryScannerPath`, `grypePath`, `binaryScannerRuntime`) unless started with `--allow-tool-paths`, so a token holder cannot make the server run a program.
 - Never rely on `serde_json` map order: yara-x enables `preserve_order` workspace-wide. Sort explicitly (`oxaudit_parsers::canonical_json`, `sorted_entries`) so results and digests match builds without it.
 - Design tokens/theme rules: `docs/design-system.md` (covered by `tests/designSystem.test.ts`, `tests/themeContrast.test.ts`).
 

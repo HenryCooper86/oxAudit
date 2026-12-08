@@ -635,7 +635,7 @@ export interface ScanSummary {
   rulesFired: Record<string, number>;
 }
 
-export type AnalysisTier = "text" | "syntax";
+export type AnalysisTier = "text" | "syntax" | "unknown";
 
 export interface Finding {
   id: string;
@@ -663,7 +663,8 @@ export interface Finding {
   /**
    * How far oxAudit could qualify this match. `syntax` means a grammar parsed
    * the file and the match sits in code; `text` means the rule matched raw file
-   * text with no grammar available for the language.
+   * text with no grammar available for the language; `unknown` means the build
+   * could not analyse the language, so the match could not be qualified.
    */
   analysis: AnalysisTier;
   /**
@@ -705,6 +706,12 @@ export interface ReviewRecord {
   policyHash: string | null;
   updatedAt: string;
   supersededAt: string | null;
+  /**
+   * Line of the reviewed occurrence when the review was recorded: the anchor
+   * that keeps a suppression on its own twin. Absent on records written before
+   * it existed. Never supplied by the GUI; the backend records it.
+   */
+  anchorLine?: number | null;
 }
 
 export interface ScanRunDetail {
@@ -1409,6 +1416,8 @@ export interface HistoryScanResult {
   blobsSkipped: number;
   truncated: boolean;
   limitNote: string | null;
+  /** Exact count of blobs over the per-blob size cap, when the run recorded one. */
+  filteredOversizedBlobCount?: number;
   /** Present only when live validation was opted into for this run. */
   validation: HistoryValidationSummary | null;
 }

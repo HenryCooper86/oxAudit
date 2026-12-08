@@ -1,12 +1,15 @@
 "use strict";
 /**
  * The JSON contract of `oxaudit-cli scan <dir> --format json --quiet`:
- * `{ "summary": ScanSummary, "findings": Finding[] }` on stdout. Parsing lives
- * here, away from the `vscode` API, so it can be tested under plain node.
+ * `{ "summary": ScanSummary, "findings": Finding[], "persistence": … }` on
+ * stdout. Parsing lives here, away from the `vscode` API, so it can be
+ * tested under plain node.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseReport = parseReport;
+exports.coverageIncomplete = coverageIncomplete;
 exports.describeCoverage = describeCoverage;
+exports.describeUnsavedRun = describeUnsavedRun;
 function isFinding(value) {
     if (typeof value !== 'object' || value === null) {
         return false;
@@ -37,6 +40,10 @@ function readCoverage(value) {
             : [],
     };
 }
+function readPersistence(value) {
+    const persistence = (typeof value === 'object' && value !== null ? value : {});
+    return typeof persistence.status === 'string' ? { status: persistence.status } : undefined;
+}
 function parseReport(stdout) {
     let parsed;
     try {
@@ -53,17 +60,37 @@ function parseReport(stdout) {
     if (!Array.isArray(findings) || !findings.every(isFinding)) {
         throw new Error('oxaudit-cli output has an unexpected "findings" shape.');
     }
-    return { coverage: readCoverage(report.summary), findings };
+    return { coverage: readCoverage(report.summary), findings, persistence: readPersistence(report.persistence) };
+}
+/** Whether the coverage picture is authoritative: every count reported and
+ * nothing warns that coverage is partial. */
+function coverageIncomplete(coverage) {
+    return (coverage.filesScanned === undefined ||
+        coverage.filesSkipped === undefined ||
+        coverage.coverageWarnings.length > 0);
 }
 /** Tooltip lines about what the scan did and did not evaluate. */
 function describeCoverage(coverage) {
     const lines = [];
+    const scanned = coverage.filesScanned !== undefined ? String(coverage.filesScanned) : "unknown";
+    const skipped = coverage.filesSkipped !== undefined ? String(coverage.filesSkipped) : "unknown";
     if (coverage.filesScanned !== undefined || coverage.filesSkipped !== undefined) {
-        lines.push(`Scanned ${coverage.filesScanned ?? 0} files; ${coverage.filesSkipped ?? 0} were not evaluated (skipped).`);
+        lines.push(`Scanned ${scanned} files; ${skipped} were not evaluated (skipped).`);
     }
     if (coverage.coverageWarnings.length > 0) {
         lines.push('Coverage notes:', ...coverage.coverageWarnings.map((warning) => `- ${warning}`));
     }
     return lines;
+}
+/**
+ * The sentence for a run whose results did not reach the database, or
+ * `undefined` when they did or the report said nothing about it. A clean
+ * shield over an unsaved run would say the scan's record outlived the editor.
+ */
+function describeUnsavedRun(report) {
+    if (report.persistence === undefined || report.persistence.status === 'saved') {
+        return undefined;
+    }
+    return 'The scan finished, but its results were not saved: they will not appear in the workbench history. Scan again.';
 }
 //# sourceMappingURL=report.js.map

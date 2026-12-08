@@ -604,6 +604,23 @@ fn render_summary(summary: &portfolio::PortfolioSummary, entries: &[ProjectEntry
     out
 }
 
+/// `portfolio summary` exit code. A deny finding (1) outranks an unevaluated
+/// project (3), which outranks a clean pass. Without `--fail-on-deny` there is
+/// no gate at all.
+fn portfolio_exit(fail_on_deny: bool, entries: usize, failing: usize, broken: usize) -> i32 {
+    if !fail_on_deny {
+        EXIT_OK
+    } else if failing > 0 {
+        EXIT_FINDINGS
+    } else if entries == 0 || broken > 0 {
+        // A gate over no evaluated projects is not a passing gate, and a
+        // project whose committed policy was invalid was not judged either.
+        EXIT_FAILURE
+    } else {
+        EXIT_OK
+    }
+}
+
 pub(super) fn run_portfolio(command: &PortfolioCommand) -> CliResult {
     match command {
         PortfolioCommand::Summary {
@@ -618,14 +635,28 @@ pub(super) fn run_portfolio(command: &PortfolioCommand) -> CliResult {
                 render_summary(&summary, &entries)
             };
             emit(source, &summary, text)?;
-            Ok(if entries.is_empty() && *fail_on_deny {
-                // A gate over no evaluated projects is not a passing gate.
-                EXIT_FAILURE
-            } else if *fail_on_deny && summary.totals.failing_projects > 0 {
-                EXIT_FINDINGS
-            } else {
-                EXIT_OK
-            })
+            // A project whose policy was invalid is inventoried but not
+            // judged: the note from `load_policy` is the only marker that
+            // distinguishes it from a project that simply has no policy,
+            // which stays the documented empty default.
+            let broken = entries
+                .iter()
+                .filter(|entry| {
+                    !entry.report.summary.policy.loaded
+                        && entry
+                            .report
+                            .summary
+                            .notes
+                            .iter()
+                            .any(|note| note.contains("was ignored"))
+                })
+                .count();
+            Ok(portfolio_exit(
+                *fail_on_deny,
+                entries.len(),
+                summary.totals.failing_projects,
+                broken,
+            ))
         }
         PortfolioCommand::Components { source, limit } => {
             use std::fmt::Write as _;
@@ -871,5 +902,20 @@ mod tests {
             .find(|case| case.name.contains("readline"))
             .expect("deny case");
         assert!(matches!(&deny.outcome, ci::Outcome::Failed { .. }));
+    }
+
+    #[test]
+    fn portfolio_fail_on_deny_fails_a_broken_policy_but_not_a_missing_one() {
+        use super::{EXIT_FAILURE, EXIT_FINDINGS, EXIT_OK};
+        // A clean gate over judged projects passes.
+        assert_eq!(portfolio_exit(true, 3, 0, 0), EXIT_OK);
+        // No gate at all passes regardless.
+        assert_eq!(portfolio_exit(false, 3, 1, 1), EXIT_OK);
+        // A deny finding outranks an unevaluated project.
+        assert_eq!(portfolio_exit(true, 3, 1, 2), EXIT_FINDINGS);
+        // A broken policy is a non-evaluated project: exit 3, not a pass.
+        assert_eq!(portfolio_exit(true, 3, 0, 1), EXIT_FAILURE);
+        // An empty portfolio is not a passing gate.
+        assert_eq!(portfolio_exit(true, 0, 0, 0), EXIT_FAILURE);
     }
 }

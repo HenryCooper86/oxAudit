@@ -203,6 +203,10 @@ struct SinkAssessment {
     reportable: bool,
     /// Gate answers to carry into the review, if the analysis found any.
     gates: Vec<crate::triage::gates::GateNote>,
+    /// The tier for a reported finding: `Unknown` when the weakness class needs
+    /// an external origin and the analysis could not decide where the value
+    /// came from, otherwise `Syntax`/`Text` from the span analysis.
+    analysis: crate::models::AnalysisTier,
 }
 
 fn assess_sink(
@@ -221,6 +225,7 @@ fn assess_sink(
         return SinkAssessment {
             reportable: false,
             gates: Vec::new(),
+            analysis: crate::models::AnalysisTier::Text,
         };
     }
 
@@ -235,6 +240,7 @@ fn assess_sink(
                 return SinkAssessment {
                     reportable: false,
                     gates: Vec::new(),
+                    analysis: crate::models::AnalysisTier::Text,
                 };
             }
         }
@@ -249,6 +255,7 @@ fn assess_sink(
             return SinkAssessment {
                 reportable: false,
                 gates: Vec::new(),
+                analysis: crate::models::AnalysisTier::Text,
             };
         }
     }
@@ -279,17 +286,33 @@ fn assess_sink(
     // Whether a parameter is reachable from a request handler needs a call
     // graph, so this is a deliberate trade of recall for a rule somebody will
     // leave switched on.
+    //
+    // `Unknown` is kept: with no grammar there is no tree to resolve the
+    // value, and a false negative in a security scanner is worse than a false
+    // positive. Only a value positively shown *not* to be external (a
+    // parameter, a constant, or a sanitizing transform — the last three all
+    // leave via `cleared` or the parameter arm) is suppressed.
     let insufficient_origin = dataflow::requires_external_origin(sink_cwe)
         && !matches!(
             taint,
             dataflow::Taint::Tainted {
                 origin: dataflow::Origin::External
-            }
+            } | dataflow::Taint::Unknown
         );
+
+    let analysis =
+        if dataflow::requires_external_origin(sink_cwe) && taint == dataflow::Taint::Unknown {
+            crate::models::AnalysisTier::Unknown
+        } else if parsed.spans().analyzed() {
+            crate::models::AnalysisTier::Syntax
+        } else {
+            crate::models::AnalysisTier::Text
+        };
 
     SinkAssessment {
         reportable: !cleared && !insufficient_origin,
         gates: dataflow::gate_notes(taint, sink_cwe),
+        analysis,
     }
 }
 
@@ -338,6 +361,10 @@ pub struct ScanFileOutcome {
     pub findings: Vec<Finding>,
     pub covered_families: Vec<String>,
     pub limit_error: Option<FindingLimitError>,
+    /// Why this file could not be fully analysed (for example, a grammar this
+    /// build does not carry). Surfaced as a run coverage warning so a clean
+    /// verdict is never claimed over a file that was only partly examined.
+    pub coverage_warnings: Vec<String>,
 }
 
 impl ScanFileOutcome {
@@ -346,6 +373,7 @@ impl ScanFileOutcome {
             findings: Vec::new(),
             covered_families: Vec::new(),
             limit_error: None,
+            coverage_warnings: Vec::new(),
         }
     }
 }
@@ -602,6 +630,7 @@ fn scan_file_in_project_and_limit(
     let rel = relative_path.to_string();
     let mut findings = Vec::new();
     let mut covered_families = Vec::new();
+    let mut coverage_warnings = Vec::new();
     // Parsed at most once and shared by both engines, so a scan and the
     // benchmark cannot disagree about what counts as a comment. Parsed only
     // when something asks: the tree qualifies matches, and most files have
@@ -626,6 +655,7 @@ fn scan_file_in_project_and_limit(
             limit_error: Some(FindingLimitError::PerFile {
                 limit: max_findings,
             }),
+            coverage_warnings: Vec::new(),
         };
     }
     let secret_values = secret_redaction_values(&secret_hits);
@@ -698,6 +728,18 @@ fn scan_file_in_project_and_limit(
     if scan_vulnerabilities {
         if let Some(lang) = fs_utils::detect_language(path) {
             covered_families.push("vulnerability".to_string());
+            // A grammar this build does not carry is not a silent downgrade:
+            // name the language and the feature a full build would need, so the
+            // run can say it was not fully evaluated rather than claim clean.
+            if let Some(feature) = syntax::grammar_feature(lang) {
+                if !syntax::is_supported(lang) {
+                    coverage_warnings.push(format!(
+                        "{rel}: language \"{lang}\" is not parsed by this build (enable the \
+                         `{feature}` feature); findings stand on text alone and their dataflow \
+                         analysis is unknown"
+                    ));
+                }
+            }
             let (mut hits, pattern_hit_overflow) = patterns::scan_content_bounded_with_syntax(
                 &content,
                 lang,
@@ -711,6 +753,7 @@ fn scan_file_in_project_and_limit(
                     limit_error: Some(FindingLimitError::PerFile {
                         limit: max_findings,
                     }),
+                    coverage_warnings: Vec::new(),
                 };
             }
             // One nested expression is one defect, not one per constructor.
@@ -744,6 +787,7 @@ fn scan_file_in_project_and_limit(
                         limit_error: Some(FindingLimitError::PerFile {
                             limit: max_findings,
                         }),
+                        coverage_warnings: Vec::new(),
                     };
                 }
                 let rule = &patterns::SOURCE_RULES[hit.rule_index];
@@ -772,11 +816,7 @@ fn scan_file_in_project_and_limit(
                     recommendation: rule.recommendation.into(),
                     entropy: None,
                     verified: None,
-                    analysis: if parsed.spans().analyzed() {
-                        crate::models::AnalysisTier::Syntax
-                    } else {
-                        crate::models::AnalysisTier::Text
-                    },
+                    analysis: assessment.analysis,
                     analysis_gates: assessment.gates.clone(),
                     observation_run_id: String::new(),
                     resolved_by_run_id: None,
@@ -809,6 +849,7 @@ fn scan_file_in_project_and_limit(
                 limit_error: Some(FindingLimitError::PerFile {
                     limit: max_findings,
                 }),
+                coverage_warnings: Vec::new(),
             };
         }
         findings.extend(pack_findings);
@@ -818,6 +859,7 @@ fn scan_file_in_project_and_limit(
         findings,
         covered_families,
         limit_error: None,
+        coverage_warnings,
     }
 }
 
@@ -830,6 +872,72 @@ mod tests {
     };
 
     const CANARY: &str = "oxaudit-secret-canary-7D4zP9q2";
+
+    #[test]
+    fn external_origin_sinks_are_reported_unknown_without_a_grammar() {
+        // With no tree there is no way to prove where the URL came from, so
+        // the CWE-918 sink must stand and be reported as `Unknown` rather than
+        // silently dropped. "brainfuck" has no grammar in any build, which is
+        // the same un-analysed state a stripped build produces for JavaScript.
+        let source = "function f(req) { fetch(req.url); }\n";
+        let hit = super::patterns::PatternHit {
+            rule_index: super::patterns::SOURCE_RULES
+                .iter()
+                .position(|rule| rule.id == "js-ssrf")
+                .expect("js-ssrf rule"),
+            offset: source.find("fetch(").expect("fetch call"),
+            match_text: "fetch(".into(),
+        };
+        let parsed = crate::scanners::syntax::parse(source, "brainfuck");
+        assert!(!parsed.spans().analyzed());
+        let assessment = super::assess_sink(&parsed, source, &hit, &ProjectConfig::default());
+        assert!(
+            assessment.reportable,
+            "external-origin sink must not be dropped without a grammar"
+        );
+        assert_eq!(assessment.analysis, crate::models::AnalysisTier::Unknown);
+        assert!(assessment
+            .gates
+            .iter()
+            .any(|note| note.verdict == crate::triage::gates::GateVerdict::Unknown));
+    }
+
+    #[cfg(not(feature = "grammar-go"))]
+    #[test]
+    fn a_file_in_a_language_this_build_cannot_parse_is_unknown_and_warns() {
+        // Drives the full scanner entry point with the go grammar compiled
+        // out: the external-origin sink must be reported as `Unknown` and the
+        // outcome must carry a coverage warning naming the missing feature.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.go");
+        std::fs::write(
+            &path,
+            "package main\nimport \"net/http\"\nfunc handler(r *http.Request) { http.Get(r.FormValue(\"url\")) }\n",
+        )
+        .unwrap();
+        let outcome = scan_file_in_project(
+            &path,
+            "server.go",
+            64,
+            false,
+            true,
+            &ProjectConfig::default(),
+        );
+        let ssrf = outcome
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "go-ssrf")
+            .expect("go-ssrf reported");
+        assert_eq!(ssrf.analysis, crate::models::AnalysisTier::Unknown);
+        assert!(
+            outcome
+                .coverage_warnings
+                .iter()
+                .any(|warning| warning.contains("grammar-go") && warning.contains("go")),
+            "{:?}",
+            outcome.coverage_warnings
+        );
+    }
 
     #[cfg(feature = "grammar-rust")]
     #[test]

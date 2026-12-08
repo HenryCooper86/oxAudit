@@ -47,6 +47,15 @@ struct Args {
     /// template scans never need it.
     #[arg(long)]
     allow_live_targets: bool,
+
+    /// Let the API change the binary-scanner settings that name programs the
+    /// server runs (`binaryScannerPath`, `grypePath`,
+    /// `binaryScannerRuntime`). Off by default: with only the token, a holder
+    /// could point them at any program on the host and then make the server
+    /// run it. Also enabled by OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1. Desktop
+    /// users configure their own paths and never need this.
+    #[arg(long)]
+    allow_tool_paths: bool,
 }
 
 /// `--allow-live-targets`, or `OXAUDIT_SERVER_ALLOW_LIVE_TARGETS` set to `1`
@@ -54,6 +63,15 @@ struct Args {
 fn allow_live_targets(args: &Args) -> bool {
     args.allow_live_targets
         || std::env::var("OXAUDIT_SERVER_ALLOW_LIVE_TARGETS")
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+            .unwrap_or(false)
+}
+
+/// `--allow-tool-paths`, or `OXAUDIT_SERVER_ALLOW_TOOL_PATHS` set to `1` or
+/// `true`. Any other value leaves tool paths refused.
+fn allow_tool_paths(args: &Args) -> bool {
+    args.allow_tool_paths
+        || std::env::var("OXAUDIT_SERVER_ALLOW_TOOL_PATHS")
             .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
             .unwrap_or(false)
 }
@@ -177,6 +195,12 @@ fn main() {
             "Template scans against live targets are allowed: anyone with the access token can make this server send traffic to targets they name."
         );
     }
+    let allow_tool_paths = allow_tool_paths(&args);
+    if allow_tool_paths {
+        eprintln!(
+            "Binary-scanner tool paths can be changed through the API: anyone with the access token can make this server run the program they name."
+        );
+    }
     let config = ServerConfig {
         bind: args.bind,
         data_dir,
@@ -184,6 +208,7 @@ fn main() {
         web_root,
         token,
         allow_live_targets,
+        allow_tool_paths,
     };
     if let Err(error) = oxaudit_lib::server::run(config) {
         eprintln!("oxaudit-server: {error}");

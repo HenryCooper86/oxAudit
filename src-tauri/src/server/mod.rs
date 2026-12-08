@@ -46,6 +46,10 @@ pub struct ServerConfig {
     /// `--allow-live-targets` / `OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1`: serve
     /// template scans against live targets. Off by default.
     pub allow_live_targets: bool,
+    /// `--allow-tool-paths` / `OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1`: let the
+    /// API change the binary-scanner settings that name programs the server
+    /// runs. Off by default.
+    pub allow_tool_paths: bool,
 }
 
 /// Everything a dispatched command needs, mirroring the states the Tauri
@@ -65,6 +69,10 @@ pub struct ServerContext {
     /// Template scans against live targets are served only when the
     /// operator started the server with them allowed.
     pub allow_live_targets: bool,
+    /// The binary-scanner settings that name programs the server runs can
+    /// be changed through the API only when the operator started the server
+    /// with tool paths allowed.
+    pub allow_tool_paths: bool,
 }
 
 impl ServerContext {
@@ -161,6 +169,7 @@ async fn serve(config: ServerConfig) -> Result<(), String> {
         config_dir: config.config_dir.clone(),
         web_root: config.web_root.clone(),
         allow_live_targets: config.allow_live_targets,
+        allow_tool_paths: config.allow_tool_paths,
     });
 
     // The re-scan ticker, same cadence and semantics as the desktop's.
@@ -365,14 +374,17 @@ async fn events(
 async fn env_js(State(ctx): State<Arc<ServerContext>>) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        env_js_body(ctx.allow_live_targets),
+        env_js_body(ctx.allow_live_targets, ctx.allow_tool_paths),
     )
 }
 
-fn env_js_body(allow_live_targets: bool) -> String {
+fn env_js_body(allow_live_targets: bool, allow_tool_paths: bool) -> String {
     format!(
         "window.OXAUDIT_SERVER = true;\nwindow.OXAUDIT_SERVER_FEATURES = {};\n",
-        serde_json::json!({ "liveTargetsAllowed": allow_live_targets })
+        serde_json::json!({
+            "liveTargetsAllowed": allow_live_targets,
+            "toolPathsAllowed": allow_tool_paths,
+        })
     )
 }
 
@@ -514,6 +526,7 @@ mod tests {
             config_dir,
             web_root: None,
             allow_live_targets: false,
+            allow_tool_paths: false,
         });
         (ctx, dir)
     }
@@ -527,12 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn env_js_tells_the_gui_whether_live_targets_are_allowed() {
-        assert_eq!(
-            env_js_body(false),
-            "window.OXAUDIT_SERVER = true;\nwindow.OXAUDIT_SERVER_FEATURES = {\"liveTargetsAllowed\":false};\n"
-        );
-        assert!(env_js_body(true).contains("{\"liveTargetsAllowed\":true}"));
+    fn env_js_tells_the_gui_which_server_switches_are_on() {
+        let off = env_js_body(false, false);
+        assert!(off.starts_with("window.OXAUDIT_SERVER = true;\n"));
+        assert!(off.contains("\"liveTargetsAllowed\":false"), "{off}");
+        assert!(off.contains("\"toolPathsAllowed\":false"), "{off}");
+        assert!(env_js_body(true, false).contains("\"liveTargetsAllowed\":true"));
+        assert!(env_js_body(false, true).contains("\"toolPathsAllowed\":true"));
     }
 
     #[tokio::test]

@@ -169,6 +169,7 @@ fn local_review() -> ReviewRecord {
         policy_hash: None,
         updated_at: "2026-08-20T00:00:00Z".into(),
         superseded_at: None,
+        anchor_line: None,
     }
 }
 
@@ -178,6 +179,57 @@ fn missing_policy_has_an_explicit_missing_status() {
     let loaded = load_policy(root.path()).unwrap();
     assert_eq!(loaded.status(), &PolicyStatus::Missing);
     assert!(loaded.policy().is_none());
+}
+
+#[test]
+fn policy_decision_records_the_observation_line_as_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    let review = update_policy_decision(
+        root.path(),
+        &finding("secret"),
+        &request(ReviewState::FalsePositive, "secret"),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(review.anchor_line, Some(8));
+
+    // The stored entry carries the anchor; applying the policy reproduces it.
+    let loaded = load_policy(root.path()).unwrap();
+    let applied = apply(
+        &loaded,
+        "abcdef0123456789",
+        "secret",
+        "generic-api-key",
+        "src/config.rs",
+        None,
+    )
+    .unwrap();
+    assert_eq!(applied.anchor_line, Some(8));
+}
+
+#[test]
+fn legacy_policy_entry_without_anchor_line_loads_as_unanchored() {
+    let root = tempfile::tempdir().unwrap();
+    let loaded = load_json(
+        root.path(),
+        serde_json::json!({"version":1,"entries":[{
+            "kind":"finding","fingerprintVersion":1,"fingerprint":"abc123",
+            "category":"vulnerability","state":"falsePositive","reason":"Excluded",
+            "gates":[{"gate":"reachable","verdict":"eliminates","evidence":"Excluded"}],
+            "decidingGate":"reachable"
+        }]}),
+    );
+    assert!(matches!(loaded.status(), PolicyStatus::Valid { .. }));
+    let applied = apply(
+        &loaded,
+        "abc123",
+        "vulnerability",
+        "generic-api-key",
+        "src/config.rs",
+        None,
+    )
+    .unwrap();
+    assert_eq!(applied.anchor_line, None);
 }
 
 #[test]

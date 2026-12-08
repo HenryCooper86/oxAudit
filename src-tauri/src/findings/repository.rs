@@ -18,7 +18,7 @@ use super::{
         ScanRunSummary, SeverityCounts,
     },
     error::CommandError,
-    policy::PolicyAuthority,
+    policy::{is_expired, PolicyAuthority},
 };
 use crate::{
     models::{Finding, ScanOptions, ScanSummary},
@@ -264,6 +264,10 @@ CREATE TABLE IF NOT EXISTS trust_grants (
 const MIGRATION_V7: &str = r#"
 CREATE INDEX provider_snapshots_freshness_idx
 ON provider_snapshots(provider_id, fetched_at_ms DESC, id DESC);
+"#;
+
+const MIGRATION_V10: &str = r#"
+ALTER TABLE reviews ADD COLUMN anchor_line INTEGER;
 "#;
 
 const RETENTION_MAINTENANCE_WARNING: &str =
@@ -1627,14 +1631,27 @@ impl FindingsRepository {
             .optional()
             .map_err(persistence_error)?
             .ok_or_else(CommandError::not_found)?;
-        if status == "completed" {
+        if matches!(status.as_str(), "completed" | "incomplete") {
+            // A retry can re-enter after the completion was committed but the
+            // post-completion work failed (e.g. the policy refresh in
+            // `retry_save`), leaving the pending save in place. The stored
+            // terminal row is authoritative: the same completion is answered
+            // with it again, and a different one is refused rather than
+            // dropped in silence.
             let stored = load_run_with_comparison_from_connection(&transaction, &detail.run_id)?
                 .ok_or_else(CommandError::not_found)?;
+            let stored_coverage = stored_coverage_from_connection(&transaction, &detail.run_id)?;
+            if !is_same_completion(&stored, detail, &stored_coverage, coverage) {
+                return Err(CommandError::data_operation_failed(
+                    "This run is already stored with a different completion than the \
+                     scan result being saved. Scan again to store the current result.",
+                ));
+            }
             transaction.commit().map_err(persistence_error)?;
             return Ok(stored);
         }
         if status != "running"
-            || detail.status != RunStatus::Completed
+            || !matches!(detail.status, RunStatus::Completed | RunStatus::Incomplete)
             || detail.project_id != project_id
             || detail.started_at != stored_started_at
             || coverage.fingerprint_version != fingerprint_version
@@ -1737,12 +1754,17 @@ impl FindingsRepository {
                 params![detail.run_id, baseline_run_id, coverage_json, summary_json],
             )
             .map_err(persistence_error)?;
+        let status_name = match detail.status {
+            RunStatus::Completed => "completed",
+            RunStatus::Incomplete => "incomplete",
+            RunStatus::Running => return Err(CommandError::persistence_unavailable()),
+        };
         let changed = transaction
             .execute(
                 r#"UPDATE scan_runs
-                   SET status = 'completed', completed_at = ?2, error_code = NULL
+                   SET status = ?3, completed_at = ?2, error_code = NULL
                    WHERE id = ?1 AND status = 'running'"#,
-                params![detail.run_id, detail.completed_at],
+                params![detail.run_id, detail.completed_at, status_name],
             )
             .map_err(persistence_error)?;
         if changed != 1 {
@@ -1918,7 +1940,9 @@ impl FindingsRepository {
             .map_err(persistence_error)
     }
 
-    #[cfg(test)]
+    /// The project's newest completed run, or `None` when no run has completed
+    /// yet. Its findings are the previous-occurrence map used to keep twin
+    /// ordinals stable across rescans.
     pub fn latest_completed_run(
         &self,
         project_id: &str,
@@ -2023,6 +2047,23 @@ impl FindingsRepository {
     ) -> Result<Vec<ReviewRecord>, CommandError> {
         let connection = self.connection.lock().map_err(persistence_error)?;
         current_project_policy_reviews_from_connection(&connection, project_id)
+    }
+
+    /// Active review anchors keyed by finding identity, mapping to the stored
+    /// observation line recorded with the review (`None` for legacy reviews
+    /// written before anchors existed). Mirrors `apply_policy`'s active-review
+    /// semantics: local reviews take precedence over project-policy reviews,
+    /// candidate/superseded/expired reviews are not anchors, and project-policy
+    /// reviews are only considered when the caller says the current policy is
+    /// valid authority.
+    pub(crate) fn active_review_anchors(
+        &self,
+        project_id: &str,
+        include_project_policy: bool,
+        now: DateTime<Utc>,
+    ) -> Result<BTreeMap<(u16, String), Option<usize>>, CommandError> {
+        let connection = self.connection.lock().map_err(persistence_error)?;
+        active_review_anchors_from_connection(&connection, project_id, include_project_policy, now)
     }
 
     /// Test-only Local event injection for projection/history fixtures. Policy
@@ -3300,7 +3341,7 @@ fn current_project_policy_reviews_from_connection(
         .prepare(
             r#"SELECT id, fingerprint_version, fingerprint, state, reason, evidence,
                       entry_point, data_flow, gates_json, deciding_gate, expires_at,
-                      origin, policy_hash, updated_at, superseded_at
+                      origin, policy_hash, updated_at, superseded_at, anchor_line
                FROM reviews
                WHERE project_id = ?1 AND origin = 'projectPolicy' AND superseded_at IS NULL
                ORDER BY fingerprint_version, fingerprint"#,
@@ -3324,6 +3365,7 @@ fn current_project_policy_reviews_from_connection(
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, String>(13)?,
                 row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<i64>>(15)?,
             ))
         })
         .map_err(persistence_error)?
@@ -3347,6 +3389,7 @@ fn current_project_policy_reviews_from_connection(
                 policy_hash,
                 updated_at,
                 superseded_at,
+                anchor_line,
             ) = row;
             parse_utc_timestamp(&updated_at)?;
             Ok(ReviewRecord {
@@ -3366,9 +3409,87 @@ fn current_project_policy_reviews_from_connection(
                 policy_hash,
                 updated_at,
                 superseded_at,
+                anchor_line: anchor_line.map(|line| line as usize),
             })
         })
         .collect()
+}
+
+fn active_review_anchors_from_connection(
+    connection: &Connection,
+    project_id: &str,
+    include_project_policy: bool,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<(u16, String), Option<usize>>, CommandError> {
+    let mut statement = connection
+        .prepare(
+            r#"SELECT fingerprint_version, fingerprint, state, expires_at, origin,
+                      superseded_at, anchor_line
+               FROM reviews WHERE project_id = ?1"#,
+        )
+        .map_err(persistence_error)?;
+    let rows = statement
+        .query_map([project_id], |row| {
+            Ok((
+                row.get::<_, u16>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        })
+        .map_err(persistence_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(persistence_error)?;
+
+    // The unique active-origin index guarantees at most one non-superseded
+    // review per (identity, origin). Store the newest non-superseded review's
+    // active facts for each origin.
+    type ActiveFacts = (ReviewState, Option<String>, Option<usize>);
+    let mut local: BTreeMap<(u16, String), ActiveFacts> = BTreeMap::new();
+    let mut policy: BTreeMap<(u16, String), ActiveFacts> = BTreeMap::new();
+    for (version, fingerprint, state, expires_at, origin, superseded_at, anchor_line) in rows {
+        if superseded_at.is_some() {
+            continue;
+        }
+        let identity = (version, fingerprint);
+        let state = parse_json_enum::<ReviewState>(&state)?;
+        let origin = parse_json_enum::<ReviewOrigin>(&origin)?;
+        let line = anchor_line.map(|line| line as usize);
+        let entry = (state, expires_at, line);
+        match origin {
+            ReviewOrigin::Local => {
+                local.entry(identity).or_insert(entry);
+            }
+            ReviewOrigin::ProjectPolicy => {
+                policy.entry(identity).or_insert(entry);
+            }
+        }
+    }
+
+    let is_active = |state: ReviewState, expires_at: Option<&str>| {
+        state != ReviewState::Candidate && !is_expired(expires_at, &now)
+    };
+
+    let mut anchors = BTreeMap::new();
+    for (identity, (state, expires_at, line)) in &local {
+        if is_active(*state, expires_at.as_deref()) {
+            anchors.insert(identity.clone(), *line);
+        }
+    }
+    if include_project_policy {
+        for (identity, (state, expires_at, line)) in &policy {
+            if anchors.contains_key(identity) {
+                continue;
+            }
+            if is_active(*state, expires_at.as_deref()) {
+                anchors.insert(identity.clone(), *line);
+            }
+        }
+    }
+    Ok(anchors)
 }
 
 fn append_review_event(
@@ -3408,8 +3529,8 @@ fn append_review_event(
             r#"INSERT INTO reviews(
                  id, project_id, fingerprint_version, fingerprint, state, reason, evidence,
                  entry_point, data_flow, gates_json, deciding_gate, expires_at, origin,
-                 policy_hash, updated_at, superseded_at
-               ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL)"#,
+                 policy_hash, updated_at, superseded_at, anchor_line
+               ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL, ?16)"#,
             params![
                 stored.id,
                 stored.project_id,
@@ -3426,6 +3547,7 @@ fn append_review_event(
                 json_enum_name(stored.origin)?,
                 stored.policy_hash,
                 stored.updated_at,
+                stored.anchor_line.map(|line| line as i64),
             ],
         )
         .map_err(persistence_error)?;
@@ -3475,6 +3597,7 @@ fn same_reconciled_policy_state(left: &ReviewRecord, right: &ReviewRecord) -> bo
         && left.expires_at == right.expires_at
         && left.origin == right.origin
         && left.policy_hash == right.policy_hash
+        && left.anchor_line == right.anchor_line
 }
 
 fn json_enum_name(value: impl Serialize) -> Result<String, CommandError> {
@@ -3666,6 +3789,73 @@ fn load_run_from_connection(
     }))
 }
 
+/// The evidence coverage a stored run names, empty for a row that predates
+/// it. A retry must carry the same coverage or it is another completion.
+fn stored_coverage_from_connection(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<CoverageManifest, CommandError> {
+    let stored: Option<Option<String>> = connection
+        .query_row(
+            "SELECT coverage_json FROM scan_runs WHERE id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(persistence_error)?;
+    // A row with a NULL column is a legacy run that recorded no coverage.
+    Ok(stored
+        .flatten()
+        .as_deref()
+        .map(from_json)
+        .transpose()
+        .map_err(persistence_error)?
+        .unwrap_or_default())
+}
+
+/// Whether `incoming` is the completion `stored` holds, by what makes a
+/// completion itself: its status, its times, the evidence coverage and the
+/// fingerprints of its findings. Everything else about a stored finding, such
+/// as its review or a comparison with a baseline, may have moved on since it
+/// was stored.
+fn is_same_completion(
+    stored: &ScanRunDetail,
+    incoming: &ScanRunDetail,
+    stored_coverage: &CoverageManifest,
+    incoming_coverage: &CoverageManifest,
+) -> bool {
+    fn fingerprints(detail: &ScanRunDetail) -> Vec<&str> {
+        let mut fingerprints: Vec<&str> = detail
+            .findings
+            .iter()
+            .map(|finding| finding.fingerprint.as_str())
+            .collect();
+        fingerprints.sort_unstable();
+        fingerprints
+    }
+    fn same_instant(left: Option<&str>, right: Option<&str>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                match (parse_utc_timestamp(left), parse_utc_timestamp(right)) {
+                    (Ok(left), Ok(right)) => left == right,
+                    _ => false,
+                }
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    stored.status == incoming.status
+        && stored.project_id == incoming.project_id
+        && stored.started_at == incoming.started_at
+        && same_instant(
+            stored.completed_at.as_deref(),
+            incoming.completed_at.as_deref(),
+        )
+        && stored_coverage == incoming_coverage
+        && fingerprints(stored) == fingerprints(incoming)
+}
+
 fn load_run_with_comparison_from_connection(
     connection: &Connection,
     run_id: &str,
@@ -3836,7 +4026,7 @@ fn load_reviews(
     let mut statement = connection
         .prepare(
             r#"SELECT rowid, id, state, reason, evidence, entry_point, data_flow, gates_json, deciding_gate,
-                      expires_at, origin, policy_hash, updated_at, superseded_at
+                      expires_at, origin, policy_hash, updated_at, superseded_at, anchor_line
                FROM reviews
                WHERE project_id = ?1 AND fingerprint_version = ?2 AND fingerprint = ?3
                "#,
@@ -3861,6 +4051,7 @@ fn load_reviews(
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, String>(12)?,
                     row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<i64>>(14)?,
                 ))
             },
         )
@@ -3885,6 +4076,7 @@ fn load_reviews(
                 policy_hash,
                 updated_at,
                 superseded_at,
+                anchor_line,
             ) = row;
             let updated_instant = parse_utc_timestamp(&updated_at)?;
             Ok((
@@ -3910,6 +4102,7 @@ fn load_reviews(
                     policy_hash,
                     updated_at,
                     superseded_at,
+                    anchor_line: anchor_line.map(|line| line as usize),
                 },
             ))
         })
@@ -3930,7 +4123,7 @@ fn load_project_reviews_for_identities(
         .prepare(
             r#"SELECT rowid, id, fingerprint_version, fingerprint, state, reason, evidence,
                       entry_point, data_flow, gates_json, deciding_gate, expires_at, origin,
-                      policy_hash, updated_at, superseded_at
+                      policy_hash, updated_at, superseded_at, anchor_line
                FROM reviews WHERE project_id = ?1"#,
         )
         .map_err(persistence_error)?;
@@ -3953,6 +4146,7 @@ fn load_project_reviews_for_identities(
                 row.get::<_, Option<String>>(13)?,
                 row.get::<_, String>(14)?,
                 row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<i64>>(16)?,
             ))
         })
         .map_err(persistence_error)?
@@ -3977,6 +4171,7 @@ fn load_project_reviews_for_identities(
             policy_hash,
             updated_at,
             superseded_at,
+            anchor_line,
         ) = row;
         let identity = (fingerprint_version, fingerprint.clone());
         if !identities.contains(&identity) {
@@ -4007,6 +4202,7 @@ fn load_project_reviews_for_identities(
                 policy_hash,
                 updated_at,
                 superseded_at,
+                anchor_line: anchor_line.map(|line| line as usize),
             },
         ));
     }
@@ -4202,6 +4398,16 @@ fn migrate(connection: &mut Connection, migration_v1: &str) -> Result<(), Comman
     }
     paging::migrate_paged_storage(connection)?;
     inventory_paging::migrate_inventory(connection)?;
+    let version_ten_applied = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 10)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(persistence_error)?;
+    if !version_ten_applied {
+        apply_migration(connection, 10, MIGRATION_V10)?;
+    }
     Ok(())
 }
 

@@ -38,10 +38,20 @@ pub fn save(
     save_secure_to_path(&path, credentials, request)
 }
 
-pub(crate) fn load_secure_from_path(
-    path: &Path,
-    credentials: &dyn CredentialStore,
-) -> Result<AppSettings, CommandError> {
+/// A settings file as read, before anything in it is adopted.
+pub(crate) struct SettingsFile {
+    /// What the file holds, with credential presence not yet read from the
+    /// credential store.
+    pub(crate) settings: AppSettings,
+    existed: bool,
+    legacy_ai: Option<String>,
+    legacy_nvd: Option<String>,
+    contained_legacy_fields: bool,
+}
+
+/// Reads a settings file and does nothing else: no credential is migrated
+/// and the file is not rewritten, so a caller can still refuse what it names.
+pub(crate) fn read_settings_file(path: &Path) -> Result<SettingsFile, CommandError> {
     let (raw, existed) = match fs::read_to_string(path) {
         Ok(content) => (
             serde_json::from_str::<serde_json::Value>(&content)
@@ -69,8 +79,32 @@ pub(crate) fn load_secure_from_path(
     let contained_legacy_fields =
         raw.pointer("/ai/apiKey").is_some() || raw.get("nvdApiKey").is_some();
 
-    let mut settings: AppSettings =
+    let settings: AppSettings =
         serde_json::from_value(raw).map_err(|_| CommandError::migration_failed())?;
+    Ok(SettingsFile {
+        settings,
+        existed,
+        legacy_ai,
+        legacy_nvd,
+        contained_legacy_fields,
+    })
+}
+
+/// Adopts a read settings file: a plaintext credential moves into protected
+/// storage, credential presence is read from there, and a file that still
+/// held a credential or an older presence is rewritten without it.
+pub(crate) fn adopt_settings_file(
+    file: SettingsFile,
+    path: &Path,
+    credentials: &dyn CredentialStore,
+) -> Result<AppSettings, CommandError> {
+    let SettingsFile {
+        mut settings,
+        existed,
+        legacy_ai,
+        legacy_nvd,
+        contained_legacy_fields,
+    } = file;
 
     migrate_legacy_credential(
         credentials,
@@ -87,6 +121,13 @@ pub(crate) fn load_secure_from_path(
         save_to_path(path, &settings).map_err(|_| CommandError::persistence_unavailable())?;
     }
     Ok(settings)
+}
+
+pub(crate) fn load_secure_from_path(
+    path: &Path,
+    credentials: &dyn CredentialStore,
+) -> Result<AppSettings, CommandError> {
+    adopt_settings_file(read_settings_file(path)?, path, credentials)
 }
 
 fn migrate_legacy_credential(

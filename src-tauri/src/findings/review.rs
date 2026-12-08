@@ -166,7 +166,12 @@ where
         |observation| {
             after_observation();
             validate_review_at(request, &observation.category, now)?;
-            Ok(record_from_request(request, None, now))
+            Ok(record_from_request(
+                request,
+                None,
+                now,
+                Some(observation.line),
+            ))
         },
     )
 }
@@ -638,6 +643,7 @@ fn record_from_request(
     request: &ReviewRequest,
     policy_hash: Option<String>,
     now: DateTime<Utc>,
+    anchor_line: Option<usize>,
 ) -> ReviewRecord {
     ReviewRecord {
         id: String::new(),
@@ -656,6 +662,7 @@ fn record_from_request(
         policy_hash,
         updated_at: timestamp(now),
         superseded_at: None,
+        anchor_line,
     }
 }
 

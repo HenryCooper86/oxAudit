@@ -572,6 +572,11 @@ struct HistoryArgs {
     /// credential on the wire.
     #[arg(long)]
     validate_secrets: bool,
+
+    /// Read blobs of up to this size, in kilobytes. Defaults to 1024. Larger
+    /// blobs are not evaluated and make the run incomplete.
+    #[arg(long, value_name = "KB")]
+    max_file_size: Option<u64>,
 }
 
 #[derive(Args, Debug)]
@@ -1557,22 +1562,35 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
     let packs =
         crate::scanners::rulepacks::AppliedRulePacks::from_sources(installed_packs, compiled_packs);
 
-    let detail = block_on(service.scan_with_packs(options, &cve, &cancel, &events, &packs))
-        .map_err(|error| {
-            // "Nothing matched your filters" is something the caller can fix, so it
-            // exits 2 like any other unusable invocation rather than 3, which means
-            // the scan itself broke. A pipeline distinguishes the two.
-            if error.code == crate::findings::error::ErrorCode::NothingToScan {
-                usage(error.to_string())
-            } else {
-                failure(format!("scan failed: {error}"))
-            }
-        })?;
+    let detail = block_on(service.scan_with_packs_and_previous(
+        options,
+        &cve,
+        &cancel,
+        &events,
+        &packs,
+        previous.as_deref(),
+    ))
+    .map_err(|error| {
+        // "Nothing matched your filters" is something the caller can fix, so it
+        // exits 2 like any other unusable invocation rather than 3, which means
+        // the scan itself broke. A pipeline distinguishes the two.
+        if error.code == crate::findings::error::ErrorCode::NothingToScan {
+            usage(error.to_string())
+        } else {
+            failure(format!("scan failed: {error}"))
+        }
+    })?;
     let persistence_exit = report_scan_persistence(&detail, args.db.as_deref(), quiet, |line| {
         eprintln!("{line}");
     });
 
     let summary = &detail.summary;
+    // Progress is optional; incomplete coverage is not. These print under
+    // --quiet so a pipeline that only reads the exit code still leaves a
+    // trace of what was not evaluated.
+    for warning in &summary.coverage_warnings {
+        eprintln!("oxaudit: {warning}");
+    }
     if !quiet {
         eprintln!(
             "Scanned {} files ({} skipped) in {} ms",
@@ -1613,7 +1631,7 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
                         .collect::<std::collections::BTreeSet<_>>()
                 })
                 .unwrap_or_default();
-            ci::junit(
+            ci::junit_incomplete(
                 "oxaudit scan",
                 &ci::source_cases(&detail.findings, &ci::workspace_prefix(path), |finding| {
                     let rank = severity_rank(&finding.severity);
@@ -1625,6 +1643,7 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
                                 && new_threshold
                                     .is_some_and(|rank_threshold| rank >= rank_threshold)))
                 }),
+                detail.status == crate::findings::domain::RunStatus::Incomplete,
             )
         }
         OutputFormat::GitlabCodeQuality => oxaudit_parsers::stable_json::to_vec_pretty(
@@ -1687,7 +1706,18 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
     };
 
     let findings_exit = if gated == EXIT_OK { gated_new } else { gated };
-    Ok(scan_exit_code(findings_exit, persistence_exit))
+    // An incomplete run is never a clean verdict: exit 3 unless a findings
+    // gate supplies the more specific exit 1. Persistence failure also exits
+    // 3, so the two combine without a separate precedence.
+    let coverage_exit = if detail.status == crate::findings::domain::RunStatus::Incomplete {
+        EXIT_FAILURE
+    } else {
+        EXIT_OK
+    };
+    Ok(scan_exit_code(
+        findings_exit,
+        scan_exit_code(coverage_exit, persistence_exit),
+    ))
 }
 
 fn scan_exit_code(findings_exit: i32, persistence_exit: i32) -> i32 {
@@ -1760,13 +1790,21 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
     let service = FindingsService::new(repository);
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let events = StderrEvents { quiet };
-    let outcome = block_on(crate::commands::history::scan_history_workflow(
-        service.repository(),
-        args.path.to_string_lossy().into_owned(),
-        args.validate_secrets,
-        &cancel,
-        &events,
-    ))
+    let max_blob_bytes = args
+        .max_file_size
+        .unwrap_or(1024)
+        .max(1)
+        .saturating_mul(1024);
+    let outcome = block_on(
+        crate::commands::history::scan_history_workflow_with_blob_limit(
+            service.repository(),
+            args.path.to_string_lossy().into_owned(),
+            args.validate_secrets,
+            max_blob_bytes,
+            &cancel,
+            &events,
+        ),
+    )
     .map_err(failure)?;
     let validation_summary = outcome.validation.as_ref();
     if !quiet {
@@ -1774,12 +1812,12 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
             "Scanned {} distinct blob(s) ({} skipped) in {} ms",
             outcome.blobs_scanned, outcome.blobs_skipped, outcome.duration_ms
         );
-        if outcome.truncated {
-            eprintln!(
-                "History scan stopped early: {}. Findings below are partial.",
-                outcome.limit_note.as_deref().unwrap_or("budget reached")
-            );
-        }
+    }
+    if outcome.truncated {
+        eprintln!(
+            "History scan incomplete: {}. Output contains partial historical evidence.",
+            outcome.limit_note.as_deref().unwrap_or("budget reached")
+        );
     }
 
     let rendered = match args.format {
@@ -1788,6 +1826,7 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
             "summary": {
                 "blobsScanned": outcome.blobs_scanned,
                 "blobsSkipped": outcome.blobs_skipped,
+                "filteredOversizedBlobCount": outcome.filtered_oversized_blob_count,
                 "durationMs": outcome.duration_ms,
                 "truncated": outcome.truncated,
                 "limitNote": outcome.limit_note,
@@ -1828,13 +1867,6 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
             eprintln!("{}", summary.describe());
         }
     }
-    if outcome.state != oxaudit_domain::RunState::Completed {
-        return Err(failure(format!(
-            "History run {} ended {:?}; output contains partial historical evidence",
-            outcome.run_id, outcome.state
-        )));
-    }
-
     let comparison = previous.as_ref().map(|previous| {
         let comparison = baseline::compare(previous, &outcome.findings);
         if !quiet {
@@ -1868,7 +1900,13 @@ fn run_history(args: &HistoryArgs, quiet: bool) -> CliResult {
         ),
         None => EXIT_OK,
     };
-    Ok(if gated == EXIT_OK { gated_new } else { gated })
+    let findings_exit = if gated == EXIT_OK { gated_new } else { gated };
+    let coverage_exit = if outcome.state == oxaudit_domain::RunState::Completed {
+        EXIT_OK
+    } else {
+        EXIT_FAILURE
+    };
+    Ok(scan_exit_code(findings_exit, coverage_exit))
 }
 
 fn render_history_text(
@@ -1880,11 +1918,19 @@ fn render_history_text(
 
     let mut out = String::new();
     if outcome.findings.is_empty() {
-        let _ = writeln!(
-            out,
-            "No secrets in history ({} blob(s) scanned).",
-            outcome.blobs_scanned
-        );
+        if outcome.state == oxaudit_domain::RunState::Completed {
+            let _ = writeln!(
+                out,
+                "No secrets in history ({} blob(s) scanned).",
+                outcome.blobs_scanned
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "No secret findings in the evaluated history ({} blob(s) scanned); unevaluated blobs remain unknown.",
+                outcome.blobs_scanned
+            );
+        }
     } else {
         let mut by_file: BTreeMap<&str, Vec<&crate::models::Finding>> = BTreeMap::new();
         for finding in &outcome.findings {
@@ -1929,7 +1975,7 @@ fn render_history_text(
     if let Some(note) = &outcome.limit_note {
         let _ = writeln!(
             out,
-            "\nHistory scan stopped early: {note}. Findings above are partial."
+            "\nHistory scan incomplete: {note}. Findings above are partial."
         );
     }
     let _ = writeln!(
@@ -1940,6 +1986,30 @@ fn render_history_text(
 }
 
 // --------------------------------------------------------------------- deps
+
+fn render_deps_junit(
+    result: &crate::models::DependencyScanResult,
+    root: &Path,
+    gates: impl Fn(&crate::models::Vulnerability) -> bool,
+) -> Vec<u8> {
+    let mut cases = ci::advisory_cases(result, &ci::workspace_prefix(root), gates);
+    cases.extend(
+        result
+            .summary
+            .inventory_notes
+            .iter()
+            .chain(&result.summary.advisory_notes)
+            .filter(|note| !note.trim().is_empty())
+            .map(|note| ci::Case {
+                classname: "oxaudit deps".into(),
+                name: "dependency coverage incomplete".into(),
+                outcome: ci::Outcome::Error {
+                    message: note.clone(),
+                },
+            }),
+    );
+    ci::junit("oxaudit deps", &cases)
+}
 
 fn run_deps(args: &DepsArgs, quiet: bool) -> CliResult {
     if !args.path.is_dir() {
@@ -1996,18 +2066,15 @@ fn run_deps(args: &DepsArgs, quiet: bool) -> CliResult {
     let rendered = match args.format {
         OutputFormat::Junit => {
             let (threshold, new_threshold) = (fail_on.threshold(), fail_on_new.threshold());
-            ci::junit(
-                "oxaudit deps",
-                &ci::advisory_cases(&result, &ci::workspace_prefix(&root), |vulnerability| {
-                    let rank = severity_rank(vulnerability.severity.as_deref().unwrap_or(""));
-                    vulnerability.review.is_none()
-                        && (threshold.is_some_and(|level| rank >= level)
-                            || (new_threshold.is_some_and(|level| rank >= level)
-                                && previous
-                                    .as_ref()
-                                    .is_some_and(|p| !p.contains(vulnerability))))
-                }),
-            )
+            render_deps_junit(&result, &root, |vulnerability| {
+                let rank = severity_rank(vulnerability.severity.as_deref().unwrap_or(""));
+                vulnerability.review.is_none()
+                    && (threshold.is_some_and(|level| rank >= level)
+                        || (new_threshold.is_some_and(|level| rank >= level)
+                            && previous
+                                .as_ref()
+                                .is_some_and(|p| !p.contains(vulnerability))))
+            })
         }
         OutputFormat::GitlabCodeQuality => {
             oxaudit_parsers::stable_json::to_vec_pretty(&Value::Array(ci::code_quality_advisories(
@@ -2237,16 +2304,17 @@ fn run_image(args: &ImageArgs, quiet: bool) -> CliResult {
             eprintln!("Run {} saved to {}", outcome.run_id, path.display());
         }
     }
-    // An image run that could not examine everything is not complete, and a
-    // partial inventory/advisory-coverage result must not read as a green CI
-    // exit regardless of what it did or did not find.
-    if outcome.state != oxaudit_domain::RunState::Completed {
+    // Failed and cancelled runs have no dependable findings to gate on.
+    if !matches!(
+        outcome.state,
+        oxaudit_domain::RunState::Completed | oxaudit_domain::RunState::Incomplete
+    ) {
         return Err(failure(format!(
             "Image run {} ended {:?}; output contains partial evidence",
             outcome.run_id, outcome.state
         )));
     }
-    Ok(gate(
+    let findings_exit = gate(
         outcome
             .result
             .components
@@ -2257,7 +2325,15 @@ fn run_image(args: &ImageArgs, quiet: bool) -> CliResult {
             .map(|vulnerability| severity_rank(&vulnerability.severity)),
         args.fail_on,
         quiet,
-    ))
+    );
+    // An incomplete image run exits 3, except that a findings gate keeps the
+    // more specific exit 1. Its notes were rendered even under --quiet.
+    let coverage_exit = if outcome.state == oxaudit_domain::RunState::Incomplete {
+        EXIT_FAILURE
+    } else {
+        EXIT_OK
+    };
+    Ok(scan_exit_code(findings_exit, coverage_exit))
 }
 
 fn render_image_text(
@@ -3151,56 +3227,72 @@ fn build_http_client() -> Result<reqwest::Client, CliError> {
 // ------------------------------------------------------------------ renderers
 
 fn render_findings_text(detail: &crate::findings::domain::ScanRunDetail) -> Vec<u8> {
-    render_scan_text(&detail.summary, &detail.findings)
+    render_scan_text_with_status(
+        &detail.summary,
+        &detail.findings,
+        detail.status == crate::findings::domain::RunStatus::Incomplete,
+    )
 }
 
 /// The shared text rendering: summary header, findings grouped by file,
-/// severity counts at the end. `scan --staged` renders through this too, so
-/// a leak looks identical whether it was found in the tree or in the index.
-fn render_scan_text(
+/// severity counts at the end and, when the run is incomplete, what was not
+/// evaluated. `scan --staged` renders through this too, so a leak looks
+/// identical whether it was found in the tree or in the index.
+fn render_scan_text_with_status(
     summary: &crate::models::ScanSummary,
     findings: &[crate::models::Finding],
+    incomplete: bool,
 ) -> Vec<u8> {
     use std::fmt::Write as _;
 
     let mut out = String::new();
 
     if findings.is_empty() {
-        let _ = writeln!(out, "No findings in {} file(s).", summary.files_scanned);
-        return out.into_bytes();
+        if incomplete {
+            let _ = writeln!(out, "No findings among the files that were evaluated.",);
+        } else {
+            let _ = writeln!(out, "No findings in {} file(s).", summary.files_scanned);
+        }
+    } else {
+        for (file, mut findings) in findings_by_file(findings) {
+            findings.sort_by_key(|finding| (finding.line, finding.column));
+            let _ = writeln!(out, "\n{file}");
+            for finding in findings {
+                let _ = writeln!(
+                    out,
+                    "  {}:{}  {:<8} {}  [{}]{}",
+                    finding.line,
+                    finding.column,
+                    finding.severity.to_uppercase(),
+                    finding.title,
+                    finding.rule_id,
+                    finding
+                        .cwe
+                        .as_deref()
+                        .map(|cwe| format!(" {cwe}"))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "\n{} finding(s): {} critical, {} high, {} medium, {} low, {} info",
+            summary.total_findings,
+            summary.critical,
+            summary.high,
+            summary.medium,
+            summary.low,
+            summary.info
+        );
     }
 
-    for (file, mut findings) in findings_by_file(findings) {
-        findings.sort_by_key(|finding| (finding.line, finding.column));
-        let _ = writeln!(out, "\n{file}");
-        for finding in findings {
-            let _ = writeln!(
-                out,
-                "  {}:{}  {:<8} {}  [{}]{}",
-                finding.line,
-                finding.column,
-                finding.severity.to_uppercase(),
-                finding.title,
-                finding.rule_id,
-                finding
-                    .cwe
-                    .as_deref()
-                    .map(|cwe| format!(" {cwe}"))
-                    .unwrap_or_default(),
-            );
+    if incomplete {
+        let _ = writeln!(out, "\nNot evaluated:");
+        for warning in &summary.coverage_warnings {
+            let _ = writeln!(out, "{warning}");
         }
     }
-
-    let _ = writeln!(
-        out,
-        "\n{} finding(s): {} critical, {} high, {} medium, {} low, {} info",
-        summary.total_findings,
-        summary.critical,
-        summary.high,
-        summary.medium,
-        summary.low,
-        summary.info
-    );
     out.into_bytes()
 }
 
@@ -3744,6 +3836,84 @@ mod tests {
     }
 
     #[test]
+    fn history_cli_incomplete_coverage_exits_3_and_findings_gate_wins() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| crate::git_context::tests::git(root.path(), args);
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "history-cli@example.invalid"]);
+        git(&["config", "user.name", "History CLI fixture"]);
+        let mut oversized = "A".repeat(1024 * 1024);
+        oversized.push_str("\nAWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n");
+        std::fs::write(root.path().join("oversized.env"), oversized).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "oversized blob"]);
+        let output = tempfile::tempdir().unwrap();
+        let args = |format, report, fail_on| HistoryArgs {
+            path: root.path().to_path_buf(),
+            db: None,
+            format,
+            output: Some(report),
+            fail_on,
+            baseline: None,
+            fail_on_new: FailOn::None,
+            validate_secrets: false,
+            max_file_size: None,
+        };
+
+        let text_report = output.path().join("history.txt");
+        assert_eq!(
+            run_history(
+                &args(OutputFormat::Text, text_report.clone(), FailOn::None),
+                true
+            )
+            .unwrap(),
+            EXIT_FAILURE
+        );
+        let text = std::fs::read_to_string(text_report).unwrap();
+        assert!(!text.contains("No secrets in history"));
+        assert!(text.contains("unevaluated blobs remain unknown"));
+        assert!(text.contains("1 blob(s) over the 1 MiB limit were not evaluated"));
+        assert!(text.contains("--max-file-size"));
+
+        // The remedy the note names: with the limit raised the blob is read,
+        // its credential found, and the run no longer incomplete.
+        let raised_report = output.path().join("history-raised.json");
+        let mut raised = args(OutputFormat::Json, raised_report.clone(), FailOn::None);
+        raised.max_file_size = Some(2048);
+        assert_eq!(run_history(&raised, true).unwrap(), EXIT_OK);
+        let raised: Value = serde_json::from_slice(&std::fs::read(raised_report).unwrap()).unwrap();
+        assert_eq!(raised["state"], "completed");
+        assert_eq!(raised["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(raised["summary"]["blobsSkipped"], 0);
+
+        std::fs::write(
+            root.path().join("small.env"),
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q3\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "small leaked blob"]);
+        let json_report = output.path().join("history.json");
+        assert_eq!(
+            run_history(
+                &args(OutputFormat::Json, json_report.clone(), FailOn::High),
+                true
+            )
+            .unwrap(),
+            EXIT_FINDINGS
+        );
+        let json: Value = serde_json::from_slice(&std::fs::read(json_report).unwrap()).unwrap();
+        assert_eq!(json["state"], "incomplete");
+        assert_eq!(json["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(json["summary"]["blobsSkipped"], 1);
+        assert_eq!(json["summary"]["filteredOversizedBlobCount"], 1);
+        assert!(json["summary"]["limitNote"]
+            .as_str()
+            .unwrap()
+            .contains("1 blob(s) over the 1 MiB limit were not evaluated"));
+    }
+
+    #[test]
     fn dependency_flags_expose_durable_offline_baseline_and_standards() {
         Cli::try_parse_from([
             "oxaudit",
@@ -3802,6 +3972,66 @@ mod tests {
         };
         assert_eq!(args.advisory_policy.as_deref(), Some(Path::new("p.json")));
         assert!(args.ignore_invalid_policy);
+    }
+
+    #[test]
+    fn an_incomplete_image_archive_exits_failure_and_prints_its_note_when_quiet() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut zlib = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        zlib.extend_from_slice(&[0; 16]);
+        zlib.extend_from_slice(b"inflate 1.2.11 Copyright 1995-2012 Mark Adler\0");
+        let mut archive = b"!<arch>\n".to_vec();
+        let name = "libz.so.1";
+        let header = format!(
+            "{name:<16}{0:<12}{0:<6}{0:<6}{0:<8}{1:<10}`\n",
+            0,
+            zlib.len()
+        );
+        archive.extend_from_slice(header.as_bytes());
+        archive.extend_from_slice(&zlib);
+        if zlib.len() % 2 == 1 {
+            archive.push(b'\n');
+        }
+        let broken_offset = archive.len();
+        let name = "broken.o";
+        let header = format!("{name:<16}{0:<12}{0:<6}{0:<6}{0:<8}{1:<10}`\n", 0, "twenty");
+        archive.extend_from_slice(header.as_bytes());
+        archive.extend_from_slice(b"not read");
+        let target = directory.path().join("broken.a");
+        std::fs::write(&target, archive).expect("write malformed ar");
+        let report = directory.path().join("image.txt");
+        let cli = Cli::try_parse_from([
+            "oxaudit-cli",
+            "image",
+            target.to_str().unwrap(),
+            "--offline",
+            "--quiet",
+            "--output",
+            report.to_str().unwrap(),
+        ])
+        .expect("image args");
+        let Command::Image(args) = cli.command else {
+            panic!("image command expected")
+        };
+
+        assert_eq!(run_image(&args, true).unwrap(), EXIT_FAILURE);
+
+        let rendered = std::fs::read_to_string(report).expect("rendered image report");
+        assert!(rendered.contains("zlib 1.2.11"), "{rendered}");
+        assert!(rendered.contains("note: "), "{rendered}");
+        assert!(rendered.contains("broken.o"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("offset {broken_offset}")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("all later members were not read"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Image coverage is incomplete"),
+            "{rendered}"
+        );
     }
 
     fn advisory(severity: &str, dismissed: bool) -> crate::models::Vulnerability {
@@ -3936,6 +4166,58 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&gated_report).unwrap()).unwrap();
         assert_eq!(document["persistence"]["status"], "notSaved");
         assert!(!document["findings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_scan_on_an_oversized_file_exits_failure_and_says_not_evaluated() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("big.js"), "a".repeat(2048)).unwrap();
+        std::fs::write(
+            project.path().join(".env"),
+            "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        )
+        .unwrap();
+        let report = project.path().join("oversized.txt");
+        let args = scan_args(&[
+            project.path().to_str().unwrap(),
+            "--format",
+            "text",
+            "--output",
+            report.to_str().unwrap(),
+            "--max-file-size",
+            "1",
+        ]);
+        assert_eq!(run_scan(&args, true).unwrap(), EXIT_FAILURE);
+        let rendered = std::fs::read_to_string(report).expect("text report");
+        assert!(rendered.contains("Not evaluated"), "{rendered}");
+        assert!(rendered.contains("big.js"), "{rendered}");
+        assert!(rendered.contains(".env"), "{rendered}");
+        assert!(rendered.contains("AWS Access Key ID"), "{rendered}");
+        assert!(rendered.contains("1 finding(s)"), "{rendered}");
+        assert!(
+            !rendered.contains("No findings in 0 file(s)."),
+            "{rendered}"
+        );
+
+        std::fs::remove_file(project.path().join(".env")).unwrap();
+        let empty_report = project.path().join("oversized-empty.txt");
+        let args = scan_args(&[
+            project.path().to_str().unwrap(),
+            "--format",
+            "text",
+            "--output",
+            empty_report.to_str().unwrap(),
+            "--max-file-size",
+            "1",
+        ]);
+        assert_eq!(run_scan(&args, true).unwrap(), EXIT_FAILURE);
+        let rendered = std::fs::read_to_string(empty_report).expect("empty text report");
+        assert!(
+            rendered.contains("No findings among the files that were evaluated"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Not evaluated"), "{rendered}");
+        assert!(rendered.contains("big.js"), "{rendered}");
     }
 
     #[test]
@@ -4211,6 +4493,52 @@ mod tests {
     }
 
     #[test]
+    fn deps_junit_reports_zero_query_inventory_as_incomplete() {
+        let note = "no advisory source was asked about this package; absence is not a result";
+        let result = crate::models::DependencyScanResult {
+            summary: crate::models::DepScanSummary {
+                inventory_notes: vec![note.into()],
+                packages_found: 1,
+                packages_queried: 0,
+                ..Default::default()
+            },
+            dependencies: Vec::new(),
+            vulnerabilities: Vec::new(),
+        };
+
+        let xml = String::from_utf8(render_deps_junit(&result, Path::new("/workspace"), |_| {
+            false
+        }))
+        .expect("JUnit is UTF-8");
+
+        assert!(xml.contains("errors=\"1\""), "{xml}");
+        assert!(xml.contains("<error message="), "{xml}");
+        assert!(xml.contains(note), "{xml}");
+        assert!(!xml.contains("completed with nothing to report"), "{xml}");
+    }
+
+    #[test]
+    fn deps_junit_keeps_fully_queried_empty_result_passing() {
+        let result = crate::models::DependencyScanResult {
+            summary: crate::models::DepScanSummary {
+                packages_found: 1,
+                packages_queried: 1,
+                ..Default::default()
+            },
+            dependencies: Vec::new(),
+            vulnerabilities: Vec::new(),
+        };
+
+        let xml = String::from_utf8(render_deps_junit(&result, Path::new("/workspace"), |_| {
+            false
+        }))
+        .expect("JUnit is UTF-8");
+
+        assert!(xml.contains("completed with nothing to report"), "{xml}");
+        assert!(xml.contains("errors=\"0\""), "{xml}");
+    }
+
+    #[test]
     fn deps_refuses_an_unparseable_lockfile_before_advisory_lookup() {
         // Replacing this failure with a warning would let a malformed lockfile
         // disappear behind a clean dependency report. The fixture has no valid
@@ -4457,6 +4785,7 @@ mod tests {
             policy_hash: None,
             updated_at: "2026-11-02T00:00:00Z".into(),
             superseded_at: None,
+            anchor_line: None,
         });
         finding
     }

@@ -4,16 +4,17 @@
 //   oxaudit-cli scan <dir> --format json --quiet
 //     stdout: { "summary": ScanSummary, "findings": Finding[] }
 //     exit 0: scan completed (with or without findings: no --fail-on is
-//     passed), exit 1: a --fail-on gate tripped, exit 2: usage, exit 3: failure
+//     passed), exit 1: a --fail-on gate tripped, exit 2: usage, exit 3: the
+//     scan broke or left input not evaluated. runResult (./cli) tells the
+//     two apart by whether stdout holds the report.
 
 import * as vscode from 'vscode';
 import { execFile } from 'node:child_process';
-import { scanArguments, supportsCacheDir } from './cli';
+import { runResult, scanArguments, supportsCacheDir } from './cli';
 import { reportableFindings } from './findings';
-import { coverageIncomplete, describeCoverage, parseReport } from './report';
+import { coverageIncomplete, describeCoverage, describeUnsavedRun, parseReport } from './report';
 import type { CliFinding } from './report';
 
-const INSTALL_URL = 'https://github.com/HenryCooper86/oxAudit#install';
 const DIAGNOSTIC_SOURCE = 'oxaudit';
 
 let collection: vscode.DiagnosticCollection;
@@ -89,33 +90,14 @@ function toDiagnostic(finding: CliFinding): vscode.Diagnostic {
   return diagnostic;
 }
 
-interface ScanResult {
-  stdout: string;
-  code: number;
-}
-
-function runCli(cliPath: string, args: string[], cwd: string): Promise<ScanResult> {
+function runCli(cliPath: string, args: string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(cliPath, args, { cwd, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) {
-        // execFile errors carry the exit code (number) or spawn errno (string).
-        const code = error.code;
-        if (code === 'ENOENT') {
-          reject(new Error(
-            `oxaudit-cli not found at "${cliPath}". Install it first: ${INSTALL_URL}`,
-          ));
-          return;
-        }
-        // Exit code 1 means "findings present" — not an error for us.
-        if (code === 1) {
-          resolve({ stdout, code: 1 });
-          return;
-        }
-        const detail = typeof stderr === 'string' && stderr.trim() ? `: ${stderr.trim()}` : '';
-        reject(new Error(`oxaudit-cli scan failed (exit ${String(code)})${detail}`));
-        return;
+      try {
+        resolve(runResult(cliPath, error, stdout, stderr));
+      } catch (failure) {
+        reject(failure);
       }
-      resolve({ stdout, code: 0 });
     });
   });
 }
@@ -133,7 +115,7 @@ async function cacheDirFor(cliPath: string, cwd: string): Promise<string | undef
   let supported = cacheDirSupport.get(cliPath);
   if (supported === undefined) {
     try {
-      supported = supportsCacheDir((await runCli(cliPath, ['scan', '--help'], cwd)).stdout);
+      supported = supportsCacheDir(await runCli(cliPath, ['scan', '--help'], cwd));
       cacheDirSupport.set(cliPath, supported);
     } catch {
       supported = false;
@@ -160,7 +142,7 @@ async function scanWorkspace(): Promise<void> {
   statusBar.text = '$(sync~spin) oxAudit: scanning…';
   statusBar.tooltip = 'oxAudit: scan in progress';
   try {
-    const { stdout } = await runCli(
+    const stdout = await runCli(
       cliPath,
       scanArguments(folder.uri.fsPath, await cacheDirFor(cliPath, folder.uri.fsPath)),
       folder.uri.fsPath,
@@ -189,17 +171,24 @@ async function scanWorkspace(): Promise<void> {
 
     // A count of findings alone reads as "this is all there is". A coverage
     // warning — or a report that never stated what it skipped — changes the
-    // icon, and the tooltip says what was left out.
+    // icon, and the tooltip says what was left out. A run that could not be
+    // saved changes it too, and is said once out loud: its findings are
+    // shown from this run alone.
+    const unsaved = describeUnsavedRun(report);
     statusBar.text = `${
-      coverageIncomplete(report.coverage) ? '$(warning)' : '$(shield)'
+      unsaved !== undefined || coverageIncomplete(report.coverage) ? '$(warning)' : '$(shield)'
     } oxAudit: ${capped.length} findings`;
     statusBar.tooltip = [
       truncated
         ? `oxAudit: showing the first ${capped.length} findings (capped by oxaudit.maxFindings).`
         : `oxAudit: ${capped.length} findings.`,
       ...describeCoverage(report.coverage),
+      ...(unsaved === undefined ? [] : [unsaved]),
       'Click to re-scan.',
     ].join('\n');
+    if (unsaved !== undefined) {
+      void vscode.window.showWarningMessage(`oxAudit: ${unsaved}`);
+    }
   } catch (error) {
     setIdleStatus();
     const message = error instanceof Error ? error.message : String(error);

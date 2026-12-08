@@ -887,7 +887,9 @@ fn skipped_or_deleted_baseline_file_is_not_claimed_resolved() {
         "--max-file-size",
         "1",
     ]);
-    assert_eq!(code(&output), 0);
+    // The oversized file was not evaluated, so the run is incomplete: exit 3
+    // outranks the clean exit, and nothing unobserved is called resolved.
+    assert_eq!(code(&output), 3);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("no longer observed (coverage unverified)"),

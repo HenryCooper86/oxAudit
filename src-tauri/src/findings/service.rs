@@ -19,7 +19,7 @@ use super::{
         ScanRunSummary,
     },
     error::CommandError,
-    fingerprint::assign_fingerprints,
+    fingerprint::{assign_fingerprints_with_prior, previous_occurrences},
     policy::{apply_policy, load_policy},
     repository::FindingsRepository,
     review::{
@@ -149,6 +149,7 @@ pub struct PendingSave {
     pub coverage: CoverageManifest,
     pub policy: PolicyStatus,
     pub baseline_run_id: Option<String>,
+    status: RunStatus,
     started_at: String,
     completed_at: String,
     retry_token: String,
@@ -591,9 +592,35 @@ impl FindingsService {
         events: &E,
         packs: &crate::scanners::rulepacks::AppliedRulePacks,
     ) -> Result<ScanRunDetail, CommandError> {
-        let project_root = std::path::PathBuf::from(&options.path);
-        self.scan_scoped_with_packs(options, &project_root, cve, cancel, events, packs, &[])
+        self.scan_with_packs_and_previous(options, cve, cancel, events, packs, None)
             .await
+    }
+
+    /// The same scan, seeded with a complete previous occurrence map from an
+    /// explicit `--baseline` report. When `previous_findings` is `None` the
+    /// latest completed stored run supplies the map instead.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_with_packs_and_previous<E: ScanEventSink + ?Sized>(
+        &self,
+        options: ScanOptions,
+        cve: &CveState,
+        cancel: &AtomicBool,
+        events: &E,
+        packs: &crate::scanners::rulepacks::AppliedRulePacks,
+        previous_findings: Option<&[Finding]>,
+    ) -> Result<ScanRunDetail, CommandError> {
+        let project_root = std::path::PathBuf::from(&options.path);
+        self.scan_scoped_with_packs_inner(
+            options,
+            &project_root,
+            cve,
+            cancel,
+            events,
+            packs,
+            &[],
+            previous_findings,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -606,6 +633,31 @@ impl FindingsService {
         events: &E,
         packs: &crate::scanners::rulepacks::AppliedRulePacks,
         coverage_warnings: &[String],
+    ) -> Result<ScanRunDetail, CommandError> {
+        self.scan_scoped_with_packs_inner(
+            options,
+            project_root,
+            cve,
+            cancel,
+            events,
+            packs,
+            coverage_warnings,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_scoped_with_packs_inner<E: ScanEventSink + ?Sized>(
+        &self,
+        options: ScanOptions,
+        project_root: &Path,
+        cve: &CveState,
+        cancel: &AtomicBool,
+        events: &E,
+        packs: &crate::scanners::rulepacks::AppliedRulePacks,
+        coverage_warnings: &[String],
+        previous_findings: Option<&[Finding]>,
     ) -> Result<ScanRunDetail, CommandError> {
         let started_instant = Instant::now();
         let scan_target = Path::new(&options.path)
@@ -773,6 +825,10 @@ impl FindingsService {
                 .transition(oxaudit_domain::RunState::Detecting, epoch_millis())
                 .map_err(|_| CommandError::persistence_unavailable())?;
             let total = collection.files.len();
+            // The cap every file is read under; a file beyond it was selected
+            // for scanning and then never examined, which must not read as a
+            // clean verdict.
+            let max_bytes = options.max_file_size_kb.max(1).saturating_mul(1024);
             let _ = events.emit(
                 "scan://progress",
                 serde_json::json!({"total": total, "done": 0, "phase": "scanning"}),
@@ -812,6 +868,11 @@ impl FindingsService {
             // enforces the run limit as findings are produced, before later files run.
             let aggregate = std::sync::Mutex::new((Vec::new(), Vec::new(), None));
             let panicked_files = std::sync::Mutex::new(Vec::<String>::new());
+            // Files selected but never examined: over the size cap, or in a
+            // language this build cannot parse. Collected beside the panic
+            // list so the run can say it was incomplete rather than clean.
+            let oversized_files = std::sync::Mutex::new(Vec::<String>::new());
+            let scanner_warnings = std::sync::Mutex::new(Vec::<String>::new());
             let stopped = AtomicBool::new(false);
             // The exploitation signal needs the KEV catalog only when a
             // finding carries a CWE, and that fetch is a network round trip.
@@ -862,6 +923,16 @@ impl FindingsService {
                     .project_relative_path
                     .to_string_lossy()
                     .replace('\\', "/");
+                // A text file over the cap is selected and then never read.
+                // Record it here rather than after the scanner: the scanner
+                // returns the same empty outcome for a binary file, which is
+                // read at no size and is the ordinary skip.
+                if fs_utils::is_oversized_text(&file.canonical_path, max_bytes) {
+                    oversized_files
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(relative.clone());
+                }
                 // The scanners parse untrusted input; a panicking file must be
                 // skipped, not abort the run and poison the collector for
                 // every file still waiting on it.
@@ -904,6 +975,12 @@ impl FindingsService {
                         return;
                     }
                 };
+                for warning in &outcome.coverage_warnings {
+                    scanner_warnings
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(warning.clone());
+                }
                 let mut aggregate = aggregate
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -957,15 +1034,49 @@ impl FindingsService {
             if let Some(error) = limit_error {
                 return Err(error);
             }
-            let panic_warnings = panicked_files
+            let mut panic_warnings = panicked_files
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic_warnings.sort_unstable();
+            panic_warnings.dedup();
             for message in &panic_warnings {
                 managed_run
                     .as_mut()
                     .expect("managed run exists until terminal handling")
                     .warning("source_file_panic", message.clone());
             }
+            let mut oversized_files = oversized_files
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            oversized_files.sort_unstable();
+            oversized_files.dedup();
+            let oversized_warning = (!oversized_files.is_empty()).then(|| {
+                const MAX_NAMED_FILES: usize = 10;
+                let named = oversized_files.len().min(MAX_NAMED_FILES);
+                let mut names = oversized_files[..named].join(", ");
+                if oversized_files.len() > named {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut names,
+                        format_args!(", and {} more", oversized_files.len() - named),
+                    );
+                }
+                format!(
+                    "{} file(s) exceeded the {} KB size cap and were not evaluated: {names}. Raise \
+                     --max-file-size to include them",
+                    oversized_files.len(),
+                    options.max_file_size_kb.max(1),
+                )
+            });
+            let mut scanner_warnings = scanner_warnings
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            scanner_warnings.sort_unstable();
+            scanner_warnings.dedup();
+            // Any file selected but never examined — too large, unparsable by
+            // this build, or a panicking scanner — makes the run incomplete.
+            let not_evaluated = oversized_warning.is_some()
+                || !scanner_warnings.is_empty()
+                || !panic_warnings.is_empty();
             coverage_entries.sort_by(|a, b| a.0.cmp(&b.0));
             if cancel.load(Ordering::Relaxed) {
                 return Err(CommandError::scan_cancelled());
@@ -975,7 +1086,34 @@ impl FindingsService {
                 .expect("managed run exists until terminal handling")
                 .transition(oxaudit_domain::RunState::Normalizing, epoch_millis())
                 .map_err(|_| CommandError::persistence_unavailable())?;
-            assign_fingerprints(&mut findings);
+            // Fingerprints are assigned against the previous complete
+            // occurrence map and the active review anchors so a suppression
+            // never silently moves to a different twin. Nothing may reorder
+            // the findings before that assignment: the legacy no-prior path
+            // keeps its scan-order assignment, which is what an unchanged
+            // project's existing suppressions were recorded against.
+            let include_project_policy =
+                !matches!(loaded_policy.status(), PolicyStatus::Invalid { .. });
+            let previous_map = match previous_findings {
+                Some(findings) => Some(previous_occurrences(findings)),
+                None => self
+                    .repository
+                    .latest_completed_run(&project.project_id)?
+                    .as_ref()
+                    .map(|run| previous_occurrences(&run.findings)),
+            };
+            let review_anchors = self.repository.active_review_anchors(
+                &project.project_id,
+                include_project_policy,
+                Utc::now(),
+            )?;
+            assign_fingerprints_with_prior(&mut findings, previous_map.as_ref(), &review_anchors);
+            // Emission order, applied only once identities are fixed. The
+            // stored observation list is written in this order, so a report
+            // that lists observations does not follow scan completion order.
+            // The exploitation signal is not known yet; sort_findings runs
+            // again below to rank by it.
+            sort_findings(&mut findings);
             for finding in &mut findings {
                 let decision = scope::classify_at(&finding.file_path, finding.in_test_region);
                 finding.scope = Some(decision.scope);
@@ -1045,8 +1183,6 @@ impl FindingsService {
                 .expect("managed run exists until terminal handling")
                 .transition(oxaudit_domain::RunState::Assessing, epoch_millis())
                 .map_err(|_| CommandError::persistence_unavailable())?;
-            let include_project_policy =
-                !matches!(loaded_policy.status(), PolicyStatus::Invalid { .. });
             self.repository.enrich_findings_with_reviews(
                 &project.project_id,
                 &mut findings,
@@ -1086,6 +1222,7 @@ impl FindingsService {
                     }
                 }
             }
+            // Ranks by the exploitation signal on the order fixed above.
             sort_findings(&mut findings);
             let mut summary = summarize(
                 canonical_path.clone(),
@@ -1107,6 +1244,10 @@ impl FindingsService {
             // The receipt says what the canonical run says: a file whose
             // scanner panicked was not evaluated.
             summary.coverage_warnings.extend(panic_warnings);
+            summary.coverage_warnings.extend(scanner_warnings);
+            if let Some(warning) = &oversized_warning {
+                summary.coverage_warnings.push(warning.clone());
+            }
             let git_after = crate::git_context::snapshot(&canonical).ok();
             if git_before.is_some() || git_after.is_some() {
                 summary.git_context = Some(crate::git_context::GitEvidence {
@@ -1137,7 +1278,11 @@ impl FindingsService {
                 baseline_run_id: advisory_baseline
                     .as_ref()
                     .map(|baseline| baseline.run_id.clone()),
-                status: RunStatus::Completed,
+                status: if not_evaluated {
+                    RunStatus::Incomplete
+                } else {
+                    RunStatus::Completed
+                },
                 persistence: RunPersistence::Saved,
                 policy: loaded_policy.status().clone(),
                 started_at,
@@ -1208,6 +1353,10 @@ impl FindingsService {
             Ok(mut detail) => {
                 if let Some(mut canonical) = managed_run.take() {
                     let canonical_result = match &detail.persistence {
+                        RunPersistence::Saved if detail.status == RunStatus::Incomplete => {
+                            canonical
+                                .terminate(oxaudit_domain::RunState::Incomplete, epoch_millis())
+                        }
                         RunPersistence::Saved => canonical.complete(epoch_millis()),
                         RunPersistence::NotSaved { .. } => {
                             canonical.warning(
@@ -1259,7 +1408,12 @@ impl FindingsService {
         if let Ok(run_id) = oxaudit_domain::RunId::parse(pending.run_id.clone()) {
             if let Some(mut run) = self.repository.canonical_load_run(&run_id)? {
                 if run.state == oxaudit_domain::RunState::Persisting {
-                    run.transition(oxaudit_domain::RunState::Completed, epoch_millis())
+                    let terminal = if detail.status == RunStatus::Incomplete {
+                        oxaudit_domain::RunState::Incomplete
+                    } else {
+                        oxaudit_domain::RunState::Completed
+                    };
+                    run.transition(terminal, epoch_millis())
                         .map_err(|_| CommandError::persistence_unavailable())?;
                     self.repository.canonical_save_run(&run)?;
                 }
@@ -1401,6 +1555,7 @@ impl FindingsService {
             coverage,
             policy: detail.policy.clone(),
             baseline_run_id: detail.baseline_run_id.clone(),
+            status: detail.status,
             started_at: detail.started_at.clone(),
             completed_at,
             retry_token: retry_token.clone(),
@@ -1821,7 +1976,7 @@ impl PendingSave {
             project_id: self.project_id.clone(),
             run_id: self.run_id.clone(),
             baseline_run_id: self.baseline_run_id.clone(),
-            status: RunStatus::Completed,
+            status: self.status,
             persistence: RunPersistence::Saved,
             policy: self.policy.clone(),
             started_at: self.started_at.clone(),
@@ -1920,6 +2075,8 @@ fn summarize(
 }
 
 fn sort_findings(findings: &mut [Finding]) {
+    // A total order: every key that distinguishes two findings participates,
+    // so the result never depends on the order parallel scanning produced.
     findings.sort_by(|left, right| {
         right
             .cwe_exploited
@@ -1927,6 +2084,9 @@ fn sort_findings(findings: &mut [Finding]) {
             .then_with(|| severity_rank(&right.severity).cmp(&severity_rank(&left.severity)))
             .then_with(|| left.file_path.cmp(&right.file_path))
             .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.column.cmp(&right.column))
+            .then_with(|| left.rule_id.cmp(&right.rule_id))
+            .then_with(|| left.context.cmp(&right.context))
     });
 }
 

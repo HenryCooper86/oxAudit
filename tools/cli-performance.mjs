@@ -96,7 +96,10 @@ export async function runPerformance({ cli, cliArgs = [], keep = false, tempPare
     const archivePath = path.join(temporaryDirectory, "nested.tar"), imagePath = path.join(temporaryDirectory, "saved-image.tar");
     await writeFile(archivePath, archive); await writeFile(imagePath, image);
     const packages = {}, keys = [];
-    for (let i = 0; i < recipe.dependencyPackages; i++) { const name = `fixture-${i}`; packages[`node_modules/${name}`] = { version: "1.0.0", resolved: `https://registry.invalid/${name}` }; keys.push(["npm", name, "1.0.0"].join("\0")); }
+    // The registry's own tarball location, `/<name>/-/<name>-<version>.tgz`:
+    // only that shape is asked about as a registry release, so a fixture
+    // without it would measure a cache that is never read.
+    for (let i = 0; i < recipe.dependencyPackages; i++) { const name = `fixture-${i}`; packages[`node_modules/${name}`] = { version: "1.0.0", resolved: `https://registry.invalid/${name}/-/${name}-1.0.0.tgz` }; keys.push(["npm", name, "1.0.0"].join("\0")); }
     const lock = JSON.stringify({ name: "owned-inert-fixture", lockfileVersion: 3, packages }); await writeFile(path.join(deps, "package-lock.json"), lock);
     const db = path.join(temporaryDirectory, "dependency.sqlite"); await invoke(["runs", "--db", db, "--json"]); await seedDependencyReceipt(db, keys, temporaryDirectory, childEnv);
     const workloads = [];

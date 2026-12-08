@@ -85,8 +85,9 @@ pub struct ExtractStats {
     /// Members skipped for being markers rather than content: directories,
     /// symlinks, devices, container whiteouts.
     pub skipped_markers: usize,
-    /// Set when a budget stopped extraction early. Members already pulled
-    /// out remain valid; absence beyond the stop is not evidence of anything.
+    /// Set when a budget or malformed content stopped extraction early.
+    /// Members already pulled out remain valid; absence beyond the stop is
+    /// not evidence of anything.
     pub stopped: Option<String>,
     /// Container-layer whiteouts, in archive order. Never content, but an
     /// image scan needs them to know what a later layer removed.
@@ -1116,6 +1117,7 @@ fn extract_tar_reader(
             }
         }
         let Ok(path) = entry.path() else {
+            out.stats.skipped_unreadable += 1;
             continue;
         };
         let name = path.to_string_lossy().into_owned();
@@ -1218,16 +1220,16 @@ fn extract_ar(
     out: &mut Extraction<'_>,
 ) {
     const HEADER: usize = 60;
-    if bytes.len() < 8 + HEADER {
-        return;
-    }
     let mut offset = 8; // "!<arch>\n"
     let mut long_names: &[u8] = &[];
-    while offset + HEADER <= bytes.len() {
+    while offset < bytes.len() {
         if budget_stop(budget, total, out) {
             return;
         }
-        let header = &bytes[offset..offset + HEADER];
+        let Some(header) = bytes.get(offset..offset.saturating_add(HEADER)) else {
+            ar_not_evaluated(out, offset, None, "the header is truncated");
+            return;
+        };
         let field = |range: std::ops::Range<usize>| {
             header[range]
                 .iter()
@@ -1236,32 +1238,73 @@ fn extract_ar(
                 .trim()
                 .to_string()
         };
-        let Ok(size) = field(48..58).parse::<usize>() else {
+        let raw_name = field(0..16);
+        let size_text = field(48..58);
+        let Ok(size) = size_text.parse::<usize>() else {
+            ar_not_evaluated(
+                out,
+                offset,
+                Some(&raw_name),
+                &format!("size field {size_text:?} is not a decimal number"),
+            );
             return;
         };
-        let raw_name = field(0..16);
+        let body_start = offset + HEADER;
+        let Some(member_end) = body_start.checked_add(size) else {
+            ar_not_evaluated(out, offset, Some(&raw_name), "the declared size overflows");
+            return;
+        };
+        if member_end > bytes.len() {
+            ar_not_evaluated(
+                out,
+                offset,
+                Some(&raw_name),
+                &format!(
+                    "the declared {size}-byte body has only {} byte(s) remaining",
+                    bytes.len().saturating_sub(body_start)
+                ),
+            );
+            return;
+        }
+        // `ar` members start on two-byte boundaries. A missing final padding
+        // byte hides no member content, so it needs no coverage warning.
+        let Some(next) = member_end.checked_add(size & 1) else {
+            ar_not_evaluated(out, offset, Some(&raw_name), "the member offset overflows");
+            return;
+        };
         let mut name_len = 0_usize;
         let name = if let Some(embedded) = raw_name.strip_prefix("#1/") {
             // BSD: the real name follows the header, padded to a multiple
             // of four inside the declared size.
             let Ok(embedded) = embedded.parse::<usize>() else {
+                ar_not_evaluated(
+                    out,
+                    offset,
+                    Some(&raw_name),
+                    "the embedded name length is not a decimal number",
+                );
                 return;
             };
+            if embedded > size {
+                ar_not_evaluated(
+                    out,
+                    offset,
+                    Some(&raw_name),
+                    "the embedded name is longer than its member",
+                );
+                return;
+            }
             name_len = embedded;
-            let start = offset + HEADER;
-            let end = (start + embedded).min(bytes.len());
-            String::from_utf8_lossy(&bytes[start..end])
+            String::from_utf8_lossy(&bytes[body_start..body_start + embedded])
                 .trim_end_matches('\0')
                 .to_string()
         } else if raw_name == "//" {
             // GNU: the long-name table.
-            let start = offset + HEADER;
-            let end = (start + size).min(bytes.len());
-            long_names = &bytes[start..end];
-            offset = next_ar_offset(offset, HEADER, size);
+            long_names = &bytes[body_start..member_end];
+            offset = next;
             continue;
         } else if raw_name == "/" || raw_name == "debian-binary" {
-            offset = next_ar_offset(offset, HEADER, size);
+            offset = next;
             continue;
         } else if let Some(name) = raw_name
             .strip_suffix('/')
@@ -1274,17 +1317,14 @@ fn extract_ar(
         } else {
             raw_name.trim_end_matches('/').to_string()
         };
-        let body = offset + HEADER + name_len;
-        let end = body
-            .saturating_add(size.saturating_sub(name_len))
-            .min(bytes.len());
-        if end > body {
+        let body = body_start + name_len;
+        if member_end > body {
             let member_name = name;
             if let Some(member) = member_path(&member_name) {
                 read_member_bytes(
                     container,
                     &member,
-                    (&bytes[body..end]).into(),
+                    (&bytes[body..member_end]).into(),
                     depth,
                     budget,
                     total,
@@ -1294,13 +1334,22 @@ fn extract_ar(
                 out.stats.skipped_markers += 1;
             }
         }
-        offset = next_ar_offset(offset, HEADER, size);
+        offset = next;
     }
 }
 
-/// `ar` members start on two-byte boundaries.
-fn next_ar_offset(offset: usize, header: usize, size: usize) -> usize {
-    offset + header + size + (size & 1)
+/// A bad `ar` header makes every later offset unknowable. Keep earlier
+/// members, but name the point from which nothing was evaluated.
+fn ar_not_evaluated(out: &mut Extraction<'_>, offset: usize, name: Option<&str>, problem: &str) {
+    let member = name.map_or_else(
+        || format!("ar header at offset {offset}"),
+        |name| format!("ar member {name:?} at offset {offset}"),
+    );
+    out.stats.stopped.get_or_insert_with(|| {
+        format!(
+            "{member}: {problem}; that member and all later members were not read; repair the archive and rescan it"
+        )
+    });
 }
 
 fn name_from_long_table(table: &[u8], index: usize) -> Option<String> {
@@ -1491,23 +1540,26 @@ fn budget_stop(budget: &ExtractBudget, total: &mut u64, out: &mut Extraction<'_>
 }
 
 /// The path components of a member: no leading `/`, no `.` or `..`
-/// components, no empty components. `None` when nothing is left, or when the
-/// path tries to traverse upwards. Paths are display-only (nothing is written
-/// to disk), but a clean form keeps virtual paths readable and unambiguous.
+/// components, no empty components. `None` when nothing is left. Parent
+/// components are resolved lexically, including at the root; paths are
+/// display-only (nothing is written to disk), and a clean form keeps virtual
+/// paths readable and unambiguous without discarding the member's content.
 fn member_components(raw: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     for component in raw.split(['/', '\\']) {
         match component {
             "" | "." => continue,
-            ".." => return None,
+            ".." => {
+                parts.pop();
+            }
             component => parts.push(component.to_string()),
         }
     }
     (!parts.is_empty()).then_some(parts)
 }
 
-/// The name a member is visited under, or `None` when it is not content: a
-/// traversal, or a container-layer whiteout (`AUFS`-style `.wh.` marker),
+/// The name a member is visited under, or `None` when it is not content: an
+/// empty name or a container-layer whiteout (`AUFS`-style `.wh.` marker),
 /// which describes a deletion.
 fn member_path(raw: &str) -> Option<String> {
     let parts = member_components(raw)?;
@@ -1668,6 +1720,20 @@ mod tests {
                 .append_data(&mut header, name, bytes.as_slice())
                 .expect("append tar member");
         }
+        builder.into_inner().expect("tar bytes")
+    }
+
+    /// `tar::Builder::append_data` refuses `..`; a malicious archive does not.
+    fn tar_with_raw_name(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        builder
+            .append(&header, body)
+            .expect("append raw tar member");
         builder.into_inner().expect("tar bytes")
     }
 
@@ -1906,6 +1972,29 @@ mod tests {
         assert_eq!(extracted.stats.stopped, None);
         // The member bytes round-trip.
         assert_eq!(extracted.members[0].bytes, busybox());
+    }
+
+    #[test]
+    fn traversal_named_regular_members_keep_their_content_under_clean_paths() {
+        for (name, archive) in [
+            (
+                "fw.tar",
+                tar_with_raw_name("../../usr/lib/libz.so.1.2.11", &busybox()),
+            ),
+            (
+                "fw.zip",
+                zip_with(&[("../../usr/lib/libz.so.1.2.11", busybox())]),
+            ),
+        ] {
+            let extracted = extract(name, &archive, &budget());
+            assert_eq!(
+                paths(&extracted),
+                vec![format!("{name}!/usr/lib/libz.so.1.2.11")]
+            );
+            assert_eq!(extracted.members[0].bytes, busybox());
+            assert_eq!(extracted.stats.skipped_markers, 0);
+            assert_eq!(extracted.stats.skipped_unreadable, 0);
+        }
     }
 
     #[test]
@@ -2294,6 +2383,56 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_ar_size_names_the_member_and_unread_remainder() {
+        let mut archive = ar_with(&[
+            ("readable.o", busybox()),
+            ("broken.o", b"not read".to_vec()),
+            ("later.o", b"also not read".to_vec()),
+        ]);
+        let broken_offset = ar_with(&[("readable.o", busybox())]).len();
+        archive[broken_offset + 48..broken_offset + 58].copy_from_slice(b"twenty    ");
+
+        let extracted = extract("lib.a", &archive, &budget());
+
+        assert_eq!(paths(&extracted), vec!["lib.a!/readable.o"]);
+        assert_eq!(extracted.stats.entries, 1);
+        let reason = extracted.stats.stopped.as_deref().expect("coverage stop");
+        assert!(reason.contains("broken.o"), "{reason}");
+        assert!(
+            reason.contains(&format!("offset {broken_offset}")),
+            "{reason}"
+        );
+        assert!(reason.contains("size field \"twenty\""), "{reason}");
+        assert!(
+            reason.contains("all later members were not read"),
+            "{reason}"
+        );
+        assert!(extracted
+            .stats
+            .note("lib.a")
+            .expect("coverage note")
+            .contains(reason));
+    }
+
+    #[test]
+    fn a_truncated_ar_header_keeps_earlier_members_and_names_its_offset() {
+        let mut archive = ar_with(&[("readable.o", busybox())]);
+        let truncated_offset = archive.len();
+        archive.extend_from_slice(b"partial header");
+
+        let extracted = extract("lib.a", &archive, &budget());
+
+        assert_eq!(paths(&extracted), vec!["lib.a!/readable.o"]);
+        let reason = extracted.stats.stopped.as_deref().expect("coverage stop");
+        assert!(
+            reason.contains(&format!("ar header at offset {truncated_offset}")),
+            "{reason}"
+        );
+        assert!(reason.contains("truncated"), "{reason}");
+        assert!(reason.contains("not read"), "{reason}");
+    }
+
+    #[test]
     fn an_oversized_compression_wrapper_reports_the_skip() {
         let compressed = gzip(&vec![7; 512]);
         let small = ExtractBudget {
@@ -2447,13 +2586,15 @@ mod tests {
     }
 
     #[test]
-    fn member_paths_reject_traversal_and_absolute_forms() {
+    fn member_paths_sanitize_traversal_and_absolute_forms() {
         assert_eq!(member_path("./bin/busybox").as_deref(), Some("bin/busybox"));
         assert_eq!(member_path("/etc/passwd").as_deref(), Some("etc/passwd"));
-        assert_eq!(member_path("../../escape"), None);
-        assert_eq!(member_path("ok/../escape"), None);
+        assert_eq!(member_path("../../escape").as_deref(), Some("escape"));
+        assert_eq!(member_path("ok/../escape").as_deref(), Some("escape"));
+        assert_eq!(member_path("ok/../../escape").as_deref(), Some("escape"));
         assert_eq!(member_path(""), None);
         assert_eq!(member_path("./"), None);
+        assert_eq!(member_path("../.."), None);
     }
 
     /// Corruption at every byte boundary must terminate without panicking —

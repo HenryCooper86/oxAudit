@@ -1473,6 +1473,26 @@ async fn unnamed_workspace_v2_v3_persists_actual_package_name_without_registry_q
         assert!(result.dependencies[0].occurrence.local_workspace);
         assert!(result.vulnerabilities.is_empty());
         assert_eq!(result.summary.packages_queried, 0);
+        // A zero-queryable inventory is complete by definition (nothing was
+        // eligible to ask), so baselines and the GUI keep working; the report
+        // says out loud that the empty finding list is not a result.
+        assert!(
+            matches!(
+                result.summary.advisory_coverage,
+                crate::models::AdvisoryCoverage::Complete
+            ),
+            "{:?}",
+            result.summary.advisory_coverage
+        );
+        assert!(
+            result
+                .summary
+                .inventory_notes
+                .iter()
+                .any(|note| note.contains("not a result")),
+            "{:?}",
+            result.summary.inventory_notes
+        );
         let run = oxaudit_domain::RunId::parse(result.summary.run_id.unwrap()).unwrap();
         let (_, components, observations) = repository.canonical_load_report_graph(&run).unwrap();
         assert_eq!(components[0].name, "a");

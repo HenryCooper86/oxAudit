@@ -86,6 +86,7 @@ requests whose compressed sizes it could then compare.
 | `--web-root` | `OXAUDIT_SERVER_WEB_ROOT` | none | The built frontend (`dist/`). Without it only the API is served. |
 | `--token` | `OXAUDIT_SERVER_TOKEN` | generated | The access token every API call must present. |
 | `--allow-live-targets` | `OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1` | off | Serve template scans against live targets. Without it the server refuses them; local-path template scans work either way. |
+| `--allow-tool-paths` | `OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1` | off | Let the API change the binary-scanner settings that name programs the server runs (`binaryScannerPath`, `grypePath`, `binaryScannerRuntime`). Without it the server refuses changes to them, and refuses to reload a `settings.json` that names different programs while it runs; set them in `settings.json` in the config directory as the operator and restart the server for them to take effect. |
 
 ## Security posture
 
@@ -106,6 +107,20 @@ requests whose compressed sizes it could then compare.
   hosts, cloud metadata, services bound to its loopback). The refusal happens
   before the request is validated or any target is parsed or contacted. The
   `/env.js` bootstrap tells the GUI whether the switch is on.
+- What the token does let a holder do, spelled out: read the local paths the
+  server process can read (scan targets, imports, reports) and write exports
+  and reports wherever the server process can write, outside the server's
+  own configuration and data directories; with `--allow-live-targets`, it
+  can also make the server send traffic to targets the holder names. It
+  cannot make the server run a program of the holder's choosing: binary scans
+  run the executables the operator configured (or the standard tools the
+  server finds on PATH), a request that changes `binaryScannerPath`,
+  `grypePath` or `binaryScannerRuntime` is refused unless the server was
+  started with `--allow-tool-paths`, and so are reloading a `settings.json`
+  that names different programs and writing a file into the directories the
+  server adopts at start. To configure those without the switch, edit
+  `settings.json` in the config directory as the operator and restart the
+  server.
 
 ## Stated limits
 
@@ -116,8 +131,10 @@ requests whose compressed sizes it could then compare.
   cannot open a native save dialog. In Report Studio, enter **Report file on
   server** including the extension, then choose **Save to server**. The parent
   directory must already exist and the server process must be able to write
-  there. Saving replaces an existing file at that path. The receipt identifies
-  the saved server path; this does not download the file to the browser.
+  there; a path inside the server's own configuration or data directories is
+  refused. Saving replaces an existing file at that path. The receipt
+  identifies the saved server path; this does not download the file to the
+  browser.
 - Events ride one SSE stream; a client that falls behind is told what it
   missed (`hub://lagged`) rather than silently resuming.
 

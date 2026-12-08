@@ -1,7 +1,8 @@
 /**
  * The JSON contract of `oxaudit-cli scan <dir> --format json --quiet`:
- * `{ "summary": ScanSummary, "findings": Finding[] }` on stdout. Parsing lives
- * here, away from the `vscode` API, so it can be tested under plain node.
+ * `{ "summary": ScanSummary, "findings": Finding[], "persistence": … }` on
+ * stdout. Parsing lives here, away from the `vscode` API, so it can be
+ * tested under plain node.
  */
 
 /** One finding as the CLI prints it: the fields the editor shows. */
@@ -29,9 +30,20 @@ export interface CliCoverage {
   coverageWarnings: string[];
 }
 
+/**
+ * Whether the run is in the findings database. The CLI still reports what it
+ * evaluated when the save fails, so those findings are worth showing while
+ * the failure is worth saying.
+ */
+export interface CliPersistence {
+  status: string;
+}
+
 export interface CliReport {
   coverage: CliCoverage;
   findings: CliFinding[];
+  /** `undefined` for a report that said nothing about it. */
+  persistence: CliPersistence | undefined;
 }
 
 function isFinding(value: unknown): value is CliFinding {
@@ -69,6 +81,14 @@ function readCoverage(value: unknown): CliCoverage {
   };
 }
 
+function readPersistence(value: unknown): CliPersistence | undefined {
+  const persistence = (typeof value === 'object' && value !== null ? value : {}) as Record<
+    string,
+    unknown
+  >;
+  return typeof persistence.status === 'string' ? { status: persistence.status } : undefined;
+}
+
 export function parseReport(stdout: string): CliReport {
   let parsed: unknown;
   try {
@@ -79,12 +99,12 @@ export function parseReport(stdout: string): CliReport {
   if (typeof parsed !== 'object' || parsed === null || !('findings' in parsed)) {
     throw new Error('oxaudit-cli output is missing the "findings" array.');
   }
-  const report = parsed as { summary?: unknown; findings: unknown };
+  const report = parsed as { summary?: unknown; findings: unknown; persistence?: unknown };
   const findings: unknown = report.findings;
   if (!Array.isArray(findings) || !findings.every(isFinding)) {
     throw new Error('oxaudit-cli output has an unexpected "findings" shape.');
   }
-  return { coverage: readCoverage(report.summary), findings };
+  return { coverage: readCoverage(report.summary), findings, persistence: readPersistence(report.persistence) };
 }
 
 /** Whether the coverage picture is authoritative: every count reported and
@@ -111,4 +131,16 @@ export function describeCoverage(coverage: CliCoverage): string[] {
     lines.push('Coverage notes:', ...coverage.coverageWarnings.map((warning) => `- ${warning}`));
   }
   return lines;
+}
+
+/**
+ * The sentence for a run whose results did not reach the database, or
+ * `undefined` when they did or the report said nothing about it. A clean
+ * shield over an unsaved run would say the scan's record outlived the editor.
+ */
+export function describeUnsavedRun(report: CliReport): string | undefined {
+  if (report.persistence === undefined || report.persistence.status === 'saved') {
+    return undefined;
+  }
+  return 'The scan finished, but its results were not saved: they will not appear in the workbench history. Scan again.';
 }

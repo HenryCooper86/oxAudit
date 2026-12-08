@@ -1339,7 +1339,19 @@ pub fn gate_notes(taint: Taint, sink_cwe: Option<&str>) -> Vec<crate::triage::ga
         }],
         // Constant and Sanitized never reach a reviewer: the finding is not
         // reported at all, so there is nothing to pre-fill.
-        Taint::Constant | Taint::Sanitized { .. } | Taint::Unknown => Vec::new(),
+        Taint::Constant | Taint::Sanitized { .. } => Vec::new(),
+        // Undetermined is a first-class answer, not a quiet pass: the finding
+        // stands because a false negative costs more than a false positive, and
+        // the reviewer must be told the origin was not resolved.
+        Taint::Unknown => vec![GateNote {
+            gate: Gate::AttackerControlled,
+            verdict: GateVerdict::Unknown,
+            evidence: "The value reaching this sink could not be resolved, so whether an \
+                       attacker can choose it is undetermined. The finding is reported rather \
+                       than suppressed because a false negative in a security scanner is worse \
+                       than a false positive."
+                .to_string(),
+        }],
     }
 }
 
@@ -1738,9 +1750,15 @@ mod tests {
     }
 
     #[test]
-    fn an_undetermined_value_suggests_nothing() {
-        // Abstaining beats inventing an answer a reviewer might trust.
-        assert!(gate_notes(Taint::Unknown, Some("CWE-95")).is_empty());
+    fn an_undetermined_value_is_recorded_as_unknown_not_a_quiet_pass() {
+        use crate::triage::gates::{Gate, GateVerdict};
+        // Abstaining must not read as a clean pass: the finding stands, so the
+        // reviewer is told the attacker-controlled question was never answered.
+        let notes = gate_notes(Taint::Unknown, Some("CWE-95"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].gate, Gate::AttackerControlled);
+        assert_eq!(notes[0].verdict, GateVerdict::Unknown);
+        assert!(!notes[0].evidence.is_empty());
     }
 
     #[test]

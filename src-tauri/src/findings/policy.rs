@@ -75,6 +75,11 @@ pub enum PolicyEntry {
         deciding_gate: Option<Gate>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<String>,
+        /// The observation line recorded when this decision was made, so a
+        /// twin suppression can be pinned to the occurrence it dismissed.
+        /// Legacy entries predate this field and default to `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_line: Option<usize>,
     },
     Suppression {
         rule_id: String,
@@ -927,6 +932,7 @@ fn validate_closed_schema(raw: &serde_json::Value) -> Result<(), InvalidPolicy> 
                         "gates",
                         "decidingGate",
                         "expiresAt",
+                        "anchorLine",
                     ],
                 )?;
                 for required in [
@@ -1026,7 +1032,9 @@ fn validate_entry(entry: &PolicyEntry, mode: ValidationMode<'_>) -> Result<(), I
             gates,
             deciding_gate,
             expires_at,
+            anchor_line,
         } => {
+            let _ = anchor_line;
             if *fingerprint_version != FINGERPRINT_VERSION || !valid_fingerprint(fingerprint) {
                 return Err(InvalidPolicy);
             }
@@ -1243,6 +1251,7 @@ fn entry_from_update(finding: &Finding, request: &ReviewRequest) -> PolicyEntry 
         gates: request.gates.clone(),
         deciding_gate: request.deciding_gate,
         expires_at: request.expires_at.clone(),
+        anchor_line: Some(finding.line),
     }
 }
 
@@ -1711,7 +1720,10 @@ fn has_drive_prefix(value: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn is_expired(value: Option<&str>, now: &DateTime<Utc>) -> bool {
+/// Whether a review's expiry has passed. An expiry that does not parse
+/// counts as passed. Shared with the review anchors, which must agree with
+/// `apply_policy` on which reviews are active.
+pub(super) fn is_expired(value: Option<&str>, now: &DateTime<Utc>) -> bool {
     value.is_some_and(|value| {
         DateTime::parse_from_rfc3339(value)
             .map(|value| value.with_timezone(&Utc) <= *now)
@@ -1752,6 +1764,7 @@ fn candidate_review(
         policy_hash: policy_hash.map(str::to_owned),
         updated_at: timestamp(now),
         superseded_at: None,
+        anchor_line: None,
     }
 }
 
@@ -1763,44 +1776,56 @@ fn review_from_entry(
     policy_hash: Option<&str>,
     now: &DateTime<Utc>,
 ) -> ReviewRecord {
-    let (state, reason, evidence, entry_point, data_flow, gates, deciding_gate, expires_at) =
-        match entry {
-            PolicyEntry::Finding {
-                state,
-                reason,
-                evidence,
-                entry_point,
-                data_flow,
-                gates,
-                deciding_gate,
-                expires_at,
-                ..
-            } => (
-                *state,
-                reason.clone(),
-                evidence.clone(),
-                entry_point.clone(),
-                data_flow.clone(),
-                gates.clone(),
-                *deciding_gate,
-                expires_at.clone(),
-            ),
-            PolicyEntry::Suppression {
-                state,
-                reason,
-                expires_at,
-                ..
-            } => (
-                *state,
-                reason.clone(),
-                None,
-                None,
-                None,
-                Vec::new(),
-                None,
-                expires_at.clone(),
-            ),
-        };
+    let (
+        state,
+        reason,
+        evidence,
+        entry_point,
+        data_flow,
+        gates,
+        deciding_gate,
+        expires_at,
+        anchor_line,
+    ) = match entry {
+        PolicyEntry::Finding {
+            state,
+            reason,
+            evidence,
+            entry_point,
+            data_flow,
+            gates,
+            deciding_gate,
+            expires_at,
+            anchor_line,
+            ..
+        } => (
+            *state,
+            reason.clone(),
+            evidence.clone(),
+            entry_point.clone(),
+            data_flow.clone(),
+            gates.clone(),
+            *deciding_gate,
+            expires_at.clone(),
+            *anchor_line,
+        ),
+        PolicyEntry::Suppression {
+            state,
+            reason,
+            expires_at,
+            ..
+        } => (
+            *state,
+            reason.clone(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            expires_at.clone(),
+            None,
+        ),
+    };
     ReviewRecord {
         id: derived_review_id(project_id, policy_hash, fingerprint_version, fingerprint),
         project_id: project_id.to_owned(),
@@ -1818,6 +1843,7 @@ fn review_from_entry(
         policy_hash: policy_hash.map(str::to_owned),
         updated_at: timestamp(now),
         superseded_at: None,
+        anchor_line,
     }
 }
 

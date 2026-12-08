@@ -33,7 +33,7 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> String {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    String::from_utf8_lossy(&result.stdout).trim().to_owned()
 }
 fn repository() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
@@ -48,6 +48,18 @@ fn repository() -> tempfile::TempDir {
     git(temp.path(), &["add", "."]);
     git(temp.path(), &["commit", "-m", "initial"]);
     temp
+}
+
+#[test]
+fn the_helper_returns_stdout_that_is_not_utf8() {
+    // A commit summary names a non-UTF-8 file raw, so bytes no `String` holds
+    // reach this helper. Panicking there would fail the scan under test
+    // instead of testing it; a blob is written out just as raw.
+    let temp = repository();
+    fs::write(temp.path().join("blob"), b"summary \xff\n").unwrap();
+    let oid = git(temp.path(), &["hash-object", "-w", "blob"]);
+    let blob = git(temp.path(), &["cat-file", "blob", &oid]);
+    assert!(blob.starts_with("summary \u{FFFD}"), "{blob:?}");
 }
 
 #[test]

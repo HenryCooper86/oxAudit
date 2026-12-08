@@ -595,7 +595,15 @@ async function main() {
   const proxy = createServer((request, response) => { refused.push(request.url); response.writeHead(502); response.end("refused by parity check\n"); });
   proxy.on("connect", (request, socket) => { refused.push(request.url); socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); });
   const dump = advisoryDump();
-  const dumpServer = createServer((request, response) => { response.writeHead(200, { "content-type": "application/zip", "content-length": dump.length }); response.end(dump); });
+  const dumpPaths = [];
+  // OSV publishes `<ecosystem>/all.zip` and answers any other path with 404;
+  // the mirror here refuses the same way instead of serving every request.
+  const isDumpPath = (url) => /^\/[^/]+\/all\.zip$/.test(url);
+  const dumpServer = createServer((request, response) => {
+    dumpPaths.push(request.url);
+    if (!isDumpPath(request.url)) { response.writeHead(404); response.end(); return; }
+    response.writeHead(200, { "content-type": "application/zip", "content-length": dump.length }); response.end(dump);
+  });
   const listen = (server) => new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   await Promise.all([listen(proxy), listen(dumpServer)]);
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
@@ -696,8 +704,18 @@ async function main() {
     }
     console.log("\nNot covered:");
     for (const [what, why] of NOT_COVERED) console.log(`  - ${what}: ${why}`);
+    // A `--only` selection that skips the advisory update asks nothing of the
+    // dump server, so there is no request to judge.
+    const askedForDump = outcomes.on.some((record) => !record.skipped && record.args.includes("--source"));
+    if (!askedForDump) console.log("  - advisory-db update dump URL: no selected step asked the dump server");
+    if (!options.only && !askedForDump) throw new Error("the scenario no longer runs advisory-db update; its dump URL would go unchecked");
     if (refused.length) console.log(`\n(${refused.length} outbound request(s) were refused by the harness proxy.)`);
 
+    // A wrong dump URL fails the same way on every build, so the outputs
+    // would still compare equal: the URL itself is what is checked here.
+    if (askedForDump && (dumpPaths.length === 0 || dumpPaths.some((url) => !isDumpPath(url)))) {
+      failures.push({ label: "advisory-db update", name: "dump URL", diff: `requested ${JSON.stringify(dumpPaths)}` });
+    }
     if (failures.length) {
       console.log(`\nFAIL: ${failures.length} command(s) differ between the preserve_order build and the sorted build.\n`);
       for (const failure of failures) console.log(`### ${failure.label}: first difference in ${failure.name}\n${failure.diff}\n`);

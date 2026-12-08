@@ -1,6 +1,33 @@
 use oxaudit_application::ObservationRecord;
 use oxaudit_domain::{Artifact, Component, Evidence, Run};
 
+/// Deterministic sort key for one observation's report result: its primary
+/// source location, then its rule. Observations are stored in scan order,
+/// which parallel scanning does not guarantee, so ordering results by this
+/// key keeps report bytes stable across runs and builds.
+fn observation_order_key(record: &ObservationRecord) -> (String, u32, u32, String) {
+    let location = record
+        .evidence
+        .iter()
+        .find_map(|evidence| match &evidence.evidence {
+            Evidence::FileLocation(location) => Some(location),
+            Evidence::RedactedSecret(secret) => Some(&secret.location),
+            _ => None,
+        });
+    (
+        location
+            .map(|location| location.normalized_path.clone())
+            .unwrap_or_default(),
+        location
+            .and_then(|location| location.start_line)
+            .unwrap_or(1),
+        location
+            .and_then(|location| location.start_column)
+            .unwrap_or(1),
+        record.observation.rule_id.clone().unwrap_or_default(),
+    )
+}
+
 pub mod compliance;
 mod dependencies;
 pub mod import;
@@ -179,21 +206,29 @@ pub fn generate(data: &ReportData, format: ReportFormat) -> Result<GeneratedRepo
                 .iter()
                 .map(|finding| (finding.id.as_str(), finding))
                 .collect::<std::collections::BTreeMap<_, _>>();
-            let applicable = data.observations.iter().filter(|record| {
-                matches!(
-                    record.observation.kind,
-                    oxaudit_domain::ObservationKind::SourceWeakness
-                        | oxaudit_domain::ObservationKind::SecretCandidate
-                        | oxaudit_domain::ObservationKind::PolicyConcern
-                        | oxaudit_domain::ObservationKind::SemanticDataFlow
-                        | oxaudit_domain::ObservationKind::SignatureMatch
-                        | oxaudit_domain::ObservationKind::TemplateMatch
-                )
+            let mut applicable: Vec<&ObservationRecord> = data
+                .observations
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        record.observation.kind,
+                        oxaudit_domain::ObservationKind::SourceWeakness
+                            | oxaudit_domain::ObservationKind::SecretCandidate
+                            | oxaudit_domain::ObservationKind::PolicyConcern
+                            | oxaudit_domain::ObservationKind::SemanticDataFlow
+                            | oxaudit_domain::ObservationKind::SignatureMatch
+                            | oxaudit_domain::ObservationKind::TemplateMatch
+                    )
+                })
+                .collect();
+            applicable.sort_by(|left, right| {
+                observation_order_key(left).cmp(&observation_order_key(right))
             });
             let signatures = SignatureIndex::new(data);
             let templates = TemplateIndex::new(data);
             let mut results =
                 applicable
+                    .into_iter()
                     .map(|record| {
                         let location = record.evidence.iter().find_map(|evidence| match &evidence
                             .evidence
@@ -2229,6 +2264,7 @@ mod sarif_metadata_tests {
             policy_hash: Some("policy-hash".into()),
             updated_at: "2026-08-31T00:00:00Z".into(),
             superseded_at: None,
+            anchor_line: None,
         };
 
         let suppression = sarif_suppression(Some(&review)).expect("dismissal is represented");

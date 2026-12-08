@@ -158,6 +158,131 @@ async fn source_summary_counts_only_files_with_detector_coverage() {
     assert_eq!(run.summary.files_scanned, 1);
     assert_eq!(run.summary.files_skipped, 1);
     assert_eq!(run.summary.total_findings, 0);
+    // A binary file is a normal skip, not a "not evaluated" gap: the run stays
+    // completed and gains no size-cap warning.
+    assert_eq!(run.status, RunStatus::Completed);
+    assert!(!run
+        .summary
+        .coverage_warnings
+        .iter()
+        .any(|warning| warning.contains("size cap")));
+}
+
+#[tokio::test]
+async fn an_oversized_file_is_skipped_and_marks_the_run_incomplete() {
+    let directory = tempfile::tempdir().unwrap();
+    // Over the 1 KB cap but valid text: skipped by size, not by binary check.
+    std::fs::write(directory.path().join("big.js"), "a".repeat(2048)).unwrap();
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                max_file_size_kb: 1,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.summary.files_scanned, 0);
+    assert_eq!(run.summary.files_skipped, 1);
+    assert_eq!(run.summary.total_findings, 0);
+    assert_eq!(run.status, RunStatus::Incomplete);
+    assert!(
+        run.summary
+            .coverage_warnings
+            .iter()
+            .any(|warning| warning.contains("1 KB") && warning.contains("big.js")),
+        "{:?}",
+        run.summary.coverage_warnings
+    );
+    // The stored run keeps the incomplete verdict, not a clean one.
+    assert_eq!(
+        service.load_run(&run.run_id).unwrap().status,
+        RunStatus::Incomplete
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_binary_file_is_the_ordinary_skip_not_unevaluated() {
+    let directory = tempfile::tempdir().unwrap();
+    // Over the 1 KB cap and binary by its first bytes. No cap would have read
+    // it, so it is nothing the scan left out: a font or an image in a
+    // repository must not make every scan of it incomplete.
+    let mut font = vec![0u8; 4096];
+    font.extend(std::iter::repeat_n(b'\0', 2048));
+    std::fs::write(directory.path().join("font.ttf"), font).unwrap();
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                max_file_size_kb: 1,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.summary.files_scanned, 0);
+    assert!(
+        run.summary.coverage_warnings.is_empty(),
+        "{:?}",
+        run.summary.coverage_warnings
+    );
+    assert_eq!(run.status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn oversized_warning_sorts_and_bounds_the_named_files() {
+    let directory = tempfile::tempdir().unwrap();
+    for index in (0..12).rev() {
+        std::fs::write(
+            directory.path().join(format!("big-{index:02}.js")),
+            "a".repeat(2048),
+        )
+        .unwrap();
+    }
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                max_file_size_kb: 1,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    let warning = run
+        .summary
+        .coverage_warnings
+        .iter()
+        .find(|warning| warning.contains("size cap"))
+        .unwrap();
+    let first = warning.find("big-00.js").unwrap();
+    let last = warning.find("big-09.js").unwrap();
+    assert!(first < last, "{warning}");
+    assert!(warning.contains("and 2 more"), "{warning}");
+    assert!(!warning.contains("big-10.js"), "{warning}");
+    assert!(!warning.contains("big-11.js"), "{warning}");
 }
 
 #[tokio::test]
@@ -165,10 +290,12 @@ async fn a_panicking_scanner_leaves_its_file_counted_and_warned() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("app.js"), "const value = 1;\n").unwrap();
     std::fs::write(directory.path().join("crafted.js"), "const other = 2;\n").unwrap();
+    std::fs::write(directory.path().join("aaa.js"), "const first = 3;\n").unwrap();
     let service = FindingsService::new(
         crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
     );
     service.panic_scanner_for_test("crafted.js");
+    service.panic_scanner_for_test("aaa.js");
     let run = service
         .scan(
             ScanOptions {
@@ -182,17 +309,16 @@ async fn a_panicking_scanner_leaves_its_file_counted_and_warned() {
         )
         .await
         .unwrap();
-    // Neither scanned nor forgotten: the file is one of the skipped, and the
-    // receipt names it.
+    // Neither scanned nor forgotten: the files are among the skipped, and the
+    // receipt names them in an order independent of Rayon completion order.
     assert_eq!(run.summary.files_scanned, 1);
-    assert_eq!(run.summary.files_skipped, 1);
-    assert!(
-        run.summary
-            .coverage_warnings
-            .iter()
-            .any(|warning| warning.contains("crafted.js: scanner panicked")),
-        "{:?}",
-        run.summary.coverage_warnings
+    assert_eq!(run.summary.files_skipped, 2);
+    assert_eq!(
+        run.summary.coverage_warnings,
+        [
+            "aaa.js: scanner panicked; file skipped",
+            "crafted.js: scanner panicked; file skipped",
+        ]
     );
     let identity = oxaudit_domain::RunId::parse(run.run_id).unwrap();
     let canonical = service
@@ -200,10 +326,54 @@ async fn a_panicking_scanner_leaves_its_file_counted_and_warned() {
         .canonical_load_run(&identity)
         .unwrap()
         .unwrap();
-    assert!(canonical
+    let panic_messages = canonical
         .warnings
         .iter()
-        .any(|warning| warning.code == "source_file_panic"));
+        .filter(|warning| warning.code == "source_file_panic")
+        .map(|warning| warning.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        panic_messages,
+        [
+            "aaa.js: scanner panicked; file skipped",
+            "crafted.js: scanner panicked; file skipped",
+        ]
+    );
+}
+
+#[cfg(not(feature = "grammar-go"))]
+#[tokio::test]
+async fn reduced_grammar_scans_repeat_the_same_sorted_coverage_warnings() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["z.go", "a.go", "m.go"] {
+        std::fs::write(directory.path().join(name), "package main\n").unwrap();
+    }
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let expected = ["a.go", "m.go", "z.go"].map(|path| {
+        format!(
+            "{path}: language \"go\" is not parsed by this build (enable the `grammar-go` \
+             feature); findings stand on text alone and their dataflow analysis is unknown"
+        )
+    });
+    for _ in 0..6 {
+        let run = service
+            .scan(
+                ScanOptions {
+                    path: directory.path().to_string_lossy().into_owned(),
+                    scan_secrets: false,
+                    ..ScanOptions::default()
+                },
+                &cached_cve_state(),
+                &AtomicBool::new(false),
+                &RecordingEvents::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Incomplete);
+        assert_eq!(run.summary.coverage_warnings, expected);
+    }
 }
 
 #[tokio::test]

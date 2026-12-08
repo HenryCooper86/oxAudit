@@ -47,7 +47,7 @@ pub trait DumpFetcher: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
 }
 
-/// Downloads `<base>/<ecosystem>/all.zip` over the shared HTTP client.
+/// Downloads the dump OSV publishes for an ecosystem, `<base>/<ecosystem>/all.zip`.
 pub struct HttpDumpFetcher {
     http: reqwest::Client,
     base: String,
@@ -70,10 +70,16 @@ impl HttpDumpFetcher {
     }
 
     fn url_for(&self, ecosystem: &str) -> String {
-        let encoded =
-            percent_encoding::utf8_percent_encode(ecosystem, percent_encoding::NON_ALPHANUMERIC);
-        format!("{}/{}", self.base, encoded)
+        dump_url(&self.base, ecosystem)
     }
+}
+
+/// `<base>/<ecosystem>/all.zip`, the one form the published bucket serves: a
+/// request for the bare ecosystem path is a 404.
+fn dump_url(base: &str, ecosystem: &str) -> String {
+    let encoded =
+        percent_encoding::utf8_percent_encode(ecosystem, percent_encoding::NON_ALPHANUMERIC);
+    format!("{base}/{encoded}/all.zip")
 }
 
 impl DumpFetcher for HttpDumpFetcher {
@@ -358,6 +364,24 @@ mod tests {
             |_| {},
         )
         .await
+    }
+
+    #[test]
+    fn the_dump_url_is_the_published_all_zip() {
+        // The published bucket serves `<ecosystem>/all.zip` and answers the
+        // bare ecosystem path with 404, so any other spelling can never
+        // complete a default update.
+        assert_eq!(
+            dump_url(OSV_DUMP_BASE, "npm"),
+            "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip"
+        );
+        assert_eq!(
+            dump_url("https://mirror.example.invalid/dumps", "crates.io"),
+            "https://mirror.example.invalid/dumps/crates%2Eio/all.zip"
+        );
+        for ecosystem in DEFAULT_ECOSYSTEMS {
+            assert!(dump_url(OSV_DUMP_BASE, ecosystem).ends_with("/all.zip"));
+        }
     }
 
     #[test]

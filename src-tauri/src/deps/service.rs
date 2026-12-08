@@ -701,6 +701,18 @@ pub async fn scan(request: ScanRequest<'_>) -> Result<DependencyScanResult, Stri
                 .map_err(|error| error.to_string())?;
             (results, Some(snapshot_id))
         };
+        if query_keys.is_empty() && packages_found > 0 {
+            // Packages were inventoried but none is a registry release, so no
+            // advisory source was asked about them: the absence of
+            // vulnerabilities below is not a result, and must say so rather
+            // than inherit the clean "complete" verdict of a real query.
+            inventory_notes.insert(format!(
+                "{} package(s) were inventoried but none is a registry release; \
+                 no advisory source was asked about them, so the absence of \
+                 vulnerabilities is not a result",
+                packages_found
+            ));
+        }
         let osv_snapshot_id = osv_snapshot_id
             .map(oxaudit_domain::ProviderSnapshotId::parse)
             .transpose()
@@ -835,6 +847,11 @@ pub async fn scan(request: ScanRequest<'_>) -> Result<DependencyScanResult, Stri
             lockfiles_found: lockfile_infos.iter().map(|l| l.path.clone()).collect(),
             packages_found,
             packages_queried,
+            // Every queryable package received a result. A zero-queryable
+            // inventory (workspace members, git or path dependencies) is
+            // complete by definition; its honesty lives in `inventory_notes`
+            // above, never in a fabricated "unknown" that would break
+            // baselines and mark a valid project incomplete.
             advisory_coverage: crate::models::AdvisoryCoverage::Complete,
             advisory_notes,
             vulnerabilities_found: vulnerabilities.len(),

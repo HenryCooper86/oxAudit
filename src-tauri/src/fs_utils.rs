@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::WalkBuilder;
@@ -274,6 +276,157 @@ impl ResolvedEntries {
     }
 }
 
+const MAX_TRACKED_LIST_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read the index without letting a partial or malformed listing change the
+/// collection policy. Index inspection is best-effort for an ordinary walk.
+fn ignored_tracked_index_listing(repository_root: &Path) -> Option<Vec<u8>> {
+    let mut command = crate::git_context::hardened_git_command(repository_root);
+    command
+        .args([
+            "ls-files",
+            "--stage",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut limited = stdout.take(MAX_TRACKED_LIST_BYTES + 1);
+        limited.read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_TRACKED_LIST_BYTES {
+            // Keep draining after the retained prefix fills: stopping early
+            // would leave Git blocked on a full pipe while we wait for it.
+            let mut remainder = limited.into_inner();
+            std::io::copy(&mut remainder, &mut std::io::sink())?;
+        }
+        Ok::<Vec<u8>, std::io::Error>(bytes)
+    });
+    let status = child.wait().ok()?;
+    let bytes = reader.join().ok()?.ok()?;
+    if !status.success()
+        || bytes.len() as u64 > MAX_TRACKED_LIST_BYTES
+        || (!bytes.is_empty() && bytes.last() != Some(&0))
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// The ignore crate does not consult Git's index. Make tracked files explicit
+/// walk roots so an ignore rule cannot prune them or one of their parents.
+/// Explicit oxAudit directory exclusions still win, and an unavailable index
+/// leaves the ordinary ignore-only walk unchanged.
+fn tracked_source_file_roots(
+    project_root: &Path,
+    collection_root: &Path,
+    include_git: bool,
+    follow_symlinks: bool,
+    ignored: &[String],
+) -> Option<Vec<PathBuf>> {
+    let repository_root = crate::git_context::repo_root(project_root).ok()?;
+    let project_prefix = project_root.strip_prefix(&repository_root).ok()?;
+    let listing = ignored_tracked_index_listing(&repository_root)?;
+    let mut roots = BTreeSet::new();
+    for repository_relative in tracked_listing_paths(&listing) {
+        let Ok(project_relative) = repository_relative.strip_prefix(project_prefix) else {
+            continue;
+        };
+        // A record that names the project root itself is no file inside it.
+        if project_relative.as_os_str().is_empty() {
+            continue;
+        }
+        let lexical_path = project_root.join(project_relative);
+        if !lexical_path.starts_with(collection_root)
+            || (!include_git && has_git_component(project_relative))
+        {
+            continue;
+        }
+        let mut parent = project_relative.parent();
+        let mut explicitly_ignored = false;
+        while let Some(directory) = parent {
+            if directory.as_os_str().is_empty() {
+                break;
+            }
+            let name = directory
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default();
+            if ALWAYS_IGNORED.contains(&name.as_ref())
+                || ignored.iter().any(|ignored| ignored == &name)
+            {
+                explicitly_ignored = true;
+                break;
+            }
+            parent = directory.parent();
+        }
+        let Ok(metadata) = lexical_path.symlink_metadata() else {
+            continue;
+        };
+        if !explicitly_ignored && (follow_symlinks || !metadata.file_type().is_symlink()) {
+            roots.insert(lexical_path);
+        }
+    }
+    Some(roots.into_iter().collect())
+}
+
+/// Paths of the file and symlink entries in a `git ls-files --stage -z`
+/// listing, relative to the repository root.
+///
+/// Each record stands on its own: one that is malformed or does not name a
+/// plain path inside the repository is skipped, because refusing the listing
+/// would hand every other tracked file back to the ignore rule it escapes.
+fn tracked_listing_paths(listing: &[u8]) -> Vec<PathBuf> {
+    listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .filter_map(tracked_listing_record_path)
+        .collect()
+}
+
+/// One record is `<mode> <object> <stage>\t<path>`.
+fn tracked_listing_record_path(record: &[u8]) -> Option<PathBuf> {
+    let tab = record.iter().position(|byte| *byte == b'\t')?;
+    let header = std::str::from_utf8(&record[..tab]).ok()?;
+    let path = &record[tab + 1..];
+    let fields: Vec<_> = header.split(' ').collect();
+    if fields.len() != 3 || fields[2].parse::<u8>().is_err() {
+        return None;
+    }
+    // Gitlinks name directories, not source files. Symlinks remain walk
+    // entries so the existing follow/containment policy decides them.
+    if !matches!(fields[0], "100644" | "100755" | "120000") {
+        return None;
+    }
+    // Git prints the path unquoted, so the bytes are kept as printed: a Unix
+    // file system addresses names by bytes, and a name that is not UTF-8
+    // still reaches the file the ordinary walk reports. Elsewhere Git prints
+    // UTF-8.
+    #[cfg(unix)]
+    let repository_relative = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(path))
+    };
+    #[cfg(not(unix))]
+    let repository_relative = PathBuf::from(std::str::from_utf8(path).ok()?);
+    if path.is_empty()
+        || repository_relative.is_absolute()
+        || repository_relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(repository_relative)
+}
+
 /// Collect source files while enforcing a hard inventory budget and optional
 /// cancellation signal. Any interruption discards the partial inventory.
 pub fn collect_source_files_bounded(
@@ -298,6 +451,14 @@ pub fn collect_source_files_bounded(
     };
 
     let ignored = options.extra_ignored.to_vec();
+    let tracked_roots = tracked_source_file_roots(
+        &project_root,
+        &lexical_collection_root,
+        options.include_git,
+        options.follow_symlinks,
+        &ignored,
+    )
+    .unwrap_or_default();
     let filter_project_root = project_root.clone();
     let filter_collection_root = lexical_collection_root.clone();
     let filter_canonical_collection_root = canonical_collection_root.clone();
@@ -344,6 +505,9 @@ pub fn collect_source_files_bounded(
             }
             allowed
         });
+    for path in &tracked_roots {
+        policy_builder.add(path);
+    }
 
     let mut allowed_files = BTreeSet::new();
     let mut allowed_bytes = 0_u64;
@@ -422,6 +586,9 @@ pub fn collect_source_files_bounded(
             }
             allowed
         });
+    for path in &tracked_roots {
+        selection_builder.add(path);
+    }
 
     let mut files = BTreeMap::new();
     let mut skipped = 0usize;
@@ -792,6 +959,37 @@ pub fn read_text_file(path: &Path, max_bytes: u64) -> Option<String> {
     read_text_bounded(std::fs::File::open(path).ok()?, max_bytes)
 }
 
+/// Whether a file is over the size cap and text: the one case a scan leaves
+/// unevaluated. Binary content is never read at any size, so a large binary
+/// is the ordinary binary skip, not input that was missed. Decided from the
+/// same first bytes by the same rule as [`read_text_file`].
+pub fn is_oversized_text(path: &Path, max_bytes: u64) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .map(|metadata| metadata.len() > max_bytes)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let mut probe = [0u8; 8192];
+    let read = (&mut file).take(8192).read(&mut probe).unwrap_or(0);
+    !is_binary(&probe[..read])
+}
+
+/// Whether a blob's leading bytes can be text: valid UTF-8 up to a character
+/// the cut may have truncated. The history and staged readers take a whole
+/// blob as text by this rule, so a blob this refuses would have been skipped
+/// as binary at any size.
+pub fn is_text_head(probe: &[u8]) -> bool {
+    std::str::from_utf8(probe)
+        .map(|_| true)
+        .unwrap_or_else(|error| error.error_len().is_none())
+}
+
 fn read_text_bounded(reader: impl std::io::Read, max_bytes: u64) -> Option<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -874,8 +1072,8 @@ mod tests {
     }
     use super::{
         collect_files, collect_source_files, collect_source_files_bounded, detect_language,
-        discover_lockfiles, discover_lockfiles_bounded, read_text_file, CollectFilesOptions,
-        CollectionBudget, CollectionError,
+        discover_lockfiles, discover_lockfiles_bounded, read_text_file, tracked_listing_paths,
+        CollectFilesOptions, CollectionBudget, CollectionError,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -888,6 +1086,44 @@ mod tests {
         fs::write(root.path().join(".gitignore"), "ignored.rs\n").unwrap();
         fs::write(root.path().join("ignored.rs"), "ignored\n").unwrap();
         fs::write(root.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        root
+    }
+
+    fn repository_with_tracked_file(
+        relative: &str,
+        contents: &str,
+        gitignore: &str,
+    ) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        fs::write(root.path().join(".gitignore"), gitignore).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["add", "--force", "--", relative],
+            vec![
+                "-c",
+                "user.name=oxAudit tests",
+                "-c",
+                "user.email=tests@oxaudit.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         root
     }
 
@@ -1084,6 +1320,320 @@ mod tests {
                 !relative_files(root.path(), include_git).contains(&PathBuf::from("ignored.rs")),
                 "Include .git must not invert ordinary .gitignore behavior"
             );
+        }
+    }
+
+    #[test]
+    fn tracked_and_ignored_file_is_collected() {
+        let root = repository_with_tracked_file(
+            "config/production.json",
+            "{\"awsAccessKey\":\"secret\"}\n",
+            "config/production.json\n",
+        );
+
+        let files = relative_files(root.path(), false);
+
+        assert!(
+            files.contains(&PathBuf::from("config/production.json")),
+            "Git never ignores a tracked file: {files:?}",
+        );
+    }
+
+    #[test]
+    fn malformed_or_unsafe_listing_records_do_not_hide_the_tracked_files_beside_them() {
+        let mut listing =
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\tfirst.json\0".to_vec();
+        for bad_record in [
+            // A path that leaves the repository, or names nothing.
+            &b"100644 0123456789abcdef0123456789abcdef01234567 0\t../outside.json\0"[..],
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\t/absolute.json\0",
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\tconfig/../../escape.json\0",
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\t\0",
+            // A header that is not `<mode> <object> <stage>`.
+            b"100644 0123456789abcdef0123456789abcdef01234567\0",
+            b"100644 0123456789abcdef0123456789abcdef01234567 staged\tsrc/main.rs\0",
+            // A gitlink names a directory, not a source file.
+            b"160000 0123456789abcdef0123456789abcdef01234567 0\tvendor/tool\0",
+        ] {
+            listing.extend_from_slice(bad_record);
+        }
+        listing
+            .extend_from_slice(b"100644 0123456789abcdef0123456789abcdef01234567 0\tlast.json\0");
+
+        assert_eq!(
+            tracked_listing_paths(&listing),
+            [PathBuf::from("first.json"), PathBuf::from("last.json")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_name_that_is_not_utf8_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let listing = b"100644 0123456789abcdef0123456789abcdef01234567 0\tconfig/keys-\xff.env\0";
+
+        assert_eq!(
+            tracked_listing_paths(listing),
+            [PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"config/keys-\xff.env"
+            ))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_file_with_a_non_utf8_name_does_not_hide_the_tracked_files_beside_it() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let odd_name = OsStr::from_bytes(b"config/keys-\xff.env");
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::write(root.path().join(".gitignore"), "config/\n").unwrap();
+        fs::write(
+            root.path().join("config/production.json"),
+            "{\"awsAccessKey\":\"secret\"}\n",
+        )
+        .unwrap();
+        if let Err(error) = fs::write(root.path().join(odd_name), "key=secret\n") {
+            // Filesystems such as APFS reject names that are not valid UTF-8
+            // (EILSEQ), so the fixture this test pins cannot exist there; the
+            // Linux CI still exercises it for real.
+            if error.raw_os_error() == Some(92) {
+                return;
+            }
+            panic!("could not create the invalid-utf-8 fixture: {error}");
+        }
+        for args in [
+            vec![OsStr::new("init"), OsStr::new("--quiet")],
+            vec![
+                OsStr::new("add"),
+                OsStr::new("--force"),
+                OsStr::new("--"),
+                odd_name,
+                OsStr::new("config/production.json"),
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let files = relative_files(root.path(), false);
+
+        assert!(
+            files.contains(&PathBuf::from("config/production.json")),
+            "the tracked file beside the odd name: {files:?}"
+        );
+        assert!(
+            files.contains(&PathBuf::from(odd_name)),
+            "the tracked file with the odd name: {files:?}"
+        );
+    }
+
+    #[test]
+    fn untracked_and_ignored_file_remains_excluded_without_a_skip() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::write(root.path().join(".gitignore"), "config/production.json\n").unwrap();
+        fs::write(root.path().join("config/production.json"), "local\n").unwrap();
+
+        let (files, skipped, _) = collect_files(
+            root.path(),
+            CollectFilesOptions {
+                project_root: root.path(),
+                include_git: false,
+                follow_symlinks: false,
+                extra_ignored: &[],
+            },
+        );
+
+        assert!(!files.contains(
+            &root
+                .path()
+                .join("config/production.json")
+                .canonicalize()
+                .unwrap()
+        ));
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn explicit_ignore_still_excludes_a_tracked_file() {
+        let root = repository_with_tracked_file("config/production.json", "secret\n", "config/\n");
+        let ignored = vec!["config".to_owned()];
+
+        let (files, skipped, _) = collect_files(
+            root.path(),
+            CollectFilesOptions {
+                project_root: root.path(),
+                include_git: false,
+                follow_symlinks: false,
+                extra_ignored: &ignored,
+            },
+        );
+
+        assert!(!files.contains(
+            &root
+                .path()
+                .join("config/production.json")
+                .canonicalize()
+                .unwrap()
+        ));
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn non_git_directory_keeps_ignore_only_collection() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        fs::write(root.path().join("ignored.rs"), "ignored\n").unwrap();
+        fs::write(root.path().join("main.rs"), "fn main() {}\n").unwrap();
+
+        let files = relative_files(root.path(), false);
+
+        assert!(!files.contains(&PathBuf::from("ignored.rs")));
+        assert!(files.contains(&PathBuf::from("main.rs")));
+    }
+
+    #[test]
+    fn tracked_file_is_collected_from_a_root_narrower_than_the_repository() {
+        let root = repository_with_tracked_file("config/production.json", "secret\n", "config/\n");
+
+        let collection = collect_source_files(
+            &root.path().join("config"),
+            CollectFilesOptions {
+                project_root: root.path(),
+                include_git: false,
+                follow_symlinks: false,
+                extra_ignored: &[],
+            },
+        );
+
+        assert_eq!(collection.files.len(), 1);
+        assert_eq!(
+            collection.files[0].project_relative_path,
+            PathBuf::from("config/production.json")
+        );
+        assert_eq!(
+            collection.files[0].collection_relative_path,
+            PathBuf::from("production.json")
+        );
+    }
+
+    #[test]
+    fn tracked_and_ignored_files_consume_both_inventory_budgets() {
+        let root = repository_with_tracked_file(
+            "config/production.json",
+            "secret\n",
+            ".gitignore\nconfig/\n",
+        );
+        let options = CollectFilesOptions {
+            project_root: root.path(),
+            include_git: false,
+            follow_symlinks: false,
+            extra_ignored: &[],
+        };
+
+        let file_limited = collect_source_files_bounded(
+            root.path(),
+            options,
+            CollectionBudget {
+                max_files: 0,
+                max_bytes: 1024,
+            },
+            None,
+        );
+        let byte_limited = collect_source_files_bounded(
+            root.path(),
+            CollectFilesOptions {
+                project_root: root.path(),
+                include_git: false,
+                follow_symlinks: false,
+                extra_ignored: &[],
+            },
+            CollectionBudget {
+                max_files: 10,
+                max_bytes: 3,
+            },
+            None,
+        );
+
+        assert_eq!(
+            file_limited,
+            Err(CollectionError::FileLimitExceeded { limit: 0 })
+        );
+        assert_eq!(
+            byte_limited,
+            Err(CollectionError::ByteLimitExceeded { limit: 3 })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_ignored_symlinks_keep_follow_and_containment_policy() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("shared")).unwrap();
+        fs::write(root.path().join("shared/value.rs"), "inside\n").unwrap();
+        fs::write(outside.path().join("outside.rs"), "outside\n").unwrap();
+        symlink(
+            root.path().join("shared/value.rs"),
+            root.path().join("alias"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("outside.rs"),
+            root.path().join("external"),
+        )
+        .unwrap();
+        fs::write(root.path().join(".gitignore"), "alias\nexternal\n").unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &["add", "--force", "--", "alias", "external"][..],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        }
+
+        for follow_symlinks in [false, true] {
+            let collection = collect_source_files(
+                root.path(),
+                CollectFilesOptions {
+                    project_root: root.path(),
+                    include_git: false,
+                    follow_symlinks,
+                    extra_ignored: &[],
+                },
+            );
+            assert!(collection.files.iter().all(|file| {
+                file.canonical_path
+                    .starts_with(root.path().canonicalize().unwrap())
+            }));
+            assert!(collection.files.iter().all(|file| {
+                file.project_relative_path != Path::new("alias")
+                    && file.project_relative_path != Path::new("external")
+            }));
         }
     }
 

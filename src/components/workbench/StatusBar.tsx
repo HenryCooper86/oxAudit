@@ -10,6 +10,7 @@ const STATUS_MARKER = {
   neutral: "bg-text-muted opacity-60",
   running: "bg-accent animate-status-pulse",
   success: "bg-success",
+  warning: "bg-warning",
   error: "bg-error",
 } as const;
 
