@@ -181,3 +181,22 @@ test("Select stays a native select, hides the system arrow and sizes through its
   await user.selectOptions(field, "b");
   expect(field).toHaveValue("b");
 });
+
+test("monospace fields keep typed text literal; prose fields keep the platform's help", () => {
+  render(
+    <>
+      <Input aria-label="Path" className="font-mono" />
+      <Input aria-label="Name" />
+      <Input aria-label="Opted in" className="font-mono" spellCheck />
+    </>,
+  );
+  const path = screen.getByRole("textbox", { name: "Path" });
+  expect(path).toHaveAttribute("spellcheck", "false");
+  expect(path).toHaveAttribute("autocorrect", "off");
+  expect(path).toHaveAttribute("autocapitalize", "off");
+  const name = screen.getByRole("textbox", { name: "Name" });
+  expect(name).not.toHaveAttribute("spellcheck");
+  expect(name).not.toHaveAttribute("autocorrect");
+  // An explicit prop still wins over the monospace default.
+  expect(screen.getByRole("textbox", { name: "Opted in" })).toHaveAttribute("spellcheck", "true");
+});
