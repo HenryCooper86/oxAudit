@@ -3795,7 +3795,7 @@ fn stored_coverage_from_connection(
     connection: &Connection,
     run_id: &str,
 ) -> Result<CoverageManifest, CommandError> {
-    let stored: Option<String> = connection
+    let stored: Option<Option<String>> = connection
         .query_row(
             "SELECT coverage_json FROM scan_runs WHERE id = ?1",
             [run_id],
@@ -3803,7 +3803,9 @@ fn stored_coverage_from_connection(
         )
         .optional()
         .map_err(persistence_error)?;
+    // A row with a NULL column is a legacy run that recorded no coverage.
     Ok(stored
+        .flatten()
         .as_deref()
         .map(from_json)
         .transpose()

@@ -871,6 +871,22 @@ fn a_retry_of_a_different_completion_is_refused_and_leaves_the_stored_one() {
 }
 
 #[test]
+fn stored_coverage_treats_a_null_column_as_the_default() {
+    let connection = rusqlite::Connection::open_in_memory().expect("open");
+    connection
+        .execute_batch("CREATE TABLE scan_runs (id TEXT PRIMARY KEY, coverage_json TEXT);")
+        .expect("create");
+    connection
+        .execute(
+            "INSERT INTO scan_runs (id, coverage_json) VALUES (?1, NULL)",
+            ["legacy"],
+        )
+        .expect("insert");
+    let coverage = stored_coverage_from_connection(&connection, "legacy").expect("read coverage");
+    assert_eq!(coverage, CoverageManifest::default());
+}
+
+#[test]
 fn failed_completion_rolls_back_observations_and_leaves_run_running() {
     let repository = FindingsRepository::open_in_memory().expect("open repository");
     prepare_run(&repository, "run-rollback");

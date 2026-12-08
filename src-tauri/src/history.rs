@@ -908,9 +908,10 @@ fn read_tree_names(
         }
     }
     let succeeded = status?.is_some_and(|status| status.success());
-    // A listing stopped at the budget ends with Git's write failing; only
-    // one read to its end had to succeed. Output over the bound is refused.
-    if (over_limit || truncated.is_none()) && !succeeded {
+    // Reading past the listing bound refuses the whole enumeration, however
+    // Git exited; the budget the caller set is its own choice, so only that
+    // may tolerate Git's later write failing against a full pipe.
+    if over_limit || (truncated.is_none() && !succeeded) {
         return Err(UNAVAILABLE.into());
     }
     Ok(())
