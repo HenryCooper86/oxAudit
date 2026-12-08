@@ -105,10 +105,10 @@ fn save_projection(
         .expect("history response is an object")
         .remove("state");
     payload.as_object_mut().expect("history response is an object").insert("coverage".into(), json!({
-        "scope":"unique reachable blobs; no dangling objects; first enumerated path per blob",
-        "maxBlobBytes":max_blob_bytes, "maxTotalTextBytes":268435456, "maxBlobs":100000,
+        "scope":"unique reachable blobs; no dangling objects; first reportable path per blob",
+        "maxBlobBytes":crate::history::effective_blob_limit(max_blob_bytes), "maxTotalTextBytes":268435456, "maxBlobs":100000,
         "maxFindings":10000, "filteredOversizedBlobCount":outcome.filtered_oversized_blob_count,
-        "notes":"Oversized blobs filtered by Git are counted in blobsSkipped and explained by limitNote. Non-UTF-8 blobs are skipped without implying incomplete coverage."
+        "notes":"Text blobs over maxBlobBytes are counted in blobsSkipped, recorded in filteredOversizedBlobCount and explained by limitNote; oversized binary blobs are the ordinary binary skip. Blobs with a name that is not plain UTF-8 text are counted in blobsSkipped and explained by limitNote. Non-UTF-8 blob content is skipped without implying incomplete coverage."
     }));
     repository
         .canonical_save_projection(identity, "history", 1, &payload)
@@ -134,8 +134,8 @@ pub(crate) async fn scan_history_workflow(
     .await
 }
 
-/// `history` for the desktop and the CLI. `max_blob_bytes` is the largest
-/// blob read; blobs Git omits above it are counted as not evaluated.
+/// `history` for the desktop and the CLI. `max_blob_bytes` is the requested
+/// largest blob read; blobs over the effective limit are not evaluated.
 pub(crate) async fn scan_history_workflow_with_blob_limit(
     repository: &crate::findings::repository::FindingsRepository,
     path: String,
@@ -145,6 +145,8 @@ pub(crate) async fn scan_history_workflow_with_blob_limit(
     events: &dyn ScanEventSink,
 ) -> Result<HistoryScanResponse, String> {
     let started = std::time::Instant::now();
+    // One limit for the engine, its coverage notes and the saved receipt.
+    let max_blob_bytes = crate::history::effective_blob_limit(max_blob_bytes);
     let target = PathBuf::from(path);
     let label = target
         .canonicalize()
@@ -212,7 +214,7 @@ pub(crate) async fn scan_history_workflow_with_blob_limit(
             observations.push(observation);
         }
         managed.as_mut().expect("history run exists").append_observations(observations).map_err(|error| error.to_string())?;
-        managed.as_mut().expect("history run exists").warning("history_scope", "Historical Git object locations do not identify current working-tree content. Oversized filtered blobs and names that are not straightforward UTF-8 text are counted in coverage; dangling objects are not covered.");
+        managed.as_mut().expect("history run exists").warning("history_scope", "Historical Git object locations do not identify current working-tree content. Blobs over the size limit and names that are not plain UTF-8 text are counted in coverage; dangling objects are not covered.");
         if let Some(note) = &outcome.limit_note { managed.as_mut().expect("history run exists").warning("history_coverage", note.clone()); }
         managed.as_mut().expect("history run exists").transition(RunState::Assessing, epoch_millis()).map_err(|error| error.to_string())?;
         managed.as_mut().expect("history run exists").transition(RunState::Persisting, epoch_millis()).map_err(|error| error.to_string())?;

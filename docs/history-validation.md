@@ -38,21 +38,31 @@ The receipt saves before/after HEAD and ref object identities. A ref change
 marks coverage incomplete; failure to inspect final context records unknown
 change state and incomplete coverage. No introduced-commit claim is computed.
 The scan covers unique blobs reachable from refs, excludes dangling objects,
-filters blobs above the size limit (1 MiB unless `history --max-file-size`
-raises it) and skips non-UTF-8 content and names that are not straightforward
-UTF-8 text. Oversized blobs and such names are counted in `blobsSkipped`,
-explained by `limitNote`, and make the run incomplete; the exact oversized
-count is recorded as `filteredOversizedBlobCount`. Non-UTF-8 blobs remain
+and takes each path from a NUL-delimited `git log --raw` listing, so a name is
+carried exactly; a ref made straight onto a tree or a blob is read through
+`ls-tree -z`, so those blobs are covered too. It filters text blobs above the
+size limit (1 MiB unless `history --max-file-size` raises it, 256 MiB at most)
+after probing the first 8 KiB of each to tell whether it is binary; each
+probed object is still read to its end to keep the batch stream aligned, and
+probing stops at 64 MiB, with what is left unprobed counting as text, the
+conservative side. It skips non-UTF-8 content at any size and blobs whose
+names are not plain UTF-8 text. Oversized text blobs and
+such names are counted in `blobsSkipped`, explained by `limitNote`, and make
+the run incomplete; the exact oversized count is recorded as
+`filteredOversizedBlobCount`. Binary blobs, oversized ones included, are
 skipped without implying incomplete coverage.
-Other limits remain 100,000 candidate objects, 256 MiB accepted text, 10,000
-findings, 64 MiB enumeration output and 120 seconds of Git work.
+Other limits remain 100,000 distinct blobs, 256 MiB accepted text, 10,000
+findings, 64 MiB of Git output held in memory at once (the path listing is
+streamed and stops at the blob budget) and 120 seconds of Git work.
 
-The Git producer queue retains at most two whole blobs. Cancellation polls both
-the blob consumer and Git process wait, releases a blocked queue sender, kills
-and reaps Git, and joins pipe-reader/writer threads before the blocking task
-returns. The queue bound is only one part of memory use: candidate metadata,
-accumulated redacted findings, Git's own memory and stored graph work are
-additional bounded populations.
+The Git producer queue holds at most 32 MiB of blobs beyond the one being
+scanned, or one blob up to the raised limit when that limit is larger: 32
+slots at the default 1 MiB limit, one slot at the 256 MiB maximum. Cancellation
+polls both the blob consumer and Git process wait, releases a blocked queue
+sender, kills and reaps Git, and joins pipe-reader/writer threads before the
+blocking task returns. The queue bound is only one part of memory use:
+candidate metadata, accumulated redacted findings, Git's own memory and
+stored graph work are additional bounded populations.
 
 The immutable projection supplies observations; canonical run state is
 authoritative when it is reloaded. A projection-save or terminal-save failure
