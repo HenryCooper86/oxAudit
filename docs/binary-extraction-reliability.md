@@ -74,7 +74,11 @@ Archives yielding no members explicitly report that only raw bytes were scanned.
 Embedded squashfs search limits reach the scan notes even when no filesystem
 was extracted. Prefix truncation is reported even when no component was found.
 These notes describe incomplete coverage; zero components does not establish
-that skipped content was examined.
+that skipped content was examined. Regular archive members whose names contain
+parent components are scanned under lexically sanitized virtual paths; a
+malformed or truncated `ar` header preserves earlier members but marks the
+current member and all later, unread content as incomplete coverage, naming the
+member or offset.
 
 The shared allowance bounds reserved scanner payload work, not process RSS.
 Codec dictionaries and decoder state, archive indexes, allocator overhead,

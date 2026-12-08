@@ -19,9 +19,9 @@ stderr; report output on stdout is unaffected. `-h`/`--help` and
 | Code | Meaning |
 | --- | --- |
 | `0` | Ran to completion; nothing at or above the failure threshold |
-| `1` | Ran to completion; findings at or above `--fail-on` (or `--fail-on-new`, `--min-*` thresholds) |
+| `1` | Findings at or above `--fail-on` (or `--fail-on-new`, `--min-*` thresholds); this takes precedence over incomplete-coverage exit 3 |
 | `2` | Usage error: bad path, flag or format |
-| `3` | The scan or command itself failed |
+| `3` | The scan or command itself failed, or ended incomplete because some selected files were not evaluated |
 
 ## Shared values
 
@@ -175,8 +175,14 @@ repository and defaults to the current directory.
 A file larger than `--max-file-size` is not read at all: it produces no
 findings and claims no rule coverage, and the JSON summary counts it in
 `filesSkipped` rather than `filesScanned`. A clean result therefore says
-nothing about such files; raise the limit to include them. A value of `0` is
+nothing about such files; raise the limit to include them. Such a skip also
+marks the run incomplete and exits 3 (or 1 when a findings gate fires first),
+and the text report names the file as not evaluated. A value of `0` is
 treated as `1`, so the option cannot silently skip every file.
+
+Files already tracked in Git's index are scanned even when a repository
+ignore file matches them; oxAudit's configured ignore directories
+(`--ignore-dir` and `ignore_dirs`) still exclude them.
 
 ## history
 
@@ -271,7 +277,7 @@ the portfolio does and does not cover.
 
 | Subcommand | Usage | Meaning |
 | --- | --- | --- |
-| `summary` | `portfolio summary --db <DB> [--fail-on-deny]` | One row per project, failing projects first. `--fail-on-deny` exits 1 when any project has a `deny` violation; with no completed dependency runs it exits 3 because the gate evaluated nothing |
+| `summary` | `portfolio summary --db <DB> [--fail-on-deny]` | One row per project, failing projects first. `--fail-on-deny` exits 1 when any project has a `deny` violation, and exits 3 when a project's committed policy was invalid (so that project was not judged) or when there are no completed dependency runs to evaluate |
 | `components` | `portfolio components --db <DB> [--limit <N>]` | Every package across the projects, most widely used first, with the versions each project pins. `--limit` (default 50) bounds the table, never the JSON |
 | `where-used` | `portfolio where-used --db <DB> [--ecosystem <NAME>] [--version <VERSION>] <NAME>` | Which projects use a package, at which version, and whether directly |
 | `history` | `portfolio history --db <DB> --target <DIR>` | One project's stored runs, newest first, judged by the policy in force now. Reads the newest 100 dependency runs in the database |
@@ -306,6 +312,10 @@ directly.
 | `--offline` | off | Never contact advisory providers: advisories come only from `--advisory-db`. A registry reference still downloads the image; this flag governs advisory lookups |
 | `--advisory-policy <FILE>` | — | Dismiss advisories by this policy file (the `.oxaudit/advisory-policy.json` format). Entries match the CVE id and component name. Dismissed advisories are still reported but never gate |
 | `--ignore-invalid-policy` | off | Run even when the advisory policy file is invalid |
+
+An `incomplete` image run writes its partial results and coverage notes even
+under `--quiet` and exits 3, unless a findings gate also tripped, in which
+case exit 1 takes precedence.
 
 ## yara
 
@@ -512,7 +522,9 @@ oxaudit-cli languages
 ```
 
 Lists the language grammars compiled into this binary. A language without
-one is scanned on text alone.
+one is scanned on text alone. A grammar-eligible language missing from this
+build is named in the run's coverage warnings, and its external-origin
+findings are reported with an unknown analysis tier rather than suppressed.
 
 ## hook
 
