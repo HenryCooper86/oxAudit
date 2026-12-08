@@ -210,6 +210,82 @@ async fn an_oversized_file_is_skipped_and_marks_the_run_incomplete() {
 }
 
 #[tokio::test]
+async fn an_oversized_binary_file_is_the_ordinary_skip_not_unevaluated() {
+    let directory = tempfile::tempdir().unwrap();
+    // Over the 1 KB cap and binary by its first bytes. No cap would have read
+    // it, so it is nothing the scan left out: a font or an image in a
+    // repository must not make every scan of it incomplete.
+    let mut font = vec![0u8; 4096];
+    font.extend(std::iter::repeat_n(b'\0', 2048));
+    std::fs::write(directory.path().join("font.ttf"), font).unwrap();
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                max_file_size_kb: 1,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.summary.files_scanned, 0);
+    assert!(
+        run.summary.coverage_warnings.is_empty(),
+        "{:?}",
+        run.summary.coverage_warnings
+    );
+    assert_eq!(run.status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn oversized_warning_sorts_and_bounds_the_named_files() {
+    let directory = tempfile::tempdir().unwrap();
+    for index in (0..12).rev() {
+        std::fs::write(
+            directory.path().join(format!("big-{index:02}.js")),
+            "a".repeat(2048),
+        )
+        .unwrap();
+    }
+    let service = FindingsService::new(
+        crate::findings::repository::FindingsRepository::open_in_memory().unwrap(),
+    );
+    let run = service
+        .scan(
+            ScanOptions {
+                path: directory.path().to_string_lossy().into_owned(),
+                scan_secrets: false,
+                max_file_size_kb: 1,
+                ..ScanOptions::default()
+            },
+            &cached_cve_state(),
+            &AtomicBool::new(false),
+            &RecordingEvents::default(),
+        )
+        .await
+        .unwrap();
+    let warning = run
+        .summary
+        .coverage_warnings
+        .iter()
+        .find(|warning| warning.contains("size cap"))
+        .unwrap();
+    let first = warning.find("big-00.js").unwrap();
+    let last = warning.find("big-09.js").unwrap();
+    assert!(first < last, "{warning}");
+    assert!(warning.contains("and 2 more"), "{warning}");
+    assert!(!warning.contains("big-10.js"), "{warning}");
+    assert!(!warning.contains("big-11.js"), "{warning}");
+}
+
+#[tokio::test]
 async fn a_panicking_scanner_leaves_its_file_counted_and_warned() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("app.js"), "const value = 1;\n").unwrap();

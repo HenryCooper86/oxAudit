@@ -3788,6 +3788,42 @@ fn load_run_from_connection(
     }))
 }
 
+/// Whether `incoming` is the completion `stored` holds, by what makes a
+/// completion itself: its status, its times and the fingerprints of its
+/// findings. Everything else about a stored finding, such as its review or a
+/// comparison with a baseline, may have moved on since it was stored.
+fn is_same_completion(stored: &ScanRunDetail, incoming: &ScanRunDetail) -> bool {
+    fn fingerprints(detail: &ScanRunDetail) -> Vec<&str> {
+        let mut fingerprints: Vec<&str> = detail
+            .findings
+            .iter()
+            .map(|finding| finding.fingerprint.as_str())
+            .collect();
+        fingerprints.sort_unstable();
+        fingerprints
+    }
+    fn same_instant(left: Option<&str>, right: Option<&str>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                match (parse_utc_timestamp(left), parse_utc_timestamp(right)) {
+                    (Ok(left), Ok(right)) => left == right,
+                    _ => false,
+                }
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    stored.status == incoming.status
+        && stored.project_id == incoming.project_id
+        && stored.started_at == incoming.started_at
+        && same_instant(
+            stored.completed_at.as_deref(),
+            incoming.completed_at.as_deref(),
+        )
+        && fingerprints(stored) == fingerprints(incoming)
+}
+
 fn load_run_with_comparison_from_connection(
     connection: &Connection,
     run_id: &str,

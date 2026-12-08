@@ -1072,8 +1072,8 @@ mod tests {
     }
     use super::{
         collect_files, collect_source_files, collect_source_files_bounded, detect_language,
-        discover_lockfiles, discover_lockfiles_bounded, read_text_file, CollectFilesOptions,
-        CollectionBudget, CollectionError,
+        discover_lockfiles, discover_lockfiles_bounded, read_text_file, tracked_listing_paths,
+        CollectFilesOptions, CollectionBudget, CollectionError,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1339,6 +1339,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn malformed_or_unsafe_listing_records_do_not_hide_the_tracked_files_beside_them() {
+        let mut listing =
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\tfirst.json\0".to_vec();
+        for bad_record in [
+            // A path that leaves the repository, or names nothing.
+            &b"100644 0123456789abcdef0123456789abcdef01234567 0\t../outside.json\0"[..],
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\t/absolute.json\0",
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\tconfig/../../escape.json\0",
+            b"100644 0123456789abcdef0123456789abcdef01234567 0\t\0",
+            // A header that is not `<mode> <object> <stage>`.
+            b"100644 0123456789abcdef0123456789abcdef01234567\0",
+            b"100644 0123456789abcdef0123456789abcdef01234567 staged\tsrc/main.rs\0",
+            // A gitlink names a directory, not a source file.
+            b"160000 0123456789abcdef0123456789abcdef01234567 0\tvendor/tool\0",
+        ] {
+            listing.extend_from_slice(bad_record);
+        }
+        listing
+            .extend_from_slice(b"100644 0123456789abcdef0123456789abcdef01234567 0\tlast.json\0");
+
+        assert_eq!(
+            tracked_listing_paths(&listing),
+            [PathBuf::from("first.json"), PathBuf::from("last.json")]
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_listing_name_that_is_not_utf8_keeps_its_bytes() {
         use std::os::unix::ffi::OsStrExt;

@@ -3249,14 +3249,7 @@ fn render_scan_text_with_status(
 
     if findings.is_empty() {
         if incomplete {
-            let _ = writeln!(
-                out,
-                "No findings among the files that were evaluated; {} file(s) were not evaluated.",
-                summary.files_skipped
-            );
-            for warning in &summary.coverage_warnings {
-                let _ = writeln!(out, "{warning}");
-            }
+            let _ = writeln!(out, "No findings among the files that were evaluated.",);
         } else {
             let _ = writeln!(out, "No findings in {} file(s).", summary.files_scanned);
         }
@@ -4497,6 +4490,52 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn deps_junit_reports_zero_query_inventory_as_incomplete() {
+        let note = "no advisory source was asked about this package; absence is not a result";
+        let result = crate::models::DependencyScanResult {
+            summary: crate::models::DepScanSummary {
+                inventory_notes: vec![note.into()],
+                packages_found: 1,
+                packages_queried: 0,
+                ..Default::default()
+            },
+            dependencies: Vec::new(),
+            vulnerabilities: Vec::new(),
+        };
+
+        let xml = String::from_utf8(render_deps_junit(&result, Path::new("/workspace"), |_| {
+            false
+        }))
+        .expect("JUnit is UTF-8");
+
+        assert!(xml.contains("errors=\"1\""), "{xml}");
+        assert!(xml.contains("<error message="), "{xml}");
+        assert!(xml.contains(note), "{xml}");
+        assert!(!xml.contains("completed with nothing to report"), "{xml}");
+    }
+
+    #[test]
+    fn deps_junit_keeps_fully_queried_empty_result_passing() {
+        let result = crate::models::DependencyScanResult {
+            summary: crate::models::DepScanSummary {
+                packages_found: 1,
+                packages_queried: 1,
+                ..Default::default()
+            },
+            dependencies: Vec::new(),
+            vulnerabilities: Vec::new(),
+        };
+
+        let xml = String::from_utf8(render_deps_junit(&result, Path::new("/workspace"), |_| {
+            false
+        }))
+        .expect("JUnit is UTF-8");
+
+        assert!(xml.contains("completed with nothing to report"), "{xml}");
+        assert!(xml.contains("errors=\"0\""), "{xml}");
     }
 
     #[test]
