@@ -169,14 +169,14 @@ test("on the macOS desktop a hidden sidebar leaves room for the traffic lights",
   platform.macDesktop = true;
   const user = userEvent.setup();
   renderShell();
-  expect(header().className).not.toMatch(/pl-\[78px\]/);
+  expect(header().className).not.toMatch(/pl-\[80px\]/);
   await user.click(screen.getByRole("button", { name: "Collapse navigation" }));
-  expect(header().className).toMatch(/pl-\[78px\]/);
+  expect(header().className).toMatch(/pl-\[80px\]/);
 });
 
 test("elsewhere a hidden sidebar keeps the ordinary header padding", async () => {
   const user = userEvent.setup();
   renderShell();
   await user.click(screen.getByRole("button", { name: "Collapse navigation" }));
-  expect(header().className).not.toMatch(/pl-\[78px\]/);
+  expect(header().className).not.toMatch(/pl-\[80px\]/);
 });

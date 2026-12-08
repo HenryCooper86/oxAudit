@@ -2,8 +2,9 @@ import { useEffect, useRef, type JSX, type ReactNode } from "react";
 
 /**
  * Where the Assistant's Conversations or Activity panel opens, after oxFuzz's
- * `PanelShell`: 320px on the secondary surface behind a left hairline, fading
- * in on the right of the conversation.
+ * floating `PanelShell`: a 320px `shell-panel` inset 8px on every side, so it
+ * floats between the top bar and the status bar instead of resting on either,
+ * fading in on the right of the conversation.
  *
  * As a `drawer` (narrow windows) it overlays the conversation instead of
  * squeezing it: a blurred backdrop closes it on click, Escape closes it, focus
@@ -52,7 +53,7 @@ export function AssistantPanelDock({
     return (
       <div
         data-assistant-panel="docked"
-        className="flex w-[320px] shrink-0 animate-fade-in flex-col border-l border-border bg-surface-secondary"
+        className="shell-panel my-2 mr-2 flex w-[320px] shrink-0 animate-fade-in flex-col overflow-hidden"
       >
         {children}
       </div>
@@ -72,7 +73,7 @@ export function AssistantPanelDock({
         ref={panelRef}
         tabIndex={-1}
         data-assistant-panel="drawer"
-        className="absolute inset-y-0 right-0 z-40 flex w-[320px] max-w-[calc(100%-48px)] animate-fade-in flex-col border-l border-border bg-surface-secondary shadow-lg"
+        className="shell-panel absolute inset-y-2 right-2 z-40 flex w-[320px] max-w-[calc(100%-48px)] animate-fade-in flex-col overflow-hidden shadow-lg"
       >
         {children}
       </div>

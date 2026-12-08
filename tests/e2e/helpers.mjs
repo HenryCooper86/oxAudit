@@ -436,7 +436,11 @@ function failFirstInvoke(page, cmd, { status = 503, body = "transient transport 
   };
 }
 
+/** The floating shell's inset (px): the top bar, sidebar, status bar and side panels sit this far from the window edge. */
+const SHELL_INSET = 8;
+
 export {
+  SHELL_INSET,
   test,
   expect,
   Backend,

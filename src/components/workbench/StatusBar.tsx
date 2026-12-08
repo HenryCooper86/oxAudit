@@ -7,8 +7,8 @@ import { useAppStore } from "../../lib/stores";
 import type { AiReadinessStatus } from "../../lib/settingsRequests";
 
 const STATUS_MARKER = {
-  neutral: "bg-text-muted opacity-60",
-  running: "bg-accent animate-status-pulse",
+  neutral: "status-dot-off",
+  running: "status-dot-running animate-status-pulse",
   success: "bg-success",
   warning: "bg-warning",
   error: "bg-error",
@@ -24,15 +24,19 @@ const AI_LABEL: Record<AiReadinessStatus, string> = {
   unsupported: "not in this build",
 };
 
-/** oxFuzz's status dot colours: green when available, accent while working, muted otherwise. */
+/**
+ * oxFuzz's status dots: the label stays neutral and the dot alone carries the
+ * state. Filled green when ready, a pulsing accent while working, hollow when
+ * off or absent; offline and unavailable keep their error and warning fills.
+ */
 const AI_DOT: Record<AiReadinessStatus, string> = {
-  loading: "bg-accent animate-status-pulse",
-  checking: "bg-accent animate-status-pulse",
-  unconfigured: "bg-text-muted opacity-60",
+  loading: "status-dot-running animate-status-pulse",
+  checking: "status-dot-running animate-status-pulse",
+  unconfigured: "status-dot-off",
   offline: "bg-error",
   ready: "bg-success",
   unavailable: "bg-warning",
-  unsupported: "bg-text-muted opacity-60",
+  unsupported: "status-dot-off",
 };
 
 const systemNow = () => new Date();
@@ -66,7 +70,7 @@ export function StatusBar(): JSX.Element {
   const aiReadiness = useAppStore((state) => state.aiReadiness);
 
   return (
-    <footer className="flex h-7 min-w-0 select-none items-center gap-3 border-t border-border bg-surface-secondary px-4 text-[11px] text-text-muted min-[900px]:px-6">
+    <footer className="shell-panel mx-2 mb-2 flex h-8 min-w-0 select-none items-center gap-3 px-3.5 text-[11px] text-text-muted">
       <div role="status" className="flex min-w-0 flex-1 items-center gap-1.5">
         <span className="sr-only">{status?.tone ?? "neutral"} status:</span>
         <span
@@ -89,10 +93,10 @@ export function StatusBar(): JSX.Element {
       )}
       {recoveryError && <span title={recoveryError} className="min-w-0 max-w-[50%] truncate text-warning">Scan status unavailable</span>}
       <span className="flex shrink-0 items-center gap-1.5 max-[600px]:sr-only">
+        <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${AI_DOT[aiReadiness.status]}`} />
         <span>AI {AI_LABEL[aiReadiness.status]}</span>
-        <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${AI_DOT[aiReadiness.status]}`} />
       </span>
-      <span aria-hidden="true" className="h-3 w-px shrink-0 bg-border max-[600px]:hidden" />
+      <span aria-hidden="true" className="h-3 w-px shrink-0 bg-border-strong max-[600px]:hidden" />
       <span className="max-[600px]:hidden">
         <StatusClock />
       </span>

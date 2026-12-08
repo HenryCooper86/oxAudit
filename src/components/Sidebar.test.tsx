@@ -103,6 +103,20 @@ test("recent projects are capped and switch the active project the way the comma
   await waitFor(() => expect(screen.getByRole("button", { name: "project-1" })).toHaveAttribute("aria-current", "true"));
 });
 
+test("recent projects that share a name show their parent folder after it, dimmed", async () => {
+  vi.mocked(api.listSourceProjects).mockResolvedValue([
+    { ...project(1), canonicalPath: "/work/api", displayName: "api" },
+    { ...project(2), canonicalPath: "/forks/api", displayName: "api" },
+    project(3),
+  ]);
+  renderSidebar();
+  expect(await screen.findByRole("button", { name: "api work" })).toHaveAttribute("title", "/work/api");
+  const fork = screen.getByRole("button", { name: "api forks" });
+  expect(within(fork).getByText("forks")).toHaveClass("text-text-muted");
+  // A unique name stays bare.
+  expect(screen.getByRole("button", { name: "project-3" })).toBeInTheDocument();
+});
+
 test("an empty recent list explains how to start", async () => {
   renderSidebar();
   expect(await screen.findByText(/No projects yet/)).toBeInTheDocument();

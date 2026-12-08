@@ -1,9 +1,10 @@
 import type { JSX, ReactNode } from "react";
 
 /**
- * oxFuzz's header toggle: a 32px icon button on the 8px control radius,
- * muted at rest, accent on accent-subtle while pressed. `pressed` undefined
- * renders a plain action button (no `aria-pressed`).
+ * oxFuzz's toolbar button: 30x28 on the 8px control radius, sized to sit
+ * inside the 40px floating top bar; muted at rest, accent on accent-subtle
+ * while pressed. `pressed` undefined renders a plain action button (no
+ * `aria-pressed`).
  */
 export function HeaderToggle({
   label,
@@ -38,7 +39,7 @@ export function HeaderToggle({
       aria-keyshortcuts={keyShortcuts}
       disabled={disabled}
       onClick={onClick}
-      className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors duration-150 disabled:pointer-events-none disabled:opacity-55 ${
+      className={`inline-flex h-7 w-[30px] shrink-0 items-center justify-center rounded-md transition-colors duration-150 disabled:pointer-events-none disabled:opacity-55 ${
         pressed ? "bg-accent-subtle text-accent" : "text-text-muted hover:bg-surface-hover hover:text-text-primary"
       }`}
     >

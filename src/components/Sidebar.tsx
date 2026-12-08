@@ -1,5 +1,5 @@
 import { ArrowLeft, FolderOpen, Plus, X } from "lucide-react";
-import { useEffect, useState, type JSX } from "react";
+import { useEffect, useMemo, useState, type JSX } from "react";
 import { version } from "../../package.json";
 import { activateRecentProject, openProjectFromShell } from "../features/project-home/openProject";
 import { useScanWorkStore } from "../features/project-home/coordinator";
@@ -7,6 +7,7 @@ import { api } from "../lib/api";
 import { detectPlatform } from "../lib/platform";
 import { useAppStore } from "../lib/stores";
 import type { RecentProject } from "../lib/types";
+import { recentLabels, type RecentLabel } from "../lib/recentLabels";
 import { SETTINGS_SECTIONS } from "../lib/settingsSections";
 import { NAVIGATION_SECTIONS, PAGE_META, type Page } from "../lib/workbench";
 import { BrandMark } from "./brand/BrandMark";
@@ -28,7 +29,8 @@ type RecentState =
   | { status: "error" };
 
 /**
- * Primary navigation, following oxFuzz's sidebar: [macOS title-bar spacer],
+ * Primary navigation, following oxFuzz's floating sidebar: an inset, rounded
+ * panel (`shell-panel`) holding [macOS title-bar spacer],
  * brand, "Open project", recent projects, the grouped tools, then a footer
  * with Settings, the command-palette hint and the version. The middle region
  * scrolls as one; the footer stays pinned above it with a hairline divider,
@@ -76,6 +78,11 @@ export function Sidebar({
     };
   }, [activeProject, selectedProject, scanRunning]);
 
+  const recentNames = useMemo(
+    () => (recent.status === "ready" ? recentLabels(recent.projects) : new Map<string, RecentLabel>()),
+    [recent],
+  );
+
   const selectPage = (nextPage: Page) => {
     setPage(nextPage);
     onClose();
@@ -112,7 +119,7 @@ export function Sidebar({
       <aside
         id="primary-navigation"
         aria-label="Primary navigation"
-        className={`relative z-40 flex h-full min-h-0 w-60 select-none flex-col overflow-hidden border-r border-border bg-surface-secondary max-[900px]:fixed max-[900px]:inset-y-0 max-[900px]:left-0 max-[900px]:shadow-lg max-[900px]:transition-transform max-[900px]:duration-200 ${hidden ? "min-[900px]:hidden" : ""} ${open ? "max-[900px]:visible max-[900px]:translate-x-0" : "max-[900px]:invisible max-[900px]:-translate-x-full"}`}
+        className={`shell-panel relative z-40 flex min-h-0 select-none flex-col overflow-hidden min-[900px]:my-2 min-[900px]:ml-2 max-[900px]:fixed max-[900px]:inset-y-2 max-[900px]:left-2 max-[900px]:w-[232px] max-[900px]:shadow-lg max-[900px]:transition-transform max-[900px]:duration-200 ${hidden ? "min-[900px]:hidden" : ""} ${open ? "max-[900px]:visible max-[900px]:translate-x-0" : "max-[900px]:invisible max-[900px]:-translate-x-full"}`}
       >
         {/* macOS desktop only: room for the traffic lights, and a drag handle. */}
         <div className="titlebar-spacer" data-tauri-drag-region />
@@ -200,6 +207,7 @@ export function Sidebar({
           {recent.status === "ready" &&
             recent.projects.map((project) => {
               const active = project.canonicalPath === activeProject;
+              const label = recentNames.get(project.canonicalPath) ?? { name: project.displayName };
               return (
                 <button
                   key={project.projectId}
@@ -213,7 +221,12 @@ export function Sidebar({
                   className={`${ITEM_BASE} ${active ? ITEM_ACTIVE : ITEM_IDLE}`}
                 >
                   <FolderOpen aria-hidden="true" size={16} strokeWidth={1.75} className={`shrink-0 ${active ? "text-accent" : ""}`} />
-                  <span className="min-w-0 flex-1 truncate">{project.displayName}</span>
+                  {/* The name leads; a disambiguating parent follows, dimmed,
+                      so a truncated row loses the parent before the name. */}
+                  <span className="min-w-0 flex-1 truncate">
+                    {label.name}
+                    {label.parent && <> <span className="ml-0.5 font-normal text-text-muted">{label.parent}</span></>}
+                  </span>
                 </button>
               );
             })}
@@ -232,7 +245,9 @@ export function Sidebar({
           )}
         </div>
 
-        <div className="shrink-0 border-t border-border px-2 pb-2 pt-1.5">
+        {/* The footer rule stops short of the panel edges, as in oxFuzz, so it
+            never meets the floating panel's border. */}
+        <div className="mx-2 shrink-0 border-t border-border pb-2 pt-1.5">
           {!inSettings && navigationButton("settings")}
           <button
             type="button"

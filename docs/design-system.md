@@ -109,7 +109,7 @@ working text, so the density matches). Sizes are explicit px (`text-[12px]`).
 | Use | Style |
 |---|---|
 | Brand wordmark "oxAudit" | display font, 15px, bold |
-| Header page title | display font, 14px, 500, `text-secondary` |
+| Header page title | display font, 13.5px, 500, `text-secondary` |
 | Page `h1` (ToolPage) | 18px semibold, `text-primary` |
 | Page description | 13px `text-secondary` |
 | Nav items | 13px/500 |
@@ -136,7 +136,11 @@ fields, tabs, switches and anything with `tabindex`. It is `!important` so a
 card's `shadow-sm` cannot replace it while focused, and a transparent outline
 backs it up for forced-colours mode.
 
-Scrollbars are 4px with a 2px-radius thumb; selection uses `accent-subtle`.
+No vertical scrollbar is drawn (as in oxFuzz); every area still scrolls by
+wheel, trackpad, keyboard and touch. Horizontal scrollbars stay as a 4px
+thumb, since a wide table or code block has no other cue that it continues.
+Engines without `::-webkit-scrollbar` (Firefox in the server's browser build)
+fall back to thin bars. Selection uses `accent-subtle`.
 
 ## 6. Theming
 
@@ -154,11 +158,17 @@ reports a phantom diff and a later Save cannot revert the theme.
 
 ## 7. Shell
 
+The shell follows oxFuzz's floating window shell: the sidebar, the top bar and
+the status bar float on the window canvas as inset, rounded panels
+(`.shell-panel`: `surface-secondary`, a `border-strong` border, the 12px
+radius and `--elevation-float`), 8px from the window edge and from each other.
+No two frames meet in a T-junction; the workspace scrolls between the bars.
+
 ```
 #root > div (grid: sidebar | column)
   a  "Skip to workspace"            first Tab stop, focuses main
-  aside#primary-navigation          "Primary navigation", 240px
-  section (rows 52px | 1fr | 28px)  inert while the drawer is open
+  aside#primary-navigation          "Primary navigation", 240px column, 8px inset
+  section (rows auto | 1fr | auto)  inert while the drawer is open
     header                          the document's first <header>
     main#main-content               the only vertical scroller
     footer                          the status bar, the only <footer>
@@ -169,12 +179,12 @@ isolate the background by walking `main` → section → grid and making every
 sibling inert; keep that nesting. The sidebar therefore never contains a
 `header`, `footer`, heading or list item of its own.
 
-### Sidebar (240px, `surface-secondary`, right hairline)
+### Sidebar (floating panel in a 240px column)
 
 Top to bottom, as in oxFuzz:
 
-1. A 28px spacer, **macOS desktop only**, where the traffic lights sit; it is
-   a window drag region.
+1. A 34px spacer, **macOS desktop only**, where the traffic lights sit inside
+   the floating panel; it is a window drag region.
 2. Brand row: the oxAudit mark (20px, accent) and the wordmark **oxAudit**.
 3. **Open project** (accent plus icon). Desktop: the native folder picker,
    then the same selection Project home's "Open project" makes, landing on the
@@ -183,6 +193,8 @@ Top to bottom, as in oxFuzz:
 4. **Recent**: the five most recent projects from `api.listSourceProjects`
    (the command palette's source). Choosing one does what the palette does:
    make it the active project and open Source Scan. With none, a one-line hint.
+   Projects that share a name show their parent folder after it, dimmed
+   (`src/lib/recentLabels.ts`), so two `api` checkouts stay distinguishable.
 5. Tool groups: **Workspace** (Dashboard, Portfolio, AI Assistant),
    **Scanning** (Source, History, Dependencies, Binary, Image, YARA, Template),
    **Results** (Inventory, Verification, Export Center, Report Studio,
@@ -190,7 +202,7 @@ Top to bottom, as in oxFuzz:
    Sources, VEX Trust), **Quality** (Rule Library, Quality Lab).
    `NAVIGATION_SECTIONS` and `PAGE_META` in `src/lib/workbench.ts` are the one
    source for the sidebar, the header and the command palette's groups.
-6. Footer, pinned above a hairline: Settings as an ordinary item, a
+6. Footer, pinned above a hairline inset from the panel edges: Settings as an ordinary item, a
    **Press ⌘K to search** button (accessible name "Search tools and
    projects", `aria-haspopup="dialog"`, `aria-keyshortcuts="Meta+K
    Control+K"`) that opens the command palette, and the version.
@@ -212,13 +224,15 @@ drawer: the header's hamburger (`#navigation-menu-button`, "Open
 navigation"), a blurred backdrop, focus moved into the drawer and trapped,
 Escape and two "Close navigation" buttons, and an inert workspace.
 
-### Header (52px, `surface-primary`, bottom hairline)
+### Top bar (floating 40px panel)
 
-Left: the sidebar toggle (or the hamburger below 900px), the current page's
-icon and its title in the display font. No brand, breadcrumb or search box.
-Right: page toggles, then the theme button. Every header button is oxFuzz's
-`HeaderToggle`: 32px square, 8px radius, muted at rest, accent on
-`accent-subtle` while pressed.
+Left: the sidebar toggle (or the hamburger below 900px), a hairline divider,
+the current page's muted icon and its title in the display font. No brand,
+breadcrumb or search box: scan pages take their own target path, so a project
+breadcrumb could name something other than what the page scans. Right: page
+toggles, a hairline divider, then the theme button, as one toolbar group.
+Every header button is oxFuzz's toolbar button (`HeaderToggle`): 30x28, 8px
+radius, muted at rest, accent on `accent-subtle` while pressed.
 
 **Page toggles.** A page registers its own header buttons with
 `useHeaderActions(owner, actions)` from `src/lib/headerActions.ts`:
@@ -249,22 +263,26 @@ see [Settings](#settings).
 message (`text`, `tone`). Settings uses both for **Reset**, **Save** and the
 save status; a page that registers only icon toggles is unaffected.
 
-### Status bar (28px, `surface-secondary`, top hairline, 11px muted)
+### Status bar (floating 32px panel, 11px muted)
 
-Left, the live status (`role="status"`): a 6px dot (muted, accent and pulsing
-while running, success, error), the label and detail, and **Cancel** for an
-active scan. Right: AI readiness ("AI ready", "AI not configured", "AI not in
-this build", …) with a status dot, then a clock. The version lives in the
+Left, the live status (`role="status"`): a 6px dot, the label and detail, and
+**Cancel** for an active scan. Right: a dot and AI readiness ("AI ready", "AI
+not configured", "AI not in this build", …), then a clock. Labels stay
+neutral; the dot alone carries the state, as in oxFuzz: filled for success,
+warning or error, hollow (`.status-dot-off`) when off or absent, and a pulsing
+accent with a halo (`.status-dot-running`) while working. The version lives in the
 sidebar footer.
 
 ### Window chrome
 
 On macOS the desktop window uses the overlay title bar (`titleBarStyle:
 "Overlay"`, `hiddenTitle: true` in `src-tauri/tauri.conf.json`): the traffic
-lights float over the sidebar above the brand. `main.tsx` stamps
+lights sit inside the floating sidebar, centred on the top bar's controls
+(`trafficLightPosition` `{ x: 20, y: 30 }`; in tao `y` is a title-bar height,
+which centres them 28px from the window top). `main.tsx` stamps
 `data-host` (`tauri` | `web`) and `data-platform` on `<html>`; only
-`html[data-host="tauri"][data-platform="macos"]` shows the 28px spacer, and a
-hidden sidebar gives the header a 78px left inset. The header, its title, the
+`html[data-host="tauri"][data-platform="macos"]` shows the 34px spacer, and a
+hidden sidebar gives the top bar an 80px left inset. The header, its title, the
 sidebar spacer and the brand row carry `data-tauri-drag-region`
 (`core:window:allow-start-dragging` in `capabilities/default.json`); Windows,
 Linux and the headless server's browser build keep their native or absent
