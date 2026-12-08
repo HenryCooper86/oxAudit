@@ -1557,17 +1557,24 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
     let packs =
         crate::scanners::rulepacks::AppliedRulePacks::from_sources(installed_packs, compiled_packs);
 
-    let detail = block_on(service.scan_with_packs(options, &cve, &cancel, &events, &packs))
-        .map_err(|error| {
-            // "Nothing matched your filters" is something the caller can fix, so it
-            // exits 2 like any other unusable invocation rather than 3, which means
-            // the scan itself broke. A pipeline distinguishes the two.
-            if error.code == crate::findings::error::ErrorCode::NothingToScan {
-                usage(error.to_string())
-            } else {
-                failure(format!("scan failed: {error}"))
-            }
-        })?;
+    let detail = block_on(service.scan_with_packs_and_previous(
+        options,
+        &cve,
+        &cancel,
+        &events,
+        &packs,
+        previous.as_deref(),
+    ))
+    .map_err(|error| {
+        // "Nothing matched your filters" is something the caller can fix, so it
+        // exits 2 like any other unusable invocation rather than 3, which means
+        // the scan itself broke. A pipeline distinguishes the two.
+        if error.code == crate::findings::error::ErrorCode::NothingToScan {
+            usage(error.to_string())
+        } else {
+            failure(format!("scan failed: {error}"))
+        }
+    })?;
     let persistence_exit = report_scan_persistence(&detail, args.db.as_deref(), quiet, |line| {
         eprintln!("{line}");
     });
@@ -4660,6 +4667,7 @@ mod tests {
             policy_hash: None,
             updated_at: "2026-11-02T00:00:00Z".into(),
             superseded_at: None,
+            anchor_line: None,
         });
         finding
     }

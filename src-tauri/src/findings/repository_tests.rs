@@ -157,6 +157,7 @@ fn review(id: &str) -> ReviewRecord {
         policy_hash: None,
         updated_at: "2026-08-20T10:01:00Z".into(),
         superseded_at: None,
+        anchor_line: None,
     }
 }
 
@@ -406,7 +407,7 @@ fn creates_current_schema() {
             row.get(0)
         })
         .expect("query migration version");
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 #[test]

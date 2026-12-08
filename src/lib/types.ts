@@ -706,6 +706,12 @@ export interface ReviewRecord {
   policyHash: string | null;
   updatedAt: string;
   supersededAt: string | null;
+  /**
+   * Line of the reviewed occurrence when the review was recorded: the anchor
+   * that keeps a suppression on its own twin. Absent on records written before
+   * it existed. Never supplied by the GUI; the backend records it.
+   */
+  anchorLine?: number | null;
 }
 
 export interface ScanRunDetail {

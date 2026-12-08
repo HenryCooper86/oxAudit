@@ -817,6 +817,7 @@ mod tests {
             policy_hash: None,
             updated_at: "2026-12-05T00:00:00Z".into(),
             superseded_at: None,
+            anchor_line: None,
         });
         assert_eq!(code_quality_source(&[suppressed], "app/"), json!([]));
     }

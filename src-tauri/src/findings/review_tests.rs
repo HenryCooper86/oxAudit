@@ -1354,7 +1354,7 @@ fn reconciliation_batch_rolls_back_every_event_when_one_insert_fails() {
     let repository = FindingsRepository::open_in_memory().unwrap();
     prepare_repository(&repository, "vulnerability");
     let request = valid_false_positive(ReviewOrigin::ProjectPolicy);
-    let mut valid = record_from_request(&request, Some("policy-hash".into()), now());
+    let mut valid = record_from_request(&request, Some("policy-hash".into()), now(), None);
     valid.state = ReviewState::FalsePositive;
     let mut invalid_project = valid.clone();
     invalid_project.project_id = "missing-project".into();
@@ -1541,6 +1541,7 @@ fn expired_local_event_exposes_current_project_policy_event() {
             &expired,
             None,
             now() + chrono::Duration::seconds(1),
+            None,
         ))
         .unwrap();
 

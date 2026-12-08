@@ -2229,6 +2229,7 @@ mod sarif_metadata_tests {
             policy_hash: Some("policy-hash".into()),
             updated_at: "2026-08-31T00:00:00Z".into(),
             superseded_at: None,
+            anchor_line: None,
         };
 
         let suppression = sarif_suppression(Some(&review)).expect("dismissal is represented");

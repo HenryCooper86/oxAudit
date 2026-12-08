@@ -19,7 +19,7 @@ use super::{
         ScanRunSummary,
     },
     error::CommandError,
-    fingerprint::assign_fingerprints,
+    fingerprint::{assign_fingerprints_with_prior, previous_occurrences},
     policy::{apply_policy, load_policy},
     repository::FindingsRepository,
     review::{
@@ -592,9 +592,35 @@ impl FindingsService {
         events: &E,
         packs: &crate::scanners::rulepacks::AppliedRulePacks,
     ) -> Result<ScanRunDetail, CommandError> {
-        let project_root = std::path::PathBuf::from(&options.path);
-        self.scan_scoped_with_packs(options, &project_root, cve, cancel, events, packs, &[])
+        self.scan_with_packs_and_previous(options, cve, cancel, events, packs, None)
             .await
+    }
+
+    /// The same scan, seeded with a complete previous occurrence map from an
+    /// explicit `--baseline` report. When `previous_findings` is `None` the
+    /// latest completed stored run supplies the map instead.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_with_packs_and_previous<E: ScanEventSink + ?Sized>(
+        &self,
+        options: ScanOptions,
+        cve: &CveState,
+        cancel: &AtomicBool,
+        events: &E,
+        packs: &crate::scanners::rulepacks::AppliedRulePacks,
+        previous_findings: Option<&[Finding]>,
+    ) -> Result<ScanRunDetail, CommandError> {
+        let project_root = std::path::PathBuf::from(&options.path);
+        self.scan_scoped_with_packs_inner(
+            options,
+            &project_root,
+            cve,
+            cancel,
+            events,
+            packs,
+            &[],
+            previous_findings,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -607,6 +633,31 @@ impl FindingsService {
         events: &E,
         packs: &crate::scanners::rulepacks::AppliedRulePacks,
         coverage_warnings: &[String],
+    ) -> Result<ScanRunDetail, CommandError> {
+        self.scan_scoped_with_packs_inner(
+            options,
+            project_root,
+            cve,
+            cancel,
+            events,
+            packs,
+            coverage_warnings,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_scoped_with_packs_inner<E: ScanEventSink + ?Sized>(
+        &self,
+        options: ScanOptions,
+        project_root: &Path,
+        cve: &CveState,
+        cancel: &AtomicBool,
+        events: &E,
+        packs: &crate::scanners::rulepacks::AppliedRulePacks,
+        coverage_warnings: &[String],
+        previous_findings: Option<&[Finding]>,
     ) -> Result<ScanRunDetail, CommandError> {
         let started_instant = Instant::now();
         let scan_target = Path::new(&options.path)
@@ -1022,7 +1073,34 @@ impl FindingsService {
                 .expect("managed run exists until terminal handling")
                 .transition(oxaudit_domain::RunState::Normalizing, epoch_millis())
                 .map_err(|_| CommandError::persistence_unavailable())?;
-            assign_fingerprints(&mut findings);
+            // Fingerprints are assigned against the previous complete
+            // occurrence map and the active review anchors so a suppression
+            // never silently moves to a different twin. Nothing may reorder
+            // the findings before that assignment: the legacy no-prior path
+            // keeps its scan-order assignment, which is what an unchanged
+            // project's existing suppressions were recorded against.
+            let include_project_policy =
+                !matches!(loaded_policy.status(), PolicyStatus::Invalid { .. });
+            let previous_map = match previous_findings {
+                Some(findings) => Some(previous_occurrences(findings)),
+                None => self
+                    .repository
+                    .latest_completed_run(&project.project_id)?
+                    .as_ref()
+                    .map(|run| previous_occurrences(&run.findings)),
+            };
+            let review_anchors = self.repository.active_review_anchors(
+                &project.project_id,
+                include_project_policy,
+                Utc::now(),
+            )?;
+            assign_fingerprints_with_prior(&mut findings, previous_map.as_ref(), &review_anchors);
+            // Emission order, applied only once identities are fixed. The
+            // stored observation list is written in this order, so a report
+            // that lists observations does not follow scan completion order.
+            // The exploitation signal is not known yet; sort_findings runs
+            // again below to rank by it.
+            sort_findings(&mut findings);
             for finding in &mut findings {
                 let decision = scope::classify_at(&finding.file_path, finding.in_test_region);
                 finding.scope = Some(decision.scope);
@@ -1092,8 +1170,6 @@ impl FindingsService {
                 .expect("managed run exists until terminal handling")
                 .transition(oxaudit_domain::RunState::Assessing, epoch_millis())
                 .map_err(|_| CommandError::persistence_unavailable())?;
-            let include_project_policy =
-                !matches!(loaded_policy.status(), PolicyStatus::Invalid { .. });
             self.repository.enrich_findings_with_reviews(
                 &project.project_id,
                 &mut findings,
@@ -1133,6 +1209,7 @@ impl FindingsService {
                     }
                 }
             }
+            // Ranks by the exploitation signal on the order fixed above.
             sort_findings(&mut findings);
             let mut summary = summarize(
                 canonical_path.clone(),
@@ -1985,6 +2062,8 @@ fn summarize(
 }
 
 fn sort_findings(findings: &mut [Finding]) {
+    // A total order: every key that distinguishes two findings participates,
+    // so the result never depends on the order parallel scanning produced.
     findings.sort_by(|left, right| {
         right
             .cwe_exploited
@@ -1992,6 +2071,9 @@ fn sort_findings(findings: &mut [Finding]) {
             .then_with(|| severity_rank(&right.severity).cmp(&severity_rank(&left.severity)))
             .then_with(|| left.file_path.cmp(&right.file_path))
             .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.column.cmp(&right.column))
+            .then_with(|| left.rule_id.cmp(&right.rule_id))
+            .then_with(|| left.context.cmp(&right.context))
     });
 }
 

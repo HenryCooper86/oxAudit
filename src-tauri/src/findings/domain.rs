@@ -69,6 +69,12 @@ pub struct ReviewRecord {
     pub policy_hash: Option<String>,
     pub updated_at: String,
     pub superseded_at: Option<String>,
+    /// The authoritative stored observation's line at the moment the review
+    /// was recorded. Never supplied by a client; derived from the stored
+    /// observation so a suppression can be pinned to the twin it dismissed.
+    /// `None` is a legacy review written before this field existed.
+    #[serde(default)]
+    pub anchor_line: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -394,5 +400,51 @@ mod tests {
         assert_eq!(source.page.sort, "original");
         assert_eq!(source.page.limit, 20);
         assert_eq!(source.view, "all");
+    }
+
+    fn review_record(anchor_line: Option<usize>) -> ReviewRecord {
+        ReviewRecord {
+            id: "review-1".into(),
+            project_id: "project-1".into(),
+            fingerprint_version: FINGERPRINT_VERSION,
+            fingerprint: "fingerprint-1".into(),
+            state: ReviewState::Suppressed,
+            reason: "Reviewed fixture".into(),
+            evidence: None,
+            entry_point: None,
+            data_flow: None,
+            gates: Vec::new(),
+            deciding_gate: None,
+            expires_at: None,
+            origin: ReviewOrigin::Local,
+            policy_hash: None,
+            updated_at: "2026-08-20T00:00:00Z".into(),
+            superseded_at: None,
+            anchor_line,
+        }
+    }
+
+    #[test]
+    fn anchor_line_survives_a_serialization_round_trip() {
+        let anchored = review_record(Some(42));
+        let encoded = serde_json::to_string(&anchored).unwrap();
+        assert!(encoded.contains("\"anchorLine\":42"));
+        let decoded: ReviewRecord = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, anchored);
+
+        let legacy = review_record(None);
+        let legacy_encoded = serde_json::to_string(&legacy).unwrap();
+        let legacy_decoded: ReviewRecord = serde_json::from_str(&legacy_encoded).unwrap();
+        assert_eq!(legacy_decoded.anchor_line, None);
+    }
+
+    #[test]
+    fn legacy_review_json_without_anchor_line_still_loads() {
+        let mut value = serde_json::to_value(review_record(Some(42))).unwrap();
+        // Old stored JSON predates the field; `#[serde(default)]` must load it
+        // as `None` rather than failing.
+        value.as_object_mut().unwrap().remove("anchorLine");
+        let decoded: ReviewRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.anchor_line, None);
     }
 }
