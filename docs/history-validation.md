@@ -39,8 +39,9 @@ marks coverage incomplete; failure to inspect final context records unknown
 change state and incomplete coverage. No introduced-commit claim is computed.
 The scan covers unique blobs reachable from refs, excludes dangling objects,
 and takes each path from a NUL-delimited `git log --raw` listing, so a name is
-carried exactly; a ref made straight onto a tree or a blob is read through
-`ls-tree -z`, so those blobs are covered too. It filters text blobs above the
+carried exactly; a ref made straight onto a tree is read through
+`ls-tree -z`, and a ref made straight onto a blob is named by its ref, so
+those blobs are covered too. It filters text blobs above the
 size limit (1 MiB unless `history --max-file-size` raises it, 256 MiB at most)
 after probing the first 8 KiB of each to tell whether it is binary; each
 probed object is still read to its end to keep the batch stream aligned, and

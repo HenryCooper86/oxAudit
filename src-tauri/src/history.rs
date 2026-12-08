@@ -899,21 +899,18 @@ fn read_tree_names(
         }
         (entries, listed_bytes > MAX_LIST_BYTES)
     });
-    let (entries, over_limit) = reader.join().map_err(|_| UNAVAILABLE)?;
-    // A listing no one reads any more would keep Git waiting on a full pipe.
-    if over_limit {
-        let _ = child.kill();
-    }
     let status = wait_with_deadline(&mut child, deadline, cancel);
+    let (entries, over_limit) = reader.join().map_err(|_| UNAVAILABLE)?;
     for (oid, path) in entries {
         add_name(names, &oid, &path, truncated);
         if truncated.is_some() {
             break;
         }
     }
+    let succeeded = status?.is_some_and(|status| status.success());
     // A listing stopped at the budget ends with Git's write failing; only
-    // one read to its end had to succeed.
-    if (over_limit || truncated.is_none()) && !status?.is_some_and(|status| status.success()) {
+    // one read to its end had to succeed. Output over the bound is refused.
+    if (over_limit || truncated.is_none()) && !succeeded {
         return Err(UNAVAILABLE.into());
     }
     Ok(())

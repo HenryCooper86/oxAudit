@@ -1640,7 +1640,8 @@ impl FindingsRepository {
             // dropped in silence.
             let stored = load_run_with_comparison_from_connection(&transaction, &detail.run_id)?
                 .ok_or_else(CommandError::not_found)?;
-            if !is_same_completion(&stored, detail) {
+            let stored_coverage = stored_coverage_from_connection(&transaction, &detail.run_id)?;
+            if !is_same_completion(&stored, detail, &stored_coverage, coverage) {
                 return Err(CommandError::data_operation_failed(
                     "This run is already stored with a different completion than the \
                      scan result being saved. Scan again to store the current result.",
@@ -3788,11 +3789,39 @@ fn load_run_from_connection(
     }))
 }
 
+/// The evidence coverage a stored run names, empty for a row that predates
+/// it. A retry must carry the same coverage or it is another completion.
+fn stored_coverage_from_connection(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<CoverageManifest, CommandError> {
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT coverage_json FROM scan_runs WHERE id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(persistence_error)?;
+    Ok(stored
+        .as_deref()
+        .map(from_json)
+        .transpose()
+        .map_err(persistence_error)?
+        .unwrap_or_default())
+}
+
 /// Whether `incoming` is the completion `stored` holds, by what makes a
-/// completion itself: its status, its times and the fingerprints of its
-/// findings. Everything else about a stored finding, such as its review or a
-/// comparison with a baseline, may have moved on since it was stored.
-fn is_same_completion(stored: &ScanRunDetail, incoming: &ScanRunDetail) -> bool {
+/// completion itself: its status, its times, the evidence coverage and the
+/// fingerprints of its findings. Everything else about a stored finding, such
+/// as its review or a comparison with a baseline, may have moved on since it
+/// was stored.
+fn is_same_completion(
+    stored: &ScanRunDetail,
+    incoming: &ScanRunDetail,
+    stored_coverage: &CoverageManifest,
+    incoming_coverage: &CoverageManifest,
+) -> bool {
     fn fingerprints(detail: &ScanRunDetail) -> Vec<&str> {
         let mut fingerprints: Vec<&str> = detail
             .findings
@@ -3821,6 +3850,7 @@ fn is_same_completion(stored: &ScanRunDetail, incoming: &ScanRunDetail) -> bool 
             stored.completed_at.as_deref(),
             incoming.completed_at.as_deref(),
         )
+        && stored_coverage == incoming_coverage
         && fingerprints(stored) == fingerprints(incoming)
 }
 

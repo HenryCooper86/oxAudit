@@ -841,6 +841,17 @@ fn a_retry_of_a_different_completion_is_refused_and_leaves_the_stored_one() {
     complete.status = RunStatus::Completed;
     assert!(repository.complete_run(&complete, &coverage).is_err());
 
+    // Different evidence coverage is a different completion, even when the
+    // run's status, times and findings are unchanged.
+    let other_coverage = CoverageManifest::from_entries([("src/other.rs", ["secret"])]);
+    let error = repository
+        .complete_run(&stored_detail, &other_coverage)
+        .expect_err("another evidence coverage is another completion");
+    assert_eq!(
+        error.code,
+        crate::findings::error::ErrorCode::DataOperationFailed
+    );
+
     let loaded = repository.load_run("divergent-retry").expect("load run");
     assert_eq!(loaded.status, RunStatus::Incomplete);
     assert_eq!(loaded.completed_at.as_deref(), Some("2026-08-20T10:00:07Z"));
