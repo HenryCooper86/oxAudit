@@ -197,6 +197,20 @@ jobs:
           cargo build --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli \
             --no-default-features --features grammars-core
 
+      # Two builds of the same CLI must print identical bytes for the same
+      # input. The default build has yara-x's serde_json preserve_order; the
+      # grammars-only build's map is a sorted BTreeMap. Any output that depends
+      # on map order, or on the order parallel scanning produced findings in,
+      # fails here.
+      - name: Check JSON key order does not depend on preserve_order
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli
+          cargo build --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli \
+            --no-default-features --features grammars-all \
+            --target-dir src-tauri/target/nopo
+          npm run test:json-order
+
       # The corpus is the only defensible answer to "how accurate is it?", so a
       # change that drops precision or recall has to fail rather than quietly
       # move the number the README publishes.

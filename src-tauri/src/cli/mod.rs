@@ -4145,7 +4145,10 @@ mod tests {
         assert_eq!(run_scan(&args, false).unwrap(), EXIT_FAILURE);
         let rendered = std::fs::read_to_string(report).expect("text report");
         assert!(rendered.contains("not evaluated"), "{rendered}");
-        assert!(!rendered.contains("No findings in 0 file(s)."), "{rendered}");
+        assert!(
+            !rendered.contains("No findings in 0 file(s)."),
+            "{rendered}"
+        );
     }
 
     #[test]
