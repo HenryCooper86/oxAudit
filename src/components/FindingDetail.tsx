@@ -188,7 +188,7 @@ export function FindingDetail({
           <h3 id="finding-analysis-evidence" className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-text-muted">Analysis evidence</h3>
           <p className="mt-1.5 text-[13px] leading-relaxed text-text-secondary">
             {finding.analysis === "unknown"
-              ? "This build could not analyse the language's syntax, so the match could not be qualified as code or text. Treat it as evidence that needs review rather than a clean or a confirmed result."
+              ? "The match could not be qualified as code or text because syntax analysis was unavailable or the value's origin could not be determined. Treat it as evidence that needs review rather than a clean or a confirmed result."
               : finding.analysis === "syntax"
                 ? finding.category === "secret"
                   ? "The parsed source was checked for comment-only matches. Secret detection can still match a literal value; review where the credential is used and whether it is active."

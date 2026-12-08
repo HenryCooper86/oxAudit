@@ -494,17 +494,22 @@ export function SourceScanPage(): JSX.Element {
           ? current
           : null,
       );
+      const saved = result.persistence.status === "saved";
+      const incomplete = result.status === "incomplete";
+      const completion = incomplete ? "Scan incomplete" : "Scan complete";
       setPageStatus("source-scan", {
-        label: result.persistence.status === "saved" ? "Scan complete" : "Scan complete, not saved",
-        tone: result.persistence.status === "saved" ? "success" : "error",
+        label: saved ? completion : `${completion}, not saved`,
+        tone: !saved ? "error" : incomplete ? "warning" : "success",
         detail: `${result.summary.totalFindings} findings`,
       });
 
       push(
-        result.persistence.status === "saved" ? "success" : "info",
-        result.persistence.status === "saved"
-          ? `Scan complete — ${result.summary.totalFindings} findings in ${fmtDuration(result.summary.durationMs)}`
-          : `Scan complete — ${result.summary.totalFindings} findings are available, but the run was not saved.`,
+        saved && !incomplete ? "success" : "info",
+        !saved
+          ? `${completion} — ${result.summary.totalFindings} findings are available, but the run was not saved.`
+          : incomplete
+            ? `${completion} — ${result.summary.totalFindings} findings in ${fmtDuration(result.summary.durationMs)}; some selected files were not evaluated.`
+            : `${completion} — ${result.summary.totalFindings} findings in ${fmtDuration(result.summary.durationMs)}`,
       );
 
       try {

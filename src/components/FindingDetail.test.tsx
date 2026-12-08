@@ -236,6 +236,14 @@ describe("Review workflow", () => {
 });
 
 describe("FindingDetail analysis evidence", () => {
+  test("explains unknown analysis without assuming the grammar is missing", () => {
+    renderFinding({ analysis: "unknown" });
+
+    const evidence = screen.getByRole("region", { name: "Analysis evidence" });
+    expect(evidence).toHaveTextContent(/syntax analysis was unavailable or the value's origin could not be determined/i);
+    expect(evidence).not.toHaveTextContent(/build could not analyse the language's syntax/i);
+  });
+
   test("explains that a syntax-qualified match is parsed code without claiming exploitability", () => {
     renderFinding({ analysis: "syntax" });
 

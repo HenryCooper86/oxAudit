@@ -41,7 +41,7 @@ export interface PageMeta {
   group: NavigationGroup;
 }
 
-export type StatusTone = "neutral" | "running" | "success" | "error";
+export type StatusTone = "neutral" | "running" | "success" | "warning" | "error";
 
 export interface WorkbenchStatus {
   label: string;
