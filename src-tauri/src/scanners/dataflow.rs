@@ -299,6 +299,7 @@ fn is_literal_kind(kind: &str) -> bool {
             | "null"
             | "concatenated_string"
             | "char_literal"
+            | "character_literal"
             // Java
             | "decimal_integer_literal"
             | "decimal_floating_point_literal"
@@ -829,6 +830,17 @@ fn classify_with_depth(
                 };
             }
         }
+        // A same-file helper whose every return is constant, or sanitized
+        // for this sink, decides the call whatever it was handed: OWASP's
+        // `doSomething(request, param)` returning `htmlEscape(param)`. Checked
+        // before the operand rule below, which would otherwise read the
+        // request argument as the result. Only those two positive outcomes
+        // are taken; anything else falls through unchanged.
+        #[cfg(feature = "grammar-java")]
+        if let Some(assessed) = java_helper_returns(node, source, sink_cwe, depth) {
+            return assessed;
+        }
+
         // An unmodelled call carries whatever it was handed, but only when
         // that is taint. `cookie.getValue()`, `names.nextElement()`,
         // `URLDecoder.decode(param, "UTF-8")`, `new File(fileName)` — a
@@ -855,6 +867,25 @@ fn classify_with_depth(
                 classify_with_depth(operand, source, function, sink_cwe, depth + 1)
             {
                 return tainted;
+            }
+        }
+
+        // `new java.io.File(fileName)`, `Paths.get(root, name)`: a value built
+        // from its inputs alone, which cannot read a request whatever it is
+        // handed. Unlike the accessor case above, a constant input really
+        // does make these constant. Conversions that keep the exact text
+        // (`toCharArray`, `toString`) also keep a sanitized input sanitized.
+        #[cfg(feature = "grammar-java")]
+        if let Some((inputs, same_text)) = java_value_inputs(node, source) {
+            if !inputs.is_empty() {
+                let folded = combine_all(inputs.into_iter().map(|input| {
+                    classify_with_depth(input, source, function, sink_cwe, depth + 1)
+                }));
+                match folded {
+                    Taint::Constant => return Taint::Constant,
+                    Taint::Sanitized { .. } if same_text => return folded,
+                    _ => {}
+                }
             }
         }
 
@@ -900,6 +931,125 @@ fn classify_with_depth(
     }
 
     Taint::Unknown
+}
+
+/// Java types whose constructor builds a value from its arguments alone.
+#[cfg(feature = "grammar-java")]
+const JAVA_VALUE_TYPES: &[&str] = &[
+    "File",
+    "URI",
+    "String",
+    "FileInputStream",
+    "FileOutputStream",
+];
+
+/// Static Java calls that build a value from their arguments alone.
+#[cfg(feature = "grammar-java")]
+const JAVA_STATIC_VALUE_CALLS: &[(&str, &str)] =
+    &[("Paths", "get"), ("Path", "of"), ("String", "valueOf")];
+
+/// Methods that return the receiver's exact text in another form, or only
+/// its length, so whatever made the receiver safe still holds.
+#[cfg(feature = "grammar-java")]
+const JAVA_SAME_TEXT_METHODS: &[&str] = &["toString", "toCharArray", "length"];
+
+/// Methods whose result is fixed by receiver and arguments, but which change
+/// the text: a constant stays constant, while sanitization may not survive
+/// (`.replace("&lt;", "<")`). `getFD` is the descriptor of a stream opened on
+/// the path its receiver was given.
+#[cfg(feature = "grammar-java")]
+const JAVA_STRING_METHODS: &[&str] = &[
+    "getFD",
+    "replace",
+    "toLowerCase",
+    "toUpperCase",
+    "trim",
+    "substring",
+    "concat",
+];
+
+/// The inputs of a Java call whose result they alone determine, and whether
+/// the result is their exact text, or `None` for any other call.
+#[cfg(feature = "grammar-java")]
+fn java_value_inputs<'tree>(call: Node<'tree>, source: &str) -> Option<(Vec<Node<'tree>>, bool)> {
+    if *call.language() != tree_sitter_java::LANGUAGE.into() {
+        return None;
+    }
+    let simple = |node: Node<'_>| {
+        let text = text(node, source);
+        let text = text.split('<').next().unwrap_or(text).trim();
+        text.rsplit('.').next().unwrap_or(text).to_string()
+    };
+    match call.kind() {
+        "object_creation_expression" => {
+            // An anonymous subclass can do anything in its body.
+            let mut cursor = call.walk();
+            if call
+                .children(&mut cursor)
+                .any(|child| child.kind() == "class_body")
+            {
+                return None;
+            }
+            let created = simple(call.child_by_field_name("type")?);
+            // `new String(chars)` is the same text; `new File(dir, name)` is
+            // a path, which escaping for markup says nothing about.
+            JAVA_VALUE_TYPES
+                .contains(&created.as_str())
+                .then(|| (own_arguments(call), created == "String"))
+        }
+        "method_invocation" => {
+            let name = text(call.child_by_field_name("name")?, source);
+            let object = call.child_by_field_name("object")?;
+            let receiver = simple(object);
+            if JAVA_STATIC_VALUE_CALLS.contains(&(receiver.as_str(), name)) {
+                return Some((own_arguments(call), name == "valueOf"));
+            }
+            let same_text = JAVA_SAME_TEXT_METHODS.contains(&name);
+            (same_text || JAVA_STRING_METHODS.contains(&name)).then(|| {
+                (
+                    std::iter::once(object).chain(own_arguments(call)).collect(),
+                    same_text,
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A same-file Java helper's result, when every `return` in it is constant or
+/// sanitized for this sink. `None` for anything less certain.
+#[cfg(feature = "grammar-java")]
+fn java_helper_returns(
+    call: Node<'_>,
+    source: &str,
+    sink_cwe: Option<&str>,
+    depth: usize,
+) -> Option<Taint> {
+    let target = super::java_values::resolve_call(call, source)?;
+    let body = target.child_by_field_name("body")?;
+    let mut values = Vec::new();
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            // A nested class or lambda returns from itself.
+            "class_body" | "lambda_expression" => continue,
+            // `return;` in a String helper would not compile; refuse anyway.
+            "return_statement" => values.push(node.named_child(0)?),
+            _ => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+        }
+    }
+    if values.is_empty() {
+        return None;
+    }
+    let folded = combine_all(
+        values
+            .into_iter()
+            .map(|value| classify_with_depth(value, source, Some(target), sink_cwe, depth + 1)),
+    );
+    matches!(folded, Taint::Constant | Taint::Sanitized { .. }).then_some(folded)
 }
 
 /// Fold the assessments of every argument in a call into one.

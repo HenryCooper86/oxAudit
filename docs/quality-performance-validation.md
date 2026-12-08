@@ -66,6 +66,30 @@ category cannot hide another category's regression. This scanner is not a full
 interprocedural taint analyzer, and the internal corpus's perfect score does not
 describe OWASP performance.
 
+A local measurement on 2026-12-09, after the Java value-proof work described in
+the changelog, passed against this baseline. Covered totals were 1,356 true
+positives, 267 false positives, 1,058 true negatives and 59 false negatives,
+compared with 1,346 / 689 / 636 / 69 in the committed baseline. Path traversal had
+regressed from 112 to 132 false positives on `main` before this work, because
+unresolved values are now reported as unknown rather than cleared. Resolving those
+values removed the regression. By category, false positives were:
+
+| Category | Baseline FP | 2026-12-09 FP |
+| --- | --- | --- |
+| cmdi | 125 | 116 |
+| sqli | 212 | 59 |
+| xss | 179 | 39 |
+| pathtraver | 112 | 37 |
+| ldapi | 31 | 10 |
+| xpathi | 16 | 2 |
+| trustbound | 14 | 4 |
+
+Most of the remaining false positives come from values produced by a helper in
+another file (`ThingFactory`, `getTheParameter`, `Utils.getOSCommandString`).
+The analysis is intraprocedural within one file and reports them as unknown. The
+committed baseline is unchanged; raising it needs a reviewed measurement from a
+clean working tree.
+
 Workflow artifacts retain raw JSON, provenance, command receipts, the per-category
 comparisons and local performance JSON for 90 days, including a comparison that
 fails. Build or fetch failure remains a failed job; missing artifacts are not
