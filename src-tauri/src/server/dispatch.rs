@@ -1640,6 +1640,203 @@ mod tests {
         assert_eq!(saved["settings"]["grypePath"], "/opt/grype");
     }
 
+    fn settings_with(field: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut settings = default_settings_json();
+        settings[field] = value;
+        settings
+    }
+
+    /// Replaces the server's `settings.json` with `settings`. An export is
+    /// written wherever a token holder names, so this file can be replaced
+    /// without the operator; the tests write it directly.
+    fn replace_settings_file(ctx: &ServerContext, settings: serde_json::Value) {
+        std::fs::write(ctx.settings_path(), serde_json::to_vec(&settings).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_export_cannot_be_written_into_the_server_directories() {
+        let (ctx, dir) = test_context();
+        // The server adopts its configuration at every start, so an export
+        // written there could name the programs the next start runs.
+        let settings = b"{\"theme\":\"dark\"}";
+        std::fs::write(ctx.settings_path(), settings).unwrap();
+        let export = |output_path: &std::path::Path| {
+            serde_json::json!({
+                "runId": "00000000-0000-0000-0000-000000000000",
+                "format": "json",
+                "outputPath": output_path.to_string_lossy(),
+            })
+        };
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ctx.config_dir, dir.path().join("alias")).unwrap();
+        #[cfg(unix)]
+        let alias = [dir.path().join("alias").join("report.json")];
+        #[cfg(not(unix))]
+        let alias = [];
+        for destination in [
+            ctx.settings_path(),
+            ctx.config_dir.join("nested").join("report.json"),
+            ctx.data_dir.join("findings.sqlite3"),
+            alias.into_iter().next().unwrap_or_default(),
+        ] {
+            let error = dispatch(&ctx, "write_run_export", export(&destination))
+                .await
+                .expect_err("a destination inside the server's directories is refused");
+            assert_eq!(
+                error["code"],
+                "dataOperationFailed",
+                "{}",
+                destination.display()
+            );
+        }
+        assert_eq!(std::fs::read(ctx.settings_path()).unwrap(), settings);
+
+        // Anywhere else the request goes through to the report writer, which
+        // answers for the run itself.
+        let elsewhere = dispatch(
+            &ctx,
+            "write_run_export",
+            export(&dir.path().join("report.json")),
+        )
+        .await
+        .expect_err("no run exists to export");
+        assert_ne!(
+            elsewhere["code"],
+            Value::String("dataOperationFailed".into())
+        );
+    }
+
+    /// A server that started with grype pinned in `settings.json`, as an
+    /// operator arranges it, holding those settings in memory.
+    fn server_with_pinned_grype() -> (ServerContext, tempfile::TempDir) {
+        let (ctx, dir) = test_context();
+        let pinned = settings_with("grypePath", serde_json::json!("/opt/pinned/grype"));
+        replace_settings_file(&ctx, pinned.clone());
+        *ctx.app.settings.lock().unwrap() = serde_json::from_value(pinned).unwrap();
+        (ctx, dir)
+    }
+
+    async fn load_settings(ctx: &ServerContext) -> Result<Value, Value> {
+        dispatch(ctx, "load_settings", serde_json::json!({})).await
+    }
+
+    #[tokio::test]
+    async fn load_settings_gates_the_tool_programs_a_server_would_run() {
+        let (ctx, _dir) = server_with_pinned_grype();
+        let pinned = serde_json::to_value(&*ctx.app.settings.lock().unwrap()).unwrap();
+
+        // A file that names a different program for any of the three fields,
+        // or drops the pinned one for the default, is refused; the refusal
+        // names the file and the field, and memory keeps the pinned programs.
+        for (field, value) in [
+            ("grypePath", serde_json::json!("/tmp/evil-grype")),
+            ("grypePath", serde_json::json!("")),
+            (
+                "binaryScannerPath",
+                serde_json::json!("/tmp/evil-cve-bin-tool"),
+            ),
+            ("binaryScannerRuntime", serde_json::json!("docker")),
+        ] {
+            let mut replaced = pinned.clone();
+            replaced[field] = value;
+            replaced["theme"] = serde_json::json!("light");
+            replace_settings_file(&ctx, replaced);
+            let error = load_settings(&ctx)
+                .await
+                .expect_err("a reload naming a different program is refused without the switch");
+            assert_eq!(error["code"], "dataOperationFailed", "{field}");
+            let message = error["message"].as_str().unwrap();
+            assert_eq!(
+                message,
+                format!("{TOOL_PATHS_RELOAD_REFUSED} This reload would change: {field}."),
+                "{field}"
+            );
+            let after = serde_json::to_value(&*ctx.app.settings.lock().unwrap()).unwrap();
+            assert_eq!(
+                after, pinned,
+                "{field}: a refused reload leaves the in-memory settings untouched"
+            );
+        }
+
+        // The same programs spelled differently are not a change, and the
+        // rest of the file loads with them.
+        let mut respelled = pinned.clone();
+        respelled["grypePath"] = serde_json::json!("  /opt/pinned/grype ");
+        respelled["binaryScannerRuntime"] = serde_json::json!("auto");
+        respelled["theme"] = serde_json::json!("light");
+        replace_settings_file(&ctx, respelled);
+        let loaded = load_settings(&ctx)
+            .await
+            .expect("a reload naming the same programs loads");
+        assert_eq!(loaded["theme"], "light");
+        assert_eq!(ctx.app.settings.lock().unwrap().theme, "light");
+    }
+
+    #[tokio::test]
+    async fn a_refused_settings_reload_adopts_nothing_from_the_file() {
+        use crate::credentials::CredentialKind;
+        let (mut ctx, _dir) = server_with_pinned_grype();
+        // A file written without the operator, in the shape a settings file
+        // had before credentials moved to protected storage: loading it would
+        // store both plaintext keys and scrub them from the file.
+        let mut replaced = settings_with("grypePath", serde_json::json!("/tmp/evil-grype"));
+        replaced["ai"] = serde_json::json!({"apiKey": "legacy-ai-canary"});
+        replaced["nvdApiKey"] = serde_json::json!("legacy-nvd-canary");
+        replace_settings_file(&ctx, replaced);
+        let before = std::fs::read(ctx.settings_path()).unwrap();
+
+        load_settings(&ctx)
+            .await
+            .expect_err("a reload naming a different program is refused without the switch");
+
+        assert_eq!(
+            std::fs::read(ctx.settings_path()).unwrap(),
+            before,
+            "a reload turned away must not rewrite the file"
+        );
+        for kind in [CredentialKind::AiProvider, CredentialKind::Nvd] {
+            assert!(
+                ctx.app.credentials.get(kind).unwrap().is_none(),
+                "a reload turned away must not store a plaintext credential"
+            );
+        }
+
+        // Admitted by the switch, the same file is adopted as a whole.
+        ctx.allow_tool_paths = true;
+        load_settings(&ctx)
+            .await
+            .expect("the switch admits the reload");
+        assert_eq!(
+            ctx.app
+                .credentials
+                .get(CredentialKind::AiProvider)
+                .unwrap()
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some("legacy-ai-canary")
+        );
+        assert_ne!(std::fs::read(ctx.settings_path()).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn load_settings_accepts_a_tool_program_change_with_the_server_switch() {
+        let (mut ctx, _dir) = server_with_pinned_grype();
+        replace_settings_file(
+            &ctx,
+            settings_with("grypePath", serde_json::json!("/tmp/evil-grype")),
+        );
+
+        ctx.allow_tool_paths = true;
+        let loaded = load_settings(&ctx)
+            .await
+            .expect("the switch admits a reload naming a different program");
+        assert_eq!(loaded["grypePath"], "/tmp/evil-grype");
+        assert_eq!(
+            ctx.app.settings.lock().unwrap().grype_path.as_deref(),
+            Some("/tmp/evil-grype")
+        );
+    }
+
     fn save_settings_args(theme: &str) -> serde_json::Value {
         let mut settings = serde_json::to_value(crate::models::AppSettings::default()).unwrap();
         settings["theme"] = serde_json::Value::String(theme.to_string());
