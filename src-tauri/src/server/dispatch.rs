@@ -1669,16 +1669,21 @@ mod tests {
         };
         #[cfg(unix)]
         std::os::unix::fs::symlink(&ctx.config_dir, dir.path().join("alias")).unwrap();
-        #[cfg(unix)]
-        let alias = [dir.path().join("alias").join("report.json")];
-        #[cfg(not(unix))]
-        let alias = [];
-        for destination in [
+        let mut destinations = vec![
             ctx.settings_path(),
             ctx.config_dir.join("nested").join("report.json"),
             ctx.data_dir.join("findings.sqlite3"),
-            alias.into_iter().next().unwrap_or_default(),
-        ] {
+        ];
+        // A symlink alias into the config directory is refused too; symlinks
+        // are Unix-only in this test, so no alias is added elsewhere.
+        destinations.extend({
+            #[cfg(unix)]
+            let alias = Some(dir.path().join("alias").join("report.json"));
+            #[cfg(not(unix))]
+            let alias: Option<std::path::PathBuf> = None;
+            alias
+        });
+        for destination in destinations {
             let error = dispatch(&ctx, "write_run_export", export(&destination))
                 .await
                 .expect_err("a destination inside the server's directories is refused");
