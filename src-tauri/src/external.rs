@@ -251,6 +251,31 @@ fn properties_files(directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every `.java` file under `directory`, sorted. Symbolic links are not
+/// followed, so the walk stays inside the benchmark checkout.
+fn java_files(directory: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "java") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Score every labelled case by running the real scanner over its source.
 pub fn score(root: &Path, cases: &[ExpectedCase]) -> Result<ExternalReport, ExternalError> {
     let started = std::time::Instant::now();
@@ -263,10 +288,16 @@ pub fn score(root: &Path, cases: &[ExpectedCase]) -> Result<ExternalReport, Exte
     // `src/main/resources/benchmark.properties`, which is part of the
     // application being scored. A real scan indexes whatever the target
     // configures; this indexes the same thing for the same reason.
+    //
+    // Its Java sources are indexed for the same reason: a servlet that calls
+    // `helpers/SeparateClassRequest.getTheValue` is scored with that helper
+    // readable, as it would be in a scan of the whole application.
+    let indexed: Vec<PathBuf> = properties_files(&root.join("src/main/resources"))
+        .into_iter()
+        .chain(java_files(&root.join("src/main/java")))
+        .collect();
     let config = crate::scanners::config_values::ProjectConfig::from_paths(
-        properties_files(&root.join("src/main/resources"))
-            .iter()
-            .map(PathBuf::as_path),
+        indexed.iter().map(PathBuf::as_path),
     );
 
     let mut per_category: BTreeMap<String, CategoryScore> = BTreeMap::new();

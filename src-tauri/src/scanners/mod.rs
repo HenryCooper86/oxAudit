@@ -1,5 +1,6 @@
 pub mod config_values;
 pub mod dataflow;
+pub mod java_project;
 #[cfg(feature = "grammar-java")]
 mod java_values;
 pub mod patterns;
@@ -260,9 +261,11 @@ fn assess_sink(
         }
     }
 
+    // Calls into the target's other Java files are followed through its index.
+    let scope = dataflow::Scope::in_project(config.java());
     let taint = match patterns::sink_argument(rule_id) {
-        Some(index) => parsed.taint_of_argument(content, hit.offset, sink_cwe, index),
-        None => parsed.taint_at(content, hit.offset, sink_cwe),
+        Some(index) => parsed.taint_of_argument(content, hit.offset, sink_cwe, index, scope),
+        None => parsed.taint_at(content, hit.offset, sink_cwe, scope),
     };
 
     // Cleared outright: nobody can choose the value, or a transform covering

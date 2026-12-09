@@ -64,6 +64,24 @@ lists what each release ships.
 
 ### Changed
 
+- Java source scans follow calls into the project's other files. A scan indexes
+  every Java file it collects: types, methods, supertypes, and where lambdas
+  appear. A call to a static method of a project class, to a receiver
+  constructed as a project class, or to a variable declared as a project
+  interface or class is read in the file that declares the target. Its
+  `return`s are classified with its parameters bound to what the caller passed,
+  and every implementation in the project is folded together. Same-file helpers
+  now bind their arguments the same way. On the pinned OWASP Benchmark, covered
+  false positives fell from 267 to 116 with no true positive lost. SQL injection
+  fell from 59 to 11, cross-site scripting from 39 to 12, path traversal from
+  37 to 12, LDAP injection from 10 to 4, and command injection from 116 to 74.
+  This assumes that only the project implements a type the project declares, and
+  it declines when it cannot. It does not follow an interface nobody in the
+  project implements, a method a library supertype may supply, or an
+  overloaded, varargs or default method. It also declines an interface a lambda
+  could implement when a lambda in an undetermined place could be one, a project
+  that builds dynamic proxies, and an index that hit its budget or met a file
+  that did not parse. A declined call stays unknown and its finding is reported.
 - Java source scans report fewer findings that cannot be reached. On the pinned
   OWASP Benchmark 1.2, false positives in the covered categories fell from 709
   (689 in the committed baseline) to 267 with no true positive lost (1,356 found, 59 missed, as before). SQL

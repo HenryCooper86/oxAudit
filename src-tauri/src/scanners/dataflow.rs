@@ -654,9 +654,48 @@ pub fn classify_expression(
     source: &str,
     function: Option<Node<'_>>,
     sink_cwe: Option<&str>,
+    scope: Scope<'_>,
 ) -> Taint {
-    classify_with_depth(node, source, function, sink_cwe, 0)
+    classify_with_depth(node, source, function, sink_cwe, 0, scope)
 }
+
+/// What the classifier knows beyond the file in front of it.
+///
+/// Only Java calls are followed, so a build without the Java grammar carries
+/// this without reading it.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(feature = "grammar-java"), allow(dead_code))]
+pub struct Scope<'a> {
+    /// The target's Java declarations, for following a call into another file.
+    project: Option<&'a super::java_project::JavaProject>,
+    /// One function's parameters, bound to what its caller passed.
+    bound: Option<Bound<'a>>,
+    /// Calls already being followed on this path.
+    calls: usize,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "grammar-java"), allow(dead_code))]
+struct Bound<'a> {
+    /// `Node::id` of the function whose parameters these are.
+    function: usize,
+    /// The caller's assessment of each argument, by position.
+    arguments: &'a [Taint],
+}
+
+impl<'a> Scope<'a> {
+    /// Classify with the target's declarations available.
+    pub fn in_project(project: &'a super::java_project::JavaProject) -> Self {
+        Self {
+            project: Some(project),
+            ..Self::default()
+        }
+    }
+}
+
+/// Calls followed into one another before the classifier stops following.
+#[cfg(feature = "grammar-java")]
+const MAX_FOLLOWED_CALLS: usize = 4;
 
 fn classify_with_depth(
     node: Node<'_>,
@@ -664,6 +703,7 @@ fn classify_with_depth(
     function: Option<Node<'_>>,
     sink_cwe: Option<&str>,
     depth: usize,
+    scope: Scope<'_>,
 ) -> Taint {
     if depth > MAX_RESOLUTION_DEPTH {
         return Taint::Unknown;
@@ -680,13 +720,13 @@ fn classify_with_depth(
         "cast_expression" | "type_conversion_expression" | "as_expression"
     ) {
         if let Some(value) = node.child_by_field_name("value") {
-            return classify_with_depth(value, source, function, sink_cwe, depth + 1);
+            return classify_with_depth(value, source, function, sink_cwe, depth + 1, scope);
         }
     }
 
     if matches!(kind, "keyword_argument" | "labeled_argument") {
         return match node.child_by_field_name("value") {
-            Some(value) => classify_with_depth(value, source, function, sink_cwe, depth + 1),
+            Some(value) => classify_with_depth(value, source, function, sink_cwe, depth + 1, scope),
             None => Taint::Unknown,
         };
     }
@@ -728,9 +768,9 @@ fn classify_with_depth(
             return Taint::Unknown;
         }
         return combine_all(
-            items
-                .into_iter()
-                .map(|item| classify_with_depth(item, source, function, sink_cwe, depth + 1)),
+            items.into_iter().map(|item| {
+                classify_with_depth(item, source, function, sink_cwe, depth + 1, scope)
+            }),
         );
     }
 
@@ -740,8 +780,9 @@ fn classify_with_depth(
         let right = node.child_by_field_name("right");
         return match (left, right) {
             (Some(left), Some(right)) => {
-                let left = classify_with_depth(left, source, function, sink_cwe, depth + 1);
-                let right = classify_with_depth(right, source, function, sink_cwe, depth + 1);
+                let left = classify_with_depth(left, source, function, sink_cwe, depth + 1, scope);
+                let right =
+                    classify_with_depth(right, source, function, sink_cwe, depth + 1, scope);
                 combine(left, right)
             }
             _ => Taint::Unknown,
@@ -770,7 +811,7 @@ fn classify_with_depth(
         let base = member_object(node).or_else(|| node.child_by_field_name("array"));
         if let Some(base) = base {
             if let tainted @ Taint::Tainted { .. } =
-                classify_with_depth(base, source, function, sink_cwe, depth + 1)
+                classify_with_depth(base, source, function, sink_cwe, depth + 1, scope)
             {
                 return tainted;
             }
@@ -830,14 +871,16 @@ fn classify_with_depth(
                 };
             }
         }
-        // A same-file helper whose every return is constant, or sanitized
-        // for this sink, decides the call whatever it was handed: OWASP's
-        // `doSomething(request, param)` returning `htmlEscape(param)`. Checked
-        // before the operand rule below, which would otherwise read the
-        // request argument as the result. Only those two positive outcomes
-        // are taken; anything else falls through unchanged.
+        // A Java method this call is known to reach, in this file or another
+        // one the project declares, is read: its `return`s are classified
+        // with its parameters bound to what this call passes. OWASP's
+        // `doSomething(request, param)` returning `htmlEscape(param)`, and
+        // `scr.getTheValue("key")` returning `"bar"`. Checked before the
+        // operand rule below, which would otherwise read the request argument
+        // as the result. Only a constant, sanitized or externally tainted
+        // outcome is taken; anything else falls through unchanged.
         #[cfg(feature = "grammar-java")]
-        if let Some(assessed) = java_helper_returns(node, source, sink_cwe, depth) {
+        if let Some(assessed) = java_evaluate_call(node, source, function, sink_cwe, depth, scope) {
             return assessed;
         }
 
@@ -864,7 +907,7 @@ fn classify_with_depth(
         let operands = call_receiver(node).into_iter().chain(own_arguments(node));
         for operand in operands {
             if let tainted @ Taint::Tainted { .. } =
-                classify_with_depth(operand, source, function, sink_cwe, depth + 1)
+                classify_with_depth(operand, source, function, sink_cwe, depth + 1, scope)
             {
                 return tainted;
             }
@@ -879,7 +922,7 @@ fn classify_with_depth(
         if let Some((inputs, same_text)) = java_value_inputs(node, source) {
             if !inputs.is_empty() {
                 let folded = combine_all(inputs.into_iter().map(|input| {
-                    classify_with_depth(input, source, function, sink_cwe, depth + 1)
+                    classify_with_depth(input, source, function, sink_cwe, depth + 1, scope)
                 }));
                 match folded {
                     Taint::Constant => return Taint::Constant,
@@ -896,6 +939,19 @@ fn classify_with_depth(
         let name = text(node, source);
         let formal_parameter =
             function.is_some_and(|function| is_parameter(function, source, name));
+        // Inside a followed call, a parameter is what the caller passed.
+        #[cfg(feature = "grammar-java")]
+        if formal_parameter {
+            if let (Some(bound), Some(function)) = (scope.bound, function) {
+                if bound.function == function.id() {
+                    if let Some(assessed) = java_parameter_position(function, source, name)
+                        .and_then(|position| bound.arguments.get(position))
+                    {
+                        return *assessed;
+                    }
+                }
+            }
+        }
         #[cfg(feature = "grammar-java")]
         // The local proof has no parameter bindings. Java also forbids a
         // local declaration from shadowing this function's parameter, so
@@ -927,7 +983,15 @@ fn classify_with_depth(
                 origin: Origin::Parameter,
             };
         }
-        return resolve_binding(function, source, name, node.start_byte(), sink_cwe, depth);
+        return resolve_binding(
+            function,
+            source,
+            name,
+            node.start_byte(),
+            sink_cwe,
+            depth,
+            scope,
+        );
     }
 
     Taint::Unknown
@@ -1000,6 +1064,19 @@ fn java_value_inputs<'tree>(call: Node<'tree>, source: &str) -> Option<(Vec<Node
         "method_invocation" => {
             let name = text(call.child_by_field_name("name")?, source);
             let object = call.child_by_field_name("object")?;
+            // `new StringBuilder(text).toString()` is `text`. Only a builder
+            // made right there: one held in a variable may have been appended
+            // to, which no assignment records.
+            if name == "toString" && object.kind() == "object_creation_expression" {
+                let mut cursor = object.walk();
+                let bodiless = !object
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "class_body");
+                let built = simple(object.child_by_field_name("type")?);
+                if bodiless && matches!(built.as_str(), "StringBuilder" | "StringBuffer") {
+                    return Some((own_arguments(object), true));
+                }
+            }
             let receiver = simple(object);
             if JAVA_STATIC_VALUE_CALLS.contains(&(receiver.as_str(), name)) {
                 return Some((own_arguments(call), name == "valueOf"));
@@ -1016,25 +1093,95 @@ fn java_value_inputs<'tree>(call: Node<'tree>, source: &str) -> Option<(Vec<Node
     }
 }
 
-/// A same-file Java helper's result, when every `return` in it is constant or
-/// sanitized for this sink. `None` for anything less certain.
+/// The result of a Java call whose targets are known: a method in this file
+/// that nothing overrides, or methods in other files the project index says
+/// the call reaches. Each target's `return`s are classified with its
+/// parameters bound to this call's arguments, and the targets are folded
+/// together. `None` unless that settles the call.
 #[cfg(feature = "grammar-java")]
-fn java_helper_returns(
+fn java_evaluate_call(
     call: Node<'_>,
     source: &str,
+    function: Option<Node<'_>>,
     sink_cwe: Option<&str>,
     depth: usize,
+    scope: Scope<'_>,
 ) -> Option<Taint> {
-    let target = super::java_values::resolve_call(call, source)?;
-    let body = target.child_by_field_name("body")?;
+    if scope.calls >= MAX_FOLLOWED_CALLS || *call.language() != tree_sitter_java::LANGUAGE.into() {
+        return None;
+    }
+    let arguments = own_arguments(call);
+    let bind = || -> Vec<Taint> {
+        arguments
+            .iter()
+            .map(|argument| {
+                classify_with_depth(*argument, source, function, sink_cwe, depth + 1, scope)
+            })
+            .collect()
+    };
+    let folded = if let Some(target) = super::java_values::resolve_call(call, source) {
+        let bound = bind();
+        java_followed(target, source, &bound, sink_cwe, depth, scope)?
+    } else {
+        let project = scope.project?;
+        let targets = project.callees(call, source)?;
+        let bound = bind();
+        let mut results = Vec::with_capacity(targets.len());
+        for target in &targets {
+            results.push(project.with_method(target, |method, callee_source| {
+                java_followed(method, callee_source, &bound, sink_cwe, depth, scope)
+            })??);
+        }
+        combine_all(results.into_iter())
+    };
+    matches!(
+        folded,
+        Taint::Constant
+            | Taint::Sanitized { .. }
+            | Taint::Tainted {
+                origin: Origin::External
+            }
+    )
+    .then_some(folded)
+}
+
+/// Every `return` of `method` classified with its parameters bound to
+/// `bound`, folded; `None` for a `return;` or a method that never returns.
+#[cfg(feature = "grammar-java")]
+fn java_followed(
+    method: Node<'_>,
+    source: &str,
+    bound: &[Taint],
+    sink_cwe: Option<&str>,
+    depth: usize,
+    scope: Scope<'_>,
+) -> Option<Taint> {
+    if java_parameter_count(method)? != bound.len() {
+        return None;
+    }
+    let scope = Scope {
+        project: scope.project,
+        bound: Some(Bound {
+            function: method.id(),
+            arguments: bound,
+        }),
+        calls: scope.calls + 1,
+    };
+    let body = method.child_by_field_name("body")?;
     let mut values = Vec::new();
     let mut pending = vec![body];
     while let Some(node) = pending.pop() {
         match node.kind() {
             // A nested class or lambda returns from itself.
             "class_body" | "lambda_expression" => continue,
-            // `return;` in a String helper would not compile; refuse anyway.
-            "return_statement" => values.push(node.named_child(0)?),
+            "return_statement" => {
+                let mut cursor = node.walk();
+                let value = node
+                    .named_children(&mut cursor)
+                    .find(|child| !child.kind().ends_with("comment"));
+                // `return;`: nothing a caller could use.
+                values.push(value?);
+            }
             _ => {
                 let mut cursor = node.walk();
                 pending.extend(node.named_children(&mut cursor));
@@ -1044,12 +1191,41 @@ fn java_helper_returns(
     if values.is_empty() {
         return None;
     }
-    let folded = combine_all(
-        values
-            .into_iter()
-            .map(|value| classify_with_depth(value, source, Some(target), sink_cwe, depth + 1)),
-    );
-    matches!(folded, Taint::Constant | Taint::Sanitized { .. }).then_some(folded)
+    Some(combine_all(values.into_iter().map(|value| {
+        classify_with_depth(value, source, Some(method), sink_cwe, depth + 1, scope)
+    })))
+}
+
+/// The number of declared parameters, or `None` for varargs.
+#[cfg(feature = "grammar-java")]
+fn java_parameter_count(method: Node<'_>) -> Option<usize> {
+    let parameters = method.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let mut count = 0;
+    for parameter in parameters.named_children(&mut cursor) {
+        match parameter.kind() {
+            "formal_parameter" => count += 1,
+            kind if kind.ends_with("comment") => {}
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+/// Where `name` sits among a Java method's parameters.
+#[cfg(feature = "grammar-java")]
+fn java_parameter_position(method: Node<'_>, source: &str, name: &str) -> Option<usize> {
+    let parameters = method.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let position = parameters
+        .named_children(&mut cursor)
+        .filter(|parameter| parameter.kind() == "formal_parameter")
+        .position(|parameter| {
+            parameter
+                .child_by_field_name("name")
+                .is_some_and(|declared| text(declared, source) == name)
+        });
+    position
 }
 
 /// Fold the assessments of every argument in a call into one.
@@ -1383,6 +1559,7 @@ fn bound_value<'tree>(node: Node<'tree>, source: &str, name: &str) -> Option<Nod
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_binding(
     function: Node<'_>,
     source: &str,
@@ -1390,6 +1567,7 @@ fn resolve_binding(
     before: usize,
     sink_cwe: Option<&str>,
     depth: usize,
+    scope: Scope<'_>,
 ) -> Taint {
     /// What a scope scan needs to know, grouped so the signature stays legible.
     struct Query<'a> {
@@ -1400,9 +1578,10 @@ fn resolve_binding(
         before: usize,
         sink_cwe: Option<&'a str>,
         depth: usize,
+        scope: Scope<'a>,
     }
 
-    fn scan_scope(scope: Node<'_>, query: &Query<'_>, result: &mut Option<Taint>) {
+    fn scan_scope(region: Node<'_>, query: &Query<'_>, result: &mut Option<Taint>) {
         let Query {
             function,
             source,
@@ -1410,13 +1589,20 @@ fn resolve_binding(
             before,
             sink_cwe,
             depth,
+            scope,
         } = *query;
-        walk(scope, &mut |node| {
+        walk(region, &mut |node| {
             if let Some(value) = bound_value(node, source, name) {
                 // A definition after the use cannot be the one that reaches it.
                 if value.start_byte() <= before {
-                    let taint =
-                        classify_with_depth(value, source, Some(function), sink_cwe, depth + 1);
+                    let taint = classify_with_depth(
+                        value,
+                        source,
+                        Some(function),
+                        sink_cwe,
+                        depth + 1,
+                        scope,
+                    );
                     // Any tainted reaching definition wins: over-approximating
                     // toward reporting is the safe direction.
                     *result = Some(match *result {
@@ -1437,6 +1623,7 @@ fn resolve_binding(
         before,
         sink_cwe,
         depth,
+        scope,
     };
     let mut result = None;
     scan_scope(function, &query, &mut result);
@@ -1535,7 +1722,7 @@ mod tests {
     /// what decides whether a transform counts as sanitizing it.
     fn taint_for_cwe(source: &str, language: &str, needle: &str, cwe: Option<&str>) -> Taint {
         let offset = source.find(needle).expect("needle present in fixture");
-        syntax::parse(source, language).taint_at(source, offset, cwe)
+        syntax::parse(source, language).taint_at(source, offset, cwe, Scope::default())
     }
 
     // ------------------------------------------------------------ constants
@@ -2219,7 +2406,7 @@ mod php_taint_tests {
 
     fn taint_of(source: &str, language: &str, needle: &str) -> Taint {
         let offset = source.find(needle).expect("needle present in fixture");
-        syntax::parse(source, language).taint_at(source, offset, None)
+        syntax::parse(source, language).taint_at(source, offset, None, Scope::default())
     }
 
     #[test]

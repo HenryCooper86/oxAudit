@@ -74,21 +74,32 @@ regressed from 112 to 132 false positives on `main` before this work, because
 unresolved values are now reported as unknown rather than cleared. Resolving those
 values removed the regression. By category, false positives were:
 
-| Category | Baseline FP | 2026-12-09 FP |
-| --- | --- | --- |
-| cmdi | 125 | 116 |
-| sqli | 212 | 59 |
-| xss | 179 | 39 |
-| pathtraver | 112 | 37 |
-| ldapi | 31 | 10 |
-| xpathi | 16 | 2 |
-| trustbound | 14 | 4 |
+| Category | Baseline FP | Value proofs | Cross-file calls |
+| --- | --- | --- | --- |
+| cmdi | 125 | 116 | 74 |
+| sqli | 212 | 59 | 11 |
+| xss | 179 | 39 | 12 |
+| pathtraver | 112 | 37 | 12 |
+| ldapi | 31 | 10 | 4 |
+| xpathi | 16 | 2 | 1 |
+| trustbound | 14 | 4 | 2 |
+| **Covered total** | **689** | **267** | **116** |
 
-Most of the remaining false positives come from values produced by a helper in
-another file (`ThingFactory`, `getTheParameter`, `Utils.getOSCommandString`).
-The analysis is intraprocedural within one file and reports them as unknown. The
-committed baseline is unchanged; raising it needs a reviewed measurement from a
-clean working tree.
+The "value proofs" column is the Java value-proof work. The "cross-file calls"
+column adds following Java calls into the application's other files. Both
+measurements keep 1,356 true positives and 59 false negatives. The scorer indexes
+the application's `src/main/java` the way a scan of the whole project does, so a
+servlet is judged with `helpers/SeparateClassRequest` and `helpers/Thing1`
+readable.
+
+Most remaining command-injection false positives are not about other files:
+- 38 pass `new File(System.getProperty("user.dir"))` as the working directory,
+  which is a launch-time value and stays unknown.
+- 15 build the command with `new ProcessBuilder()` and a later `pb.command(...)`.
+- 15 run the path `getInsecureOSCommandString` resolves from the class path.
+
+The committed baseline is unchanged; raising it needs a reviewed measurement from
+a clean working tree.
 
 Workflow artifacts retain raw JSON, provenance, command receipts, the per-category
 comparisons and local performance JSON for 90 days, including a comparison that
