@@ -38,6 +38,24 @@ lists what each release ships.
 
 ### Fixed
 
+- The bearer-token rule no longer reads a TypeScript field declaration such as
+  `authorization: TemplateAuthorizationRecord | null` as a token. A value made
+  only of capitalised words is a type name; tokens with digits or symbols, or
+  capitals that do not open a lowercase run, are still reported.
+- JavaScript path traversal is no longer reported for a path that is only
+  compared, as in Node's main-module test
+  `path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)`. A path
+  passed to a filesystem call, stored, or used any other way is still reported.
+- `tools/cli-performance.mjs` and `tools/record-quality-benchmark.mjs` hash the
+  CLI before measuring it and refuse to write a receipt if the binary changed
+  during the run. They hashed it only afterwards, so a rebuild mid-run produced
+  a receipt naming a binary that was never measured (CodeQL
+  `js/file-system-race`).
+- Two test fixtures that GitHub secret scanning reported (a sample Google API
+  key and a sample Telegram bot token) are assembled from pieces, so no
+  credential-shaped literal remains in the source. The self-scan's remaining
+  test and fixture credentials have reviewed, expiring suppressions in
+  `.oxaudit/policy.json`, and the self-scan reports no active findings.
 - Monospace fields (paths, hosts, ignored folders, live-scan targets) no longer
   let the macOS webview turn typed straight quotes into curly ones, or
   autocorrect and capitalize what is typed.

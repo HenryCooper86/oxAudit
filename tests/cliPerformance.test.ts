@@ -70,3 +70,17 @@ test("owned workloads keep source, nested archive, saved image and synthetic dep
 for (const [fault, error] of [["coverage", /source coverage/], ["receipt", /advisory coverage/], ["finding-identity", /source finding identities/], ["native-identity", /native fixture identities/], ["dependency-identity", /dependency fixture identities/]] as const) test(`performance rejects ${fault} rather than publishing incomplete population evidence`, async () => {
   await assert.rejects(exercise(fault), error);
 });
+
+test("a binary replaced while it was measured is refused rather than attributed", async () => {
+  const { createHash } = await import("node:crypto");
+  const { unchanged } = await import("../tools/cli-performance.mjs");
+  const owned = await mkdtemp(path.join(tmpdir(), "oxaudit-unchanged-"));
+  try {
+    const binary = path.join(owned, "cli");
+    await writeFile(binary, "first build");
+    const before = createHash("sha256").update("first build").digest("hex");
+    assert.equal(await unchanged(binary, before), before);
+    await writeFile(binary, "second build");
+    await assert.rejects(unchanged(binary, before), /changed while it was being measured/);
+  } finally { await rm(owned, { recursive: true, force: true }); }
+});

@@ -240,6 +240,302 @@
       "state": "suppressed",
       "reason": "The finding UI renders the literal category label Secret; it does not embed credential data.",
       "expiresAt": "2027-08-24T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "anthropic-api-key",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "src-tauri/src/cli/mod.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "src-tauri/src/cli/staged.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "src-tauri/src/commands/history_tests.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "src-tauri/src/history.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "src-tauri/tests/cli_end_to_end.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "aws-access-key-id",
+      "pathPattern": "tools/check-json-order-parity.mjs",
+      "state": "suppressed",
+      "reason": "Fixture secrets that the JSON-order parity check plants in its own temporary repositories to compare secret findings across builds.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "docs/superpowers/plans/2026-11-02-audit-gap-fixes.md",
+      "state": "suppressed",
+      "reason": "An illustrative connection string in a planning document, not a credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/crates/oxaudit-nuclei/src/tests/http_tests.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/src/commands/template.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/src/livenet/tests/exchange_tests.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/src/livenet/tests/scope_tests.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/src/scanners/secrets.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/src/server/dispatch.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/src/template/live.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src-tauri/tests/cli_end_to_end.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "basic-auth-url",
+      "pathPattern": "src/pages/SettingsPage.test.tsx",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "datadog-api-key",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "generic-password",
+      "pathPattern": "src-tauri/crates/oxaudit-yara/tests/rules.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "generic-password",
+      "pathPattern": "src-tauri/tests/cli_end_to_end.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "github-token",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "github-token",
+      "pathPattern": "src-tauri/tests/cli_end_to_end.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "github-token",
+      "pathPattern": "tools/check-json-order-parity.mjs",
+      "state": "suppressed",
+      "reason": "Fixture secrets that the JSON-order parity check plants in its own temporary repositories to compare secret findings across builds.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "js-exec-concat",
+      "pathPattern": "tests/ci/ciTemplates.test.ts",
+      "state": "suppressed",
+      "reason": "CI template tests: files are read from a fixed list in the repository, and the glibc check runs through execFile with an argument vector, not a shell.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "js-path-traversal",
+      "pathPattern": "tests/ci/ciTemplates.test.ts",
+      "state": "suppressed",
+      "reason": "CI template tests: files are read from a fixed list in the repository, and the glibc check runs through execFile with an argument vector, not a shell.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "js-path-traversal",
+      "pathPattern": "tools/check-json-order-parity.mjs",
+      "state": "suppressed",
+      "reason": "A maintainer script writing under a directory named on its own command line or created by the script itself; the operator choosing the path is the intended use.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "js-path-traversal",
+      "pathPattern": "tools/cli-performance.mjs",
+      "state": "suppressed",
+      "reason": "A maintainer script writing under a directory named on its own command line or created by the script itself; the operator choosing the path is the intended use.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "js-path-traversal",
+      "pathPattern": "tools/compare-quality-benchmark.mjs",
+      "state": "suppressed",
+      "reason": "A maintainer script writing under a directory named on its own command line or created by the script itself; the operator choosing the path is the intended use.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "json-credential",
+      "pathPattern": "src-tauri/src/adapters/reporting/schemas/cyclonedx-1.6.json",
+      "state": "suppressed",
+      "reason": "The vendored CycloneDX 1.6 JSON schema: the description text of its password field, not a value.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "json-credential",
+      "pathPattern": "src-tauri/src/scanners/mod.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "json-credential",
+      "pathPattern": "src-tauri/src/server/dispatch.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "jwt-token",
+      "pathPattern": "src-tauri/crates/oxaudit-nuclei/src/tests/dsl_tests.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "openai-api-key",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "slack-token",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "slack-webhook",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
+    },
+    {
+      "kind": "suppression",
+      "ruleId": "stripe-key",
+      "pathPattern": "src-tauri/src/secrets_validation.rs",
+      "state": "suppressed",
+      "reason": "Synthetic credentials in test code. The tests feed secret-shaped values to the secret scanner, history scan, credential validation, redaction and proxy handling to prove they work; none is an issued credential.",
+      "expiresAt": "2027-12-09T00:00:00Z"
     }
   ]
 }

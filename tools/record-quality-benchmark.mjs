@@ -8,13 +8,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { suite as namedSuite } from "./fetch-external-benchmark.mjs";
 import { validateQualityEnvelope } from "./compare-quality-benchmark.mjs";
-import { measureCommand } from "./cli-performance.mjs";
+import { measureCommand, unchanged } from "./cli-performance.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const git = (directory, args) => execFileSync("git", ["-C", directory, ...args], { encoding: "utf8" }).trim();
 export async function recordQuality({ cli, cliArgs = [], corpus, output, suite = "java", expectedCommit = namedSuite(suite).commit }) {
   const { evaluator, expectations } = namedSuite(suite);
+  // Identify the binary before measuring it; the receipt is refused if it is
+  // replaced during the run, so the recorded hash names what was measured.
+  const cliSha256 = sha(await readFile(await realpath(cli)));
   cli = await realpath(cli); corpus = await realpath(corpus); output = path.resolve(output);
   const pin = git(corpus, ["rev-parse", "HEAD"]);
   assert.equal(pin, expectedCommit, "External corpus pin does not match the required commit");
@@ -34,7 +37,7 @@ export async function recordQuality({ cli, cliArgs = [], corpus, output, suite =
     assert.equal(measured.exit, 0, `External benchmark failed: ${measured.stderr}`);
     const report = JSON.parse(await readFile(raw, "utf8"));
     const result = { schemaVersion: 1, provenance: { benchmarkCommit: pin, evaluator, expectationsSha256: sha(await readFile(path.join(corpus, expectations))),
-      toolCommit: git(root, ["rev-parse", "HEAD"]), toolWorkingTreeDirty: git(root, ["status", "--porcelain"]).length > 0, cliSha256: sha(await readFile(cli)), measuredAt: new Date().toISOString() }, report };
+      toolCommit: git(root, ["rev-parse", "HEAD"]), toolWorkingTreeDirty: git(root, ["status", "--porcelain"]).length > 0, cliSha256: await unchanged(cli, cliSha256), measuredAt: new Date().toISOString() }, report };
     validateQualityEnvelope(result);
     await writeFile(path.join(output, "result.json"), JSON.stringify(result, null, 2) + "\n"); return result;
   } finally { for (const socket of sockets) socket.destroy(); await new Promise((resolve) => proxy.close(resolve)); }
