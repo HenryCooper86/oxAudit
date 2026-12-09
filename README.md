@@ -7,9 +7,13 @@ anywhere.**
 A desktop workbench and a command line over the same engine, so a finding in CI
 and a finding on a workstation are the same finding.
 
-<!-- SCREENSHOT: a populated Source Scan — findings list, one finding selected,
-     detail pane showing the review gates. 1440x900, both themes if practical.
-     Capture with `npm run tauri dev` against benchmarks/corpus. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/source-scan-dark.png">
+  <img src="docs/images/source-scan-light.png" width="900" alt="oxAudit Source Scan: fourteen findings from a small sample project on the left, with a Java SQL injection finding open on the right showing its CWE, the matched call, the surrounding code and review actions">
+</picture>
+
+<sub>The Source Scan screen on a small sample project written for this capture.
+Captured from the current <code>main</code> build in the browser workbench.</sub>
 
 ![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db)
 ![React 19](https://img.shields.io/badge/React-19-61dafb)
@@ -239,7 +243,7 @@ with a reason, an expiry, and a pull request.
 
 | Capability | What it does |
 |---|---|
-| **Source code scanning** | 79 dangerous-code patterns across JavaScript/TS, Python, Java, Go, C/C++, C#, Kotlin, Swift, PHP, Ruby, Rust, plus generic rules (eval, exec, SQL injection, unsafe deserialization, `shell=True`, `strcpy`, XXE, weak randomness, weak crypto, hardcoded passwords, …), each mapped to a CWE with remediation guidance, and flagged when that weakness class is actively exploited in the wild (CISA KEV) |
+| **Source code scanning** | 82 dangerous-code patterns across JavaScript/TS, Python, Java, Go, C/C++, C#, Kotlin, Swift, PHP, Ruby, Rust, plus generic rules (eval, exec, SQL injection, unsafe deserialization, `shell=True`, `strcpy`, XXE, weak randomness, weak crypto, hardcoded passwords, …), each mapped to a CWE with remediation guidance, and flagged when that weakness class is actively exploited in the wild (CISA KEV) |
 | **Infrastructure-as-code scanning** | 14 misconfiguration rules across Dockerfiles, Terraform, Kubernetes manifests, and GitHub Actions workflows — unpinned base images and actions, `curl \| sh` installs, credentials copied into image layers, public S3 buckets and RDS instances, wildcard IAM policies, security groups open to `0.0.0.0/0`, privileged containers, `hostPath` mounts, and `github.event.*` script injection — each mapped to a CWE with remediation, ranked as infrastructure findings even under `test/` directories |
 | **Secret scanning** | 40+ regex rules (AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI, Anthropic, npm/PyPI tokens, private keys, JWTs, bearer tokens, Telegram, Sentry, New Relic, Postman, Linear, Figma, Grafana, Square, Plaid, Datadog, Azure storage keys, generic high-entropy API keys/passwords…) with **Shannon entropy** filtering and placeholder suppression |
 | **Dependency scanning** | Parses `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `pom.xml`, pip requirements files (`requirements.txt`, variants such as `requirements-dev.txt`, `requirements/*.txt`, and files they include with `-r`), `gradle.lockfile`, `packages.lock.json`, .NET project files (`*.csproj`, `*.fsproj`, `*.vbproj`, with central versions from `Directory.Packages.props`), `poetry.lock`, `uv.lock`, `pdm.lock`, `go.mod`/`go.sum`, `bun.lock` (text; a lone binary `bun.lockb` is named in the notes), `deno.lock` (npm packages), `npm-shrinkwrap.json`, `gems.locked`, `mix.lock`, and `pubspec.lock`, and checks every pinned package against the **OSV** vulnerability database (batch queries, matching-package advisory range evidence, CVSS score computation from vector strings), then ranks findings using optional signals: CISA KEV, public exploit availability (Exploit-DB), EPSS, and whether the project's own source directly references the package (imports/requires across JavaScript/TS, Python, Rust, Go, Ruby, and PHP) — and for RustSec advisories, which name affected functions, whether this project's own sources reference those exact functions (measured scoping in docs/reachability-scoping.md: crates.io is the only OSV database that names functions, so it is the only one matched) — same exploitation signal as the binary scanner; alternatively answers from a [locally built advisory database](docs/advisory-database.md) with ecosystem-correct version matching and no network at all |
@@ -263,6 +267,17 @@ with a reason, an expiry, and a pull request.
 | **Inventory monitoring** | `oxaudit-cli monitor` re-matches stored dependency inventories against a refreshed advisory database and reports advisories the stored runs did not report — the overnight "which of my projects does this new CVE affect" loop as one cron line, with `--update` scoped to the ecosystems actually used, `--fail-on` gating, and an optional Slack-compatible webhook digest; stored runs are never modified |
 
 ## Screens
+
+<table>
+  <tr>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/project-home-dark.png"><img src="docs/images/project-home-light.png" alt="Dashboard for the sample project: the latest project check, open source findings by severity, and the actions to check, resume or open results"></picture></td>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/quality-lab-dark.png"><img src="docs/images/quality-lab-light.png" alt="Quality Lab scoring the pinned OWASP Benchmark for Java: precision, recall, false-positive rate and Youden index over covered categories, with a per-category table"></picture></td>
+  </tr>
+  <tr>
+    <td><sub><b>Dashboard</b>: the latest check of a project and what is still open.</sub></td>
+    <td><sub><b>Quality Lab</b>: the scanner scored against the OWASP Benchmark, in the app.</sub></td>
+  </tr>
+</table>
 
 - **Portfolio** — every known project with its latest evidence, staleness, and a re-scan cadence (hourly to monthly): scheduled scans run while the app is open, one at a time, through the same engine and enabled rule packs as a manual scan, and a failed or policy-blocked scheduled scan surfaces instead of silently skipping
 - **Dashboard** — overview and quick actions
@@ -696,14 +711,39 @@ The corpus above is written by the same people who write the rules. It answers
 100% on it proves less than the number looks like.
 
 The [OWASP Benchmark](https://owasp.org/www-project-benchmark/) is the
-counterweight: 2,740 generated Java servlets, each labelled vulnerable or safe
-by the project that generated them. It is fetched rather than vendored, because
-it is GPL-2.0 (oxAudit is Apache-2.0) and 239MB.
+counterweight: 2,740 generated Java servlets and 1,230 generated Python Flask
+handlers, each labelled vulnerable or safe by the project that generated them.
+Both are fetched rather than vendored, because they are GPL (oxAudit is
+Apache-2.0), and the scheduled benchmark workflow gates each against its own
+committed baseline.
 
 ```bash
-node tools/fetch-external-benchmark.mjs
-cargo run --release --bin oxaudit-cli -- external-benchmark
+node tools/fetch-external-benchmark.mjs                  # Java
+node tools/fetch-external-benchmark.mjs --suite python   # Python
+cargo run --release --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli -- \
+  external-benchmark --path benchmarks/external/owasp-benchmark
 ```
+
+**Where it stands now** (2026-12-09, covered categories, pinned commits):
+
+| Suite | Precision | Recall | False positive rate | Youden index |
+|---|---|---|---|---|
+| Java, committed baseline (2026-10-09) | 66.1% | 95.1% | 52.0% | 0.431 |
+| Java, current `main` | **92.1%** | **95.8%** | **8.8%** | **0.871** |
+| Python, first baseline | 56.9% | 33.1% | 14.5% | 0.186 |
+
+Java false positives fell from 689 to 116 with recall unchanged or better in
+every category. Two pieces of work did that: proving more values constant
+inside a method, and then following calls into the application's other files
+(see *Following calls across files* below). Python has neither yet, and its
+baseline says so plainly: command injection, SQL injection and weak randomness
+are never found, every `eval` and XML parser is flagged, and six of its
+fourteen categories have no Python rule. The
+[validation record](docs/quality-performance-validation.md) has the per-category
+figures for both suites.
+
+The rest of this section is the history of the Java results, kept because the
+mistakes it records are the useful part.
 
 The initial run covered six Java categories (1,998 cases). Adding rules for the
 remaining categories brought the scored population to all 2,740 cases:
@@ -775,12 +815,19 @@ String sql = "{call " + param + "}";                    // in another file
 connection.prepareCall(sql, TYPE_FORWARD_ONLY, ...);
 ```
 
-Telling those apart requires a cross-file call graph. oxAudit is
-intraprocedural on purpose — the limitation is stated above, and the reason is
-that a wrong call graph produces confident nonsense. So a share of this
-benchmark is not measuring accuracy oxAudit lacks; it is measuring an analysis
-oxAudit declines to attempt. Scores here are not comparable with a tool that
-builds one.
+Telling those apart requires following the call into another file. When this
+was written oxAudit stopped at the enclosing function, because a wrong call
+graph produces confident nonsense.
+
+**Following calls across files.** Java scans now index the application's types,
+methods and supertypes, and follow a call when its target is certain: a static
+method, the class a `new` expression builds, or every implementation of a
+declared project type. The callee's `return`s are read with the caller's
+arguments, so `getTheValue("x")` above is a constant and the case is quiet.
+Wherever the closed set of implementations could be wrong — an interface with
+none in the project, a library supertype, an overload, a proxy, a lambda that
+could implement the interface — the call is not followed and the finding
+stays.
 
 **The rest is real, and worth having found.** `sqli` scored 0 true positives
 out of 272, because `java-sql-concat` required the concatenation to appear
@@ -945,6 +992,10 @@ case; `getProperty`, `config.get`, and every framework's parameter helper have
 that shape. The trade was 28 reports a reviewer dismisses in a second against
 11 hidden SQL injections, so it was reverted. A test pins the shape, and names
 the measurement, so the same trade cannot be made again by accident.
+
+Following calls across files does not make that trade. It reads what the
+helper actually returns: `getTheParameter` returns `request.getParameter(key)`,
+which is request data whatever the key, so the case above is still reported.
 
 Two smaller findings from the same investigation *were* sound, and both fix
 real code even though the Benchmark cannot show it — its SQL values are never
@@ -1180,9 +1231,11 @@ Three limits, stated because they bound what the result means:
   misconfiguration rules. No grammar covers them yet, so nothing in them is
   suppressed on a guess — the rules anchor on the format's structure (block
   windows, line-anchored keys, `run:` lines) instead.
-- **Intraprocedural.** Analysis stops at the enclosing function. Following a
-  value across call boundaries needs a call graph, and a wrong one produces
-  confident nonsense.
+- **Mostly intraprocedural.** Analysis stops at the enclosing function, except
+  for Java calls whose target is certain: static methods, the class a `new`
+  expression builds, and every implementation of a declared project type. A
+  call whose set of targets could be wrong is not followed, so the finding
+  stays. Other languages do not follow calls yet.
 - **Undetermined keeps the finding.** Only a value *positively shown* to be
   constant is suppressed. Every case the analysis cannot decide is still
   reported — a false negative in a security scanner costs more than a false
