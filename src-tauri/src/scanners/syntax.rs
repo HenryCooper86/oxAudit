@@ -149,6 +149,7 @@ impl FileSyntax {
         offset: usize,
         sink_cwe: Option<&str>,
         index: usize,
+        scope: super::dataflow::Scope<'_>,
     ) -> super::dataflow::Taint {
         use super::dataflow::{self, Taint};
         let Some(tree) = &self.tree else {
@@ -171,7 +172,7 @@ impl FileSyntax {
             return Taint::Unknown;
         };
         let function = dataflow::enclosing_function(root, offset);
-        dataflow::classify_expression(*argument, content, function, sink_cwe)
+        dataflow::classify_expression(*argument, content, function, sink_cwe, scope)
     }
 
     /// Collapse hits of one rule that describe a single nested expression.
@@ -291,6 +292,7 @@ impl FileSyntax {
         content: &str,
         offset: usize,
         sink_cwe: Option<&str>,
+        scope: super::dataflow::Scope<'_>,
     ) -> super::dataflow::Taint {
         use super::dataflow::{self, Taint};
         let Some(tree) = &self.tree else {
@@ -317,11 +319,9 @@ impl FileSyntax {
         let function = dataflow::enclosing_function(root, offset);
         // One tainted argument taints the call: a fluent chain is a single
         // expression as far as an attacker is concerned.
-        dataflow::combine_all(
-            arguments.into_iter().map(|argument| {
-                dataflow::classify_expression(argument, content, function, sink_cwe)
-            }),
-        )
+        dataflow::combine_all(arguments.into_iter().map(|argument| {
+            dataflow::classify_expression(argument, content, function, sink_cwe, scope)
+        }))
     }
 }
 

@@ -44,6 +44,19 @@ lists what each release ships.
 
 ### Added
 
+- The OWASP Benchmark for Python as a second external quality benchmark:
+  1,230 Flask handlers labelled by the OWASP project. `oxaudit-cli
+  external-benchmark` and the Quality Lab recognise a Java or Python checkout
+  from its ground-truth file, and reports name the language whose rules
+  answered. `tools/fetch-external-benchmark.mjs` and
+  `tools/record-quality-benchmark.mjs` take `--suite java|python`, and the
+  scheduled benchmark workflow gates Python against its own baseline. That
+  first baseline shows a Youden index of 0.186 over the 816 cases in covered
+  categories: command injection, SQL injection and weak randomness are never
+  found, every `eval` and XML parser is flagged, and six categories have no
+  Python rule. See
+  [quality and performance validation](docs/quality-performance-validation.md#python-suite).
+
 - Assistant answers and the CVE briefing render tables, strikethrough and task
   lists (GitHub-flavoured markdown). Wide tables scroll inside the answer; raw
   HTML stays off and links still open only http, https and mailto addresses.
@@ -85,6 +98,45 @@ lists what each release ships.
 
 ### Changed
 
+- Java source scans follow calls into the project's other files. A scan indexes
+  every Java file it collects: types, methods, supertypes, and where lambdas
+  appear. A call to a static method of a project class, to a receiver
+  constructed as a project class, or to a variable declared as a project
+  interface or class is read in the file that declares the target. Its
+  `return`s are classified with its parameters bound to what the caller passed,
+  and every implementation in the project is folded together. Same-file helpers
+  now bind their arguments the same way. On the pinned OWASP Benchmark, covered
+  false positives fell from 267 to 116 with no true positive lost. SQL injection
+  fell from 59 to 11, cross-site scripting from 39 to 12, path traversal from
+  37 to 12, LDAP injection from 10 to 4, and command injection from 116 to 74.
+  This assumes that only the project implements a type the project declares, and
+  it declines when it cannot. It does not follow an interface nobody in the
+  project implements, a method a library supertype may supply, or an
+  overloaded, varargs or default method. It also declines an interface a lambda
+  could implement when a lambda in an undetermined place could be one, a project
+  that builds dynamic proxies, and an index that hit its budget or met a file
+  that did not parse. A declined call stays unknown and its finding is reported.
+- Java source scans report fewer findings that cannot be reached. On the pinned
+  OWASP Benchmark 1.2, false positives in the covered categories fell from 709
+  (689 in the committed baseline) to 267 with no true positive lost (1,356 found, 59 missed, as before). SQL
+  injection fell from 212 to 59, cross-site scripting from 179 to 39, path
+  traversal from 132 to 37 (undoing a regression from the committed baseline's
+  112), LDAP injection from 31 to 10, XPath injection
+  from 16 to 2 and trust boundary from 14 to 4. The local value proof now
+  follows `switch` statements on a known selector (with fallthrough and
+  `break`), branches that `return` or `throw`, `try (resources)` blocks, `List`
+  and `Map` locals read by literal index or key (including after `remove`),
+  string `charAt`, and private, static or `new X()` helpers declared in the
+  same file, evaluated with the caller's arguments. A same-file helper whose
+  every `return` is constant, or encoded for the sink in question, clears the
+  call. `new File(...)`, `Paths.get`, `String.valueOf` and text methods such as
+  `replace` are constant when every input is, and `toCharArray`/`toString`
+  keep an encoded value encoded. Anything the proof cannot settle (a helper in
+  another file, an overridable or overloaded method, a loop, an exhausted
+  budget) is still reported as before. Command injection improves only
+  slightly (125 to 116): most of its remaining cases build the command in a
+  helper class in another file, which this intraprocedural analysis does not
+  follow.
 - Dropdowns share the field styling (a chevron instead of the system arrow, the
   same border and hover as text fields), the Assistant composer shows focus with
   an accent border instead of a ring, and "Open Settings" from the Assistant,
@@ -140,6 +192,9 @@ lists what each release ships.
   label.
 
 ### Fixed
+
+- Java character literals such as `'/'` were read as unknown values, so
+  `path.replace('\\', '/')` kept a constant path from being proven constant.
 
 - The last navigation items no longer sit hidden behind the pinned Settings
   row on short windows: the tool list scrolls as one region above the footer.

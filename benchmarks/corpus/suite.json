@@ -12,10 +12,10 @@
     "creationMethod": "authored"
   },
   "counts": {
-    "fixtures": 235,
-    "positives": 108,
-    "negatives": 127,
-    "rules": 86
+    "fixtures": 243,
+    "positives": 112,
+    "negatives": 131,
+    "rules": 87
   },
   "targets": [
     {
@@ -1665,9 +1665,42 @@
       ]
     },
     {
+      "id": "java-path-traversal.negative.known-switch-selector",
+      "inputPath": "source/java-path-traversal__negative__known-switch-selector.java",
+      "inputSha256": "f538a4335a090791aff0336d84d9e13d4ee27b24d0f9ae92143ee9d476bf2ecc",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-path-traversal",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "java-path-traversal"
+        }
+      ]
+    },
+    {
       "id": "java-path-traversal.positive.decoded-cookie-path",
       "inputPath": "source/java-path-traversal__positive__decoded-cookie-path.java",
       "inputSha256": "7d6e8450bc9525bea4c62b3007beaf0d03610353a1fa67e0eac6fcb0a62a2d95",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-path-traversal",
+      "expected": [
+        {
+          "ruleId": "java-path-traversal",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "java-path-traversal.positive.map-value-from-request",
+      "inputPath": "source/java-path-traversal__positive__map-value-from-request.java",
+      "inputSha256": "249036cbccc00d23363c1cfbeeb213dc6a0686748ce2c51465468913dcb90b98",
       "language": "java",
       "scannerFamilies": [
         "source-pattern"
@@ -1710,6 +1743,39 @@
       "expected": [
         {
           "ruleId": "java-path-traversal",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "java-process-builder.negative.constant-argument-list",
+      "inputPath": "source/java-process-builder__negative__constant-argument-list.java",
+      "inputSha256": "3dbd9f7ccbbea55c5583477ef7287d2fc311feca6700eaf2f835c65a804c4564",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-process-builder",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "java-process-builder"
+        }
+      ]
+    },
+    {
+      "id": "java-process-builder.positive.request-argument-list",
+      "inputPath": "source/java-process-builder__positive__request-argument-list.java",
+      "inputSha256": "2cc960ea98537c22bc43a607844da8c35bada31353e2014b01eeef35f4bf6761",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-process-builder",
+      "expected": [
+        {
+          "ruleId": "java-process-builder",
           "minimum": 1
         }
       ],
@@ -1928,6 +1994,22 @@
       ]
     },
     {
+      "id": "java-sql-concat.negative.list-index-after-remove",
+      "inputPath": "source/java-sql-concat__negative__list-index-after-remove.java",
+      "inputSha256": "b343b547da893dec2205bc12d402fcb6808fb8b51a04c9bbc58e49cccecac664",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-sql-concat",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "java-sql-concat"
+        }
+      ]
+    },
+    {
       "id": "java-sql-concat.negative.parameterized-query",
       "inputPath": "source/java-sql-concat__negative__parameterized-query.java",
       "inputSha256": "79cacbcb83269f9f4656050f94ec72c53098f84b272f17d9304e5ee20c584326",
@@ -1997,6 +2079,23 @@
       "id": "java-sql-concat.positive.interpolated-template",
       "inputPath": "source/java-sql-concat__positive__interpolated-template.java",
       "inputSha256": "f47d2188f872365638b5f19962464e16df3b489ee9b93b6fc65169a671c621cc",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-sql-concat",
+      "expected": [
+        {
+          "ruleId": "java-sql-concat",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "java-sql-concat.positive.list-index-after-remove",
+      "inputPath": "source/java-sql-concat__positive__list-index-after-remove.java",
+      "inputSha256": "1a8b26fc7f8e8e023743ed358aa75f558f67890e35d47a1c670f07775ec68ce3",
       "language": "java",
       "scannerFamilies": [
         "source-pattern"
@@ -2322,6 +2421,39 @@
           "ruleId": "java-xss-response"
         }
       ]
+    },
+    {
+      "id": "java-xss-response.negative.encoding-helper",
+      "inputPath": "source/java-xss-response__negative__encoding-helper.java",
+      "inputSha256": "807fc44926ef2880bba513e5b34cf819b7d8eab0a76f4fcac8d7235a83d7181a",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-xss-response",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "java-xss-response"
+        }
+      ]
+    },
+    {
+      "id": "java-xss-response.positive.helper-with-raw-return",
+      "inputPath": "source/java-xss-response__positive__helper-with-raw-return.java",
+      "inputSha256": "2fdc85893fc536b06e51cb15ad1f7b64d06ee4fe6b4ab106b0198bab0bacc958",
+      "language": "java",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "java-xss-response",
+      "expected": [
+        {
+          "ruleId": "java-xss-response",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
     },
     {
       "id": "java-xss-response.positive.request-value",

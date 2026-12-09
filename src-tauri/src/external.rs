@@ -7,10 +7,13 @@
 //! than the number suggests.
 //!
 //! The [OWASP Benchmark](https://owasp.org/www-project-benchmark/) is the
-//! counterweight: 2,740 generated Java servlets, each labelled vulnerable or
-//! safe by the project that generated them, covering eleven weakness classes.
-//! It is fetched rather than vendored — it is GPL-2.0 and 239MB — so this
-//! module reads whatever `tools/fetch-external-benchmark.mjs` put on disk.
+//! counterweight: generated test cases, each labelled vulnerable or safe by
+//! the project that generated them. Two of its suites are scored (see
+//! [`SUITES`]): 2,740 Java servlets across eleven weakness classes and 1,230
+//! Python Flask handlers across fourteen. Both are fetched rather than
+//! vendored — they are GPL licensed — so this module reads whatever
+//! `tools/fetch-external-benchmark.mjs` put on disk, and recognises the suite
+//! from the ground-truth file the checkout carries.
 //!
 //! Two things about the result are worth stating before the number is:
 //!
@@ -28,6 +31,70 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+/// One OWASP Benchmark suite: where its ground truth and cases live, and
+/// which oxAudit language answers it.
+#[derive(Debug)]
+pub struct Suite {
+    /// Stable identifier, as `tools/fetch-external-benchmark.mjs --suite` names it.
+    pub id: &'static str,
+    /// Recorded in every report; a baseline only compares with the same suite.
+    pub name: &'static str,
+    /// The language name the rule table uses.
+    pub language: &'static str,
+    /// Shown to people: "Java", "Python".
+    pub display_language: &'static str,
+    /// The ground-truth CSV, relative to the checkout.
+    pub expectations: &'static str,
+    /// The directory holding one file per case, relative to the checkout.
+    pub cases: &'static str,
+    /// The case files' extension.
+    pub extension: &'static str,
+    /// What a scan of the whole application would index for project context,
+    /// as (directory relative to the checkout, extensions) pairs.
+    pub index: &'static [(&'static str, &'static [&'static str])],
+}
+
+/// Every suite this module can score. A checkout is recognised by the first
+/// suite whose ground-truth file it carries.
+pub const SUITES: &[Suite] = &[
+    Suite {
+        id: "java",
+        name: "OWASP Benchmark 1.2",
+        language: "java",
+        display_language: "Java",
+        expectations: "expectedresults-1.2.csv",
+        cases: "src/main/java/org/owasp/benchmark/testcode",
+        extension: "java",
+        // The servlets read algorithm names out of
+        // `src/main/resources/benchmark.properties`, and a servlet that calls
+        // `helpers/SeparateClassRequest.getTheValue` is scored with that
+        // helper readable, as it would be in a scan of the whole application.
+        index: &[
+            ("src/main/resources", &["properties"]),
+            ("src/main/java", &["java"]),
+        ],
+    },
+    Suite {
+        id: "python",
+        name: "OWASP Benchmark for Python 0.1",
+        language: "python",
+        display_language: "Python",
+        expectations: "expectedresults-0.1.csv",
+        cases: "testcode",
+        extension: "py",
+        // The handlers import `helpers/`, and `app.py` wires them up.
+        index: &[("", &["py", "properties"])],
+    },
+];
+
+/// Which suite the checkout at `root` holds.
+pub fn detect(root: &Path) -> Result<&'static Suite, ExternalError> {
+    SUITES
+        .iter()
+        .find(|suite| root.join(suite.expectations).is_file())
+        .ok_or_else(|| ExternalError::Missing(root.to_path_buf()))
+}
 
 /// One labelled test case.
 #[derive(Debug, Clone)]
@@ -51,7 +118,7 @@ impl fmt::Display for ExternalError {
         match self {
             ExternalError::Missing(path) => write!(
                 f,
-                "no OWASP Benchmark at {}\n\nFetch it with:\n  node tools/fetch-external-benchmark.mjs",
+                "no OWASP Benchmark at {}\n\nFetch it with:\n  node tools/fetch-external-benchmark.mjs [--suite java|python]",
                 path.display()
             ),
             ExternalError::Unreadable(message) => write!(f, "{message}"),
@@ -67,7 +134,9 @@ impl fmt::Display for ExternalError {
 /// CWE-328 (reversible one-way hash) where oxAudit reports the broader
 /// CWE-327 (broken crypto algorithm), and files predictable randomness under
 /// CWE-330 (insufficiently random values) where oxAudit reports the narrower
-/// CWE-338 (cryptographically weak PRNG). Treating a near-miss as a miss would
+/// CWE-338 (cryptographically weak PRNG). The Python suite files code
+/// injection under CWE-94 where oxAudit's `eval`/`exec` rules report its
+/// child CWE-95 (eval injection). Treating a near-miss as a miss would
 /// understate accuracy for a naming difference.
 const CWE_EQUIVALENTS: &[(u32, &[&str])] = &[
     (22, &["CWE-22"]),
@@ -75,10 +144,14 @@ const CWE_EQUIVALENTS: &[(u32, &[&str])] = &[
     (79, &["CWE-79"]),
     (89, &["CWE-89"]),
     (90, &["CWE-90"]),
+    (94, &["CWE-94", "CWE-95"]),
     (327, &["CWE-327"]),
     (328, &["CWE-328", "CWE-327"]),
     (330, &["CWE-330", "CWE-338"]),
     (501, &["CWE-501"]),
+    (502, &["CWE-502"]),
+    (601, &["CWE-601"]),
+    (611, &["CWE-611"]),
     (614, &["CWE-614"]),
     (643, &["CWE-643"]),
 ];
@@ -90,14 +163,16 @@ fn accepts(benchmark_cwe: u32, reported: &str) -> bool {
         .is_some_and(|(_, accepted)| accepted.contains(&reported))
 }
 
-/// Does oxAudit carry any rule that could answer this category?
+/// Does oxAudit carry any `language` rule that could answer this category?
 ///
 /// Asked of the rule table rather than hard-coded, so adding a Java LDAP rule
 /// moves a category from "not covered" to "covered" without editing this file
 /// — and so the coverage line can never drift from what actually ships.
-fn covered(benchmark_cwe: u32) -> bool {
+fn covered(language: &str, benchmark_cwe: u32) -> bool {
     crate::scanners::patterns::SOURCE_RULES.iter().any(|rule| {
-        rule.languages.contains(&"java") && !rule.cwe.is_empty() && accepts(benchmark_cwe, rule.cwe)
+        rule.languages.contains(&language)
+            && !rule.cwe.is_empty()
+            && accepts(benchmark_cwe, rule.cwe)
     })
 }
 
@@ -157,7 +232,8 @@ impl Counts {
 pub struct CategoryScore {
     pub category: String,
     pub cwe: u32,
-    /// False when oxAudit has no Java rule for this weakness class at all.
+    /// False when oxAudit has no rule in the suite's language for this
+    /// weakness class at all.
     pub covered: bool,
     #[serde(flatten)]
     pub counts: Counts,
@@ -167,6 +243,8 @@ pub struct CategoryScore {
 #[serde(rename_all = "camelCase")]
 pub struct ExternalReport {
     pub suite: String,
+    /// The language whose rules answer the suite, as shown to people.
+    pub language: String,
     pub cases: u32,
     /// Totals over the categories oxAudit has rules for.
     pub covered_totals: Counts,
@@ -177,12 +255,9 @@ pub struct ExternalReport {
     pub runtime_ms: u64,
 }
 
-/// Read the Benchmark's ground-truth CSV.
+/// Read the ground-truth CSV of the suite at `root`.
 pub fn load_expectations(root: &Path) -> Result<Vec<ExpectedCase>, ExternalError> {
-    let csv = root.join("expectedresults-1.2.csv");
-    if !csv.exists() {
-        return Err(ExternalError::Missing(root.to_path_buf()));
-    }
+    let csv = root.join(detect(root)?.expectations);
     let text = std::fs::read_to_string(&csv).map_err(|error| {
         ExternalError::Unreadable(format!("cannot read {}: {error}", csv.display()))
     })?;
@@ -191,6 +266,8 @@ pub fn load_expectations(root: &Path) -> Result<Vec<ExpectedCase>, ExternalError
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         // The first line is a header carrying the suite version as a comment.
+        // Its field count differs between suites, which is why it is skipped
+        // before the fields are counted.
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -239,51 +316,71 @@ pub fn load_expectations(root: &Path) -> Result<Vec<ExpectedCase>, ExternalError
     Ok(cases)
 }
 
-/// Every `.properties` file directly inside `directory`.
-fn properties_files(directory: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "properties"))
-        .collect()
+/// Every file under `directory` with one of `extensions`, sorted. Symbolic
+/// links are not followed, so the walk stays inside the benchmark checkout,
+/// and `.git` is skipped.
+fn files_under(directory: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if entry.file_name() != ".git" {
+                    pending.push(path);
+                }
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| extensions.contains(&ext))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Score every labelled case by running the real scanner over its source.
 pub fn score(root: &Path, cases: &[ExpectedCase]) -> Result<ExternalReport, ExternalError> {
     let started = std::time::Instant::now();
-    let sources = root.join("src/main/java/org/owasp/benchmark/testcode");
+    let suite = detect(root)?;
+    let sources = root.join(suite.cases);
     if !sources.is_dir() {
         return Err(ExternalError::Missing(root.to_path_buf()));
     }
 
-    // The benchmark's servlets read algorithm names out of
-    // `src/main/resources/benchmark.properties`, which is part of the
-    // application being scored. A real scan indexes whatever the target
-    // configures; this indexes the same thing for the same reason.
+    // The cases are part of an application, and a real scan indexes the whole
+    // application for project context: configuration values and the helpers
+    // the cases call. This indexes the same thing for the same reason.
+    let indexed: Vec<PathBuf> = suite
+        .index
+        .iter()
+        .flat_map(|(directory, extensions)| files_under(&root.join(directory), extensions))
+        .collect();
     let config = crate::scanners::config_values::ProjectConfig::from_paths(
-        properties_files(&root.join("src/main/resources"))
-            .iter()
-            .map(PathBuf::as_path),
+        indexed.iter().map(PathBuf::as_path),
     );
 
     let mut per_category: BTreeMap<String, CategoryScore> = BTreeMap::new();
 
     for case in cases {
-        let path = sources.join(format!("{}.java", case.name));
+        let file = format!("{}.{}", case.name, suite.extension);
+        let path = sources.join(&file);
         if !path.exists() {
             return Err(ExternalError::Missing(path));
         }
         let outcome = crate::scanners::scan_file_in_project(
-            &path,
-            &format!("{}.java", case.name),
-            // The generated servlets are a few kilobytes; this is headroom.
-            1024,
-            false,
-            true,
-            &config,
+            &path, &file, // The generated cases are a few kilobytes; this is headroom.
+            1024, false, true, &config,
         );
         let flagged = outcome.findings.iter().any(|finding| {
             finding
@@ -297,7 +394,7 @@ pub fn score(root: &Path, cases: &[ExpectedCase]) -> Result<ExternalReport, Exte
             .or_insert_with(|| CategoryScore {
                 category: case.category.clone(),
                 cwe: case.cwe,
-                covered: covered(case.cwe),
+                covered: covered(suite.language, case.cwe),
                 counts: Counts::default(),
             });
         entry.counts.record(case.vulnerable, flagged);
@@ -318,7 +415,8 @@ pub fn score(root: &Path, cases: &[ExpectedCase]) -> Result<ExternalReport, Exte
     }
 
     Ok(ExternalReport {
-        suite: "OWASP Benchmark 1.2".to_string(),
+        suite: suite.name.to_string(),
+        language: suite.display_language.to_string(),
         cases: cases.len() as u32,
         covered_totals,
         uncovered_totals,
@@ -429,6 +527,7 @@ mod tests {
         // Both are naming differences, not disagreements about the finding.
         assert!(accepts(328, "CWE-327"));
         assert!(accepts(330, "CWE-338"));
+        assert!(accepts(94, "CWE-95"));
         assert!(!accepts(89, "CWE-78"));
     }
 
@@ -440,11 +539,82 @@ mod tests {
         // these moved from uncovered to covered without this file being
         // edited — which is the point of reading the rule table.
         for cwe in [22, 78, 79, 89, 90, 327, 328, 330, 501, 614, 643] {
-            assert!(covered(cwe), "CWE-{cwe} should have a Java rule");
+            assert!(covered("java", cwe), "CWE-{cwe} should have a Java rule");
         }
         // A weakness oxAudit carries no rule for still reads as uncovered, so
         // the lookup is discriminating rather than answering yes to anything.
-        assert!(!covered(1004), "oxAudit has no HttpOnly rule");
+        assert!(!covered("java", 1004), "oxAudit has no HttpOnly rule");
+        // Coverage is per language: a Java rule does not cover a Python case.
+        assert!(covered("java", 90));
+        assert!(!covered("python", 90), "oxAudit has no Python LDAP rule");
+    }
+
+    /// Build a miniature Python suite shaped like the real one.
+    fn python_corpus(cases: &[(&str, &str, bool, u32, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("temporary corpus");
+        let sources = dir.path().join("testcode");
+        std::fs::create_dir_all(&sources).expect("source tree");
+        let mut csv = String::from(
+            "# test name, category, real vulnerability, cwe, Benchmark version: 0.1, 2026-01-9\n",
+        );
+        for (name, category, vulnerable, cwe, body) in cases {
+            csv.push_str(&format!("{name},{category},{vulnerable},{cwe}\n"));
+            std::fs::write(sources.join(format!("{name}.py")), body).expect("case source");
+        }
+        std::fs::write(dir.path().join("expectedresults-0.1.csv"), csv).expect("csv");
+        dir
+    }
+
+    #[test]
+    fn a_python_checkout_is_scored_as_the_python_suite_with_python_rules() {
+        let dir = python_corpus(&[
+            (
+                "BenchmarkTest00001",
+                "codeinj",
+                true,
+                94,
+                "from flask import request\n\ndef f():\n    eval(request.args.get('x'))\n",
+            ),
+            (
+                "BenchmarkTest00002",
+                "codeinj",
+                false,
+                94,
+                "def f():\n    return 1\n",
+            ),
+            (
+                "BenchmarkTest00003",
+                "ldapi",
+                true,
+                90,
+                "def f():\n    return 1\n",
+            ),
+        ]);
+        assert_eq!(detect(dir.path()).expect("suite").id, "python");
+        let cases = load_expectations(dir.path()).expect("expectations");
+        let report = score(dir.path(), &cases).expect("score");
+        assert_eq!(report.suite, "OWASP Benchmark for Python 0.1");
+        assert_eq!(report.language, "Python");
+        let codeinj = report
+            .categories
+            .iter()
+            .find(|score| score.category == "codeinj")
+            .expect("codeinj scored");
+        // CWE-95 eval findings answer the suite's CWE-94 category.
+        assert!(codeinj.covered);
+        assert_eq!(codeinj.counts.true_positives, 1);
+        assert_eq!(codeinj.counts.true_negatives, 1);
+        assert_eq!(report.uncovered_totals.false_negatives, 1);
+    }
+
+    #[test]
+    fn the_java_suite_keeps_its_name_so_existing_baselines_still_compare() {
+        let dir = corpus(&[("BenchmarkTest00001", "cmdi", true, 78, VULNERABLE_EXEC)]);
+        assert_eq!(detect(dir.path()).expect("suite").id, "java");
+        let cases = load_expectations(dir.path()).expect("expectations");
+        let report = score(dir.path(), &cases).expect("score");
+        assert_eq!(report.suite, "OWASP Benchmark 1.2");
+        assert_eq!(report.language, "Java");
     }
 
     #[test]

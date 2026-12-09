@@ -2,7 +2,7 @@
 
 The internal corpus remains a regression test authored with the rules. The
 scheduled [benchmark workflow](../.github/workflows/quality-benchmarks.yml)
-adds independently labelled OWASP Java cases and separately records owned local
+adds independently labelled OWASP Java and Python cases and separately records owned local
 CLI performance workloads. These checks do not establish external usability
 acceptance; participant observations belong in the [pilot protocol](pilot-validation.md).
 
@@ -59,12 +59,93 @@ regression. Previously undefined metrics cannot support a numeric comparison;
 recall, false positive rate and coverage still apply where defined. Comparison
 exits 0 on pass, 1 on regression, and 2 on incompatible/invalid evidence.
 
-Coverage means that a Java rule exists for the category, not that analysis is
+Coverage means that a rule in the suite's language exists for the category, not that analysis is
 complete. Several categories in the measured baseline flag most or all safe
 cases; their false positive rates and Youden scores remain visible. Improving one
 category cannot hide another category's regression. This scanner is not a full
 interprocedural taint analyzer, and the internal corpus's perfect score does not
 describe OWASP performance.
+
+A local measurement on 2026-12-09, after the Java value-proof work described in
+the changelog, passed against this baseline. Covered totals were 1,356 true
+positives, 267 false positives, 1,058 true negatives and 59 false negatives,
+compared with 1,346 / 689 / 636 / 69 in the committed baseline. Path traversal had
+regressed from 112 to 132 false positives on `main` before this work, because
+unresolved values are now reported as unknown rather than cleared. Resolving those
+values removed the regression. By category, false positives were:
+
+| Category | Baseline FP | Value proofs | Cross-file calls |
+| --- | --- | --- | --- |
+| cmdi | 125 | 116 | 74 |
+| sqli | 212 | 59 | 11 |
+| xss | 179 | 39 | 12 |
+| pathtraver | 112 | 37 | 12 |
+| ldapi | 31 | 10 | 4 |
+| xpathi | 16 | 2 | 1 |
+| trustbound | 14 | 4 | 2 |
+| **Covered total** | **689** | **267** | **116** |
+
+The "value proofs" column is the Java value-proof work. The "cross-file calls"
+column adds following Java calls into the application's other files. Both
+measurements keep 1,356 true positives and 59 false negatives. The scorer indexes
+the application's `src/main/java` the way a scan of the whole project does, so a
+servlet is judged with `helpers/SeparateClassRequest` and `helpers/Thing1`
+readable.
+
+Most remaining command-injection false positives are not about other files:
+- 38 pass `new File(System.getProperty("user.dir"))` as the working directory,
+  which is a launch-time value and stays unknown.
+- 15 build the command with `new ProcessBuilder()` and a later `pb.command(...)`.
+- 15 run the path `getInsecureOSCommandString` resolves from the class path.
+
+The committed baseline is unchanged; raising it needs a reviewed measurement from
+a clean working tree.
+
+### Python suite
+
+The workflow also fetches OWASP BenchmarkPython commit
+`f1291485808b66e20ddb6b01b10dc71b3df8c8ba` (suite version 0.1, GPL-3.0): 1,230
+generated Flask handlers across fourteen categories. It is recorded and compared
+with the same tools, contract and thresholds as the Java suite, under its own
+evaluator `owasp-python-cwe-v1`, so a Java result can never be compared with a
+Python baseline. The scorer recognises the suite from its
+`expectedresults-0.1.csv`, scores each `testcode/` handler, and indexes the
+checkout's Python files for project context. The suite files code injection under
+CWE-94, which oxAudit's `eval`/`exec` rules report as its child CWE-95; both are
+accepted.
+
+```bash
+node tools/fetch-external-benchmark.mjs --suite python
+node tools/record-quality-benchmark.mjs \
+  --cli ./src-tauri/target/release/oxaudit-cli \
+  --corpus benchmarks/external/owasp-benchmark-python \
+  --output /tmp/oxaudit-quality-python --suite python
+node tools/compare-quality-benchmark.mjs \
+  --result /tmp/oxaudit-quality-python/result.json \
+  --baseline benchmarks/baselines/owasp-python-f1291485.json \
+  --output /tmp/oxaudit-quality-python-comparison
+```
+
+The first measurement is the committed
+[Python baseline](../benchmarks/baselines/owasp-python-f1291485.json). It
+shows Python precision well below Java's. Covered categories hold 816 cases:
+precision 56.9%, recall 33.1%, false positive rate 14.5%, Youden index 0.186.
+Six categories (LDAP, open redirect, secure cookie, trust boundary, XPath and
+XSS: 414 cases, 153 of them vulnerable) have no Python rule at all.
+
+| Category | TP | FP | TN | FN | What the result says |
+| --- | --- | --- | --- | --- | --- |
+| cmdi | 0 | 0 | 7 | 13 | Rules exist but miss every case |
+| codeinj | 20 | 33 | 0 | 0 | Every `eval`/`exec` is flagged, safe or not |
+| deserialization | 18 | 12 | 24 | 0 | |
+| hash | 37 | 0 | 80 | 34 | Half the weak hashes are missed |
+| pathtraver | 16 | 10 | 93 | 49 | |
+| sqli | 0 | 0 | 11 | 5 | Rules exist but miss every case |
+| weakrand | 0 | 0 | 227 | 99 | Rule exists but misses every case |
+| xxe | 8 | 20 | 0 | 0 | Every parser is flagged, safe or not |
+
+Python analysis has none of the Java value proofs or cross-file following, so
+this baseline is the starting point for that work rather than a target.
 
 Workflow artifacts retain raw JSON, provenance, command receipts, the per-category
 comparisons and local performance JSON for 90 days, including a comparison that

@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SUITES } from "./fetch-external-benchmark.mjs";
 
+/** One per suite; a result only compares with a baseline of the same one. */
+const EVALUATORS = Object.values(SUITES).map((suite) => suite.evaluator);
 const countKeys = ["truePositives", "falsePositives", "trueNegatives", "falseNegatives"];
 const limits = { precision: "maxPrecisionDrop", recall: "maxRecallDrop", falsePositiveRate: "maxFalsePositiveRateIncrease", youdenIndex: "maxYoudenDrop" };
 const cases = (row) => countKeys.reduce((sum, key) => sum + row[key], 0);
@@ -18,7 +21,7 @@ export function validateQualityEnvelope(value) {
   assert.match(p?.benchmarkCommit ?? "", /^[0-9a-f]{40}$/, "Missing pinned benchmark commit");
   assert.match(p?.toolCommit ?? "", /^[0-9a-f]{40}$/, "Missing tool commit provenance");
   for (const key of ["expectationsSha256", "cliSha256"]) assert.match(p?.[key] ?? "", /^[0-9a-f]{64}$/, `Missing ${key}`);
-  assert.equal(p?.evaluator, "owasp-java-cwe-v1", "Unsupported benchmark evaluator");
+  assert.ok(EVALUATORS.includes(p?.evaluator), "Unsupported benchmark evaluator");
   assert.ok(typeof p.measuredAt === "string" && Number.isFinite(Date.parse(p.measuredAt)), "Missing measurement date");
   const r = value.report;
   assert.ok(typeof r?.suite === "string" && r.suite.length > 0, "Missing suite");

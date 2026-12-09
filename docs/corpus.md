@@ -36,3 +36,15 @@ flagged. Scanner tests also guard unequal boolean joins and exhausted local and
 step budgets. These remain contributor-authored regression scenarios; the
 pinned external measurement is recorded separately in
 [the alert and evidence validation report](alert-evidence-validation-2026-10-09.md).
+
+On 2026-12-09, eight more Java regressions, four negative and four positive,
+brought the corpus to 243 fixtures (112 expected-positive and 131
+expected-negative), with 121 true positives, zero false positives and zero false
+negatives. Each safe case has an unsafe twin: an encoding helper in the same file
+against one with a raw `return`, a `switch` on a known selector against a map
+entry that holds request data, a command list built from literals on both
+branches against one carrying a request value, and a list index that points at a
+literal after `remove(0)` against the index that points at the input. Scanner
+tests in `java_values.rs` and `scanners/mod.rs` add switch fallthrough, unknown
+selectors, escaping collections, overloaded, overridable and recursive helpers,
+helpers that return from a loop, and an encoder undone by `replace`.

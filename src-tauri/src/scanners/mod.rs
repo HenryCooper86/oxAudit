@@ -1,5 +1,6 @@
 pub mod config_values;
 pub mod dataflow;
+pub mod java_project;
 #[cfg(feature = "grammar-java")]
 mod java_values;
 pub mod patterns;
@@ -260,9 +261,11 @@ fn assess_sink(
         }
     }
 
+    // Calls into the target's other Java files are followed through its index.
+    let scope = dataflow::Scope::in_project(config.java());
     let taint = match patterns::sink_argument(rule_id) {
-        Some(index) => parsed.taint_of_argument(content, hit.offset, sink_cwe, index),
-        None => parsed.taint_at(content, hit.offset, sink_cwe),
+        Some(index) => parsed.taint_of_argument(content, hit.offset, sink_cwe, index, scope),
+        None => parsed.taint_at(content, hit.offset, sink_cwe, scope),
     };
 
     // Cleared outright: nobody can choose the value, or a transform covering
@@ -2242,6 +2245,98 @@ mod tests {
             !rules.iter().any(|rule| rule == "java-xss-response"),
             "{rules:?}"
         );
+    }
+
+    /// A servlet `doPost` with `body` after the request has been read into
+    /// `param`, plus any `helpers` declared beside it.
+    fn servlet(body: &str, helpers: &str) -> String {
+        format!(
+            "class S {{\n  public void doPost(javax.servlet.http.HttpServletRequest request, javax.servlet.http.HttpServletResponse response) throws Exception {{\n    String param = request.getParameter(\"q\");\n    {body}\n  }}\n  {helpers}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn a_same_file_helper_returning_an_encoded_value_clears_the_response_sink() {
+        let helper = "private static String clean(javax.servlet.http.HttpServletRequest request, String param) { String bar = org.owasp.esapi.ESAPI.encoder().encodeForHTML(param); return bar; }";
+        let cleared = servlet(
+            "String bar = clean(request, param);\n    response.getWriter().print(bar);",
+            helper,
+        );
+        assert!(!rules_firing("S.java", &cleared)
+            .iter()
+            .any(|rule| rule == "java-xss-response"));
+        // An HTML encoder says nothing about a query.
+        let query = format!(
+            "class Q {{\n  void run(java.sql.Statement statement, String input) throws Exception {{\n    String sql = \"SELECT * FROM t WHERE name = '\" + clean(input) + \"'\";\n    statement.execute(sql);\n  }}\n  {}\n}}\n",
+            "private static String clean(String param) { return org.owasp.esapi.ESAPI.encoder().encodeForHTML(param); }"
+        );
+        assert!(rules_firing("Q.java", &query)
+            .iter()
+            .any(|rule| rule == "java-sql-concat"));
+    }
+
+    #[test]
+    fn a_helper_with_one_raw_return_keeps_the_finding() {
+        let helper = "private static String clean(String param) { if (param.isEmpty()) return param; return org.owasp.esapi.ESAPI.encoder().encodeForHTML(param); }";
+        let source = servlet("response.getWriter().print(clean(param));", helper);
+        assert!(rules_firing("S.java", &source)
+            .iter()
+            .any(|rule| rule == "java-xss-response"));
+    }
+
+    #[test]
+    fn a_text_preserving_conversion_keeps_an_encoded_value_clear_but_a_rewrite_does_not() {
+        let encoded = "String bar = org.owasp.esapi.ESAPI.encoder().encodeForHTML(param);\n    ";
+        let converted = servlet(
+            &format!("{encoded}response.getWriter().write(bar.toCharArray(), 0, bar.length());"),
+            "",
+        );
+        assert!(!rules_firing("S.java", &converted)
+            .iter()
+            .any(|rule| rule == "java-xss-response"));
+        // Un-escaping after the encoder undoes it.
+        let rewritten = servlet(
+            &format!("{encoded}response.getWriter().print(bar.replace(\"&lt;\", \"<\"));"),
+            "",
+        );
+        assert!(rules_firing("S.java", &rewritten)
+            .iter()
+            .any(|rule| rule == "java-xss-response"));
+    }
+
+    #[test]
+    fn a_file_built_from_constants_is_not_a_traversal_but_one_from_the_request_is() {
+        // `'\\'` is a Java character literal, which used to read as unknown.
+        let constant = servlet(
+            "String name = Utils.TESTFILES_DIR.replace('\\\\', '/') + \"report.txt\";\n    java.io.FileInputStream in = new java.io.FileInputStream(new java.io.File(name));",
+            "",
+        );
+        assert!(!rules_firing("S.java", &constant)
+            .iter()
+            .any(|rule| rule == "java-path-traversal"));
+        let requested = servlet(
+            "String name = Utils.TESTFILES_DIR + param;\n    java.io.FileInputStream in = new java.io.FileInputStream(new java.io.File(name));",
+            "",
+        );
+        assert!(rules_firing("S.java", &requested)
+            .iter()
+            .any(|rule| rule == "java-path-traversal"));
+    }
+
+    #[test]
+    fn a_process_built_from_a_list_of_constants_is_not_command_injection() {
+        let build = |last: &str| {
+            servlet(
+                &format!("java.util.List<String> argList = new java.util.ArrayList<String>();\n    argList.add(\"sh\"); argList.add(\"-c\"); argList.add({last});\n    ProcessBuilder pb = new ProcessBuilder(argList);\n    pb.start();"),
+                "",
+            )
+        };
+        assert!(!rules_firing("S.java", &build("\"echo hello\""))
+            .iter()
+            .any(|rule| rule == "java-process-builder"));
+        assert!(rules_firing("S.java", &build("\"echo \" + param"))
+            .iter()
+            .any(|rule| rule == "java-process-builder"));
     }
 
     #[test]

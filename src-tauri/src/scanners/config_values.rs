@@ -22,6 +22,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+
+use super::java_project::JavaProject;
 
 /// A key defined once has a value; a key two files disagree about has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +40,9 @@ enum Resolution {
 #[derive(Debug, Default, Clone)]
 pub struct ProjectConfig {
     properties: BTreeMap<String, Resolution>,
+    /// The Java types and methods the target declares, so a call into
+    /// another of its files can be followed.
+    java: Arc<JavaProject>,
 }
 
 /// Past this a file is a data dump rather than configuration.
@@ -52,7 +58,11 @@ impl ProjectConfig {
     /// Fed from the file list rather than a fresh directory walk, so the
     /// index sees exactly the files the scan sees and inherits its exclusions.
     pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
-        let mut config = Self::default();
+        let paths: Vec<&Path> = paths.into_iter().collect();
+        let mut config = Self {
+            java: Arc::new(JavaProject::from_paths(paths.iter().copied())),
+            ..Self::default()
+        };
         for path in paths {
             if path
                 .extension()
@@ -70,6 +80,11 @@ impl ProjectConfig {
             config.absorb(&text);
         }
         config
+    }
+
+    /// The target's Java declarations, indexed across its files.
+    pub fn java(&self) -> &JavaProject {
+        &self.java
     }
 
     /// The value of `key`, when the target defines it exactly once.
