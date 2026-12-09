@@ -630,6 +630,37 @@ pub fn is_placeholder(value: &str) -> bool {
     false
 }
 
+/// A value spelled as capitalised words and nothing else, such as
+/// `TemplateAuthorizationRecord`: a type or class name, not a token.
+///
+/// `authorization: TemplateAuthorizationRecord | null` is a TypeScript field
+/// declaration, and the bearer-token rule's `authorization:` prefix reads it as
+/// a header. A random token almost never takes this shape: every capital must
+/// open a lowercase run, and there are no digits or symbols at all.
+fn is_type_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    let mut words = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_uppercase() {
+            return false;
+        }
+        let start = index;
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_lowercase() {
+            index += 1;
+        }
+        if index - start < 2 {
+            return false;
+        }
+        words += 1;
+    }
+    words >= 2
+}
+
 /// The password of `scheme://user:password@`, as matched by `basic-auth-url`.
 fn url_password(matched: &str) -> Option<&str> {
     let rest = matched.split_once("://")?.1;
@@ -681,7 +712,7 @@ pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHi
             } else {
                 is_placeholder(secret)
             };
-            if placeholder {
+            if placeholder || (rule.id == "bearer-token" && is_type_name(secret)) {
                 continue;
             }
             if rule.min_entropy > 0.0 {
@@ -783,6 +814,26 @@ mod tests {
             .into_iter()
             .map(|hit| SECRET_RULES[hit.rule_index].id)
             .collect()
+    }
+
+    #[test]
+    fn a_type_name_after_authorization_is_not_a_bearer_token() {
+        // A TypeScript field declaration, not a header.
+        for line in [
+            "  authorization: TemplateAuthorizationRecord | null;\n",
+            "  authorization: AuthorizationHeaderValue;\n",
+        ] {
+            assert!(!rule_ids(line).contains(&"bearer-token"), "{line}");
+        }
+        // A token keeps firing, including one that starts with a capital.
+        let token = format!("Q{}", mix(91, 32, ALNUM));
+        let line = format!("authorization: {token}\n");
+        assert!(rule_ids(&line).contains(&"bearer-token"), "{line}");
+        assert!(
+            !is_type_name("QXzyAbcdEfgh"),
+            "a capital that opens no lowercase run"
+        );
+        assert!(!is_type_name("Template2Record"));
     }
 
     fn samples() -> Vec<(&'static str, String)> {

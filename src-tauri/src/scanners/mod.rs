@@ -247,6 +247,21 @@ fn assess_sink(
         }
     }
 
+    // Building a path is not opening it. A `path.join`/`path.resolve` whose
+    // result is only compared, as in Node's main-module test
+    // `path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)`,
+    // reaches no filesystem call. The rule's `readFile(…)`-style sinks open
+    // the path, so they never take this exit.
+    if rule_id == "js-path-traversal"
+        && parsed.call_is_only_compared_at(content, hit.offset, &["join", "resolve"])
+    {
+        return SinkAssessment {
+            reportable: false,
+            gates: Vec::new(),
+            analysis: crate::models::AnalysisTier::Syntax,
+        };
+    }
+
     // A few rules are about *which* value reached the sink rather than who
     // chose it. An algorithm name that cannot be resolved is not evidence of
     // anything, so these stay silent rather than reporting on suspicion.
@@ -1536,6 +1551,40 @@ mod tests {
             .filter(|rule| *rule == "java-path-traversal")
             .count();
         assert_eq!(reported, 1, "one statement, one finding: {rules:?}");
+    }
+
+    #[test]
+    fn a_path_that_is_only_compared_is_not_a_traversal() {
+        // Node's main-module test builds a path from argv and compares it;
+        // no file is opened, so there is nothing to traverse.
+        for source in [
+            "import path from \"node:path\";\nimport { fileURLToPath } from \"node:url\";\n\
+             if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();\n",
+            "const path = require(\"path\");\nif ((path.resolve(process.argv[1])) !== __filename) process.exit(0);\n",
+        ] {
+            let rules = rules_firing("main.js", source);
+            assert!(
+                !rules.iter().any(|rule| rule == "js-path-traversal"),
+                "{source}: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_built_from_argv_and_used_is_still_a_traversal() {
+        // Every other use of the built path keeps the finding: passed to a
+        // filesystem call, stored, or compared only after a further call.
+        for source in [
+            "const fs = require(\"fs\"), path = require(\"path\");\nfs.readFileSync(path.join(\"/data\", process.argv[2]));\n",
+            "const path = require(\"path\");\nconst target = path.resolve(process.argv[2]);\nrequire(\"fs\").readFileSync(target);\n",
+            "const path = require(\"path\");\nif (path.join(\"/data\", process.argv[2]).length === 3) open(path.join(\"/data\", process.argv[2]));\n",
+        ] {
+            let rules = rules_firing("main.js", source);
+            assert!(
+                rules.iter().any(|rule| rule == "js-path-traversal"),
+                "{source}: {rules:?}"
+            );
+        }
     }
 
     #[test]

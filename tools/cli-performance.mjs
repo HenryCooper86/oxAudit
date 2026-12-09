@@ -11,6 +11,12 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+/** The binary's hash, after checking it still matches the one taken before measuring. */
+export async function unchanged(file, expectedSha256) {
+  const current = sha(await readFile(file));
+  assert.equal(current, expectedSha256, `${file} changed while it was being measured; its results cannot be attributed to one binary`);
+  return current;
+}
 export function parsePeakRss(stderr, platform = process.platform) {
   const match = platform === "darwin" ? stderr.match(/^\s*(\d+)\s+maximum resident set size\s*$/m) : platform === "linux" ? stderr.match(/^\s*Maximum resident set size \(kbytes\):\s*(\d+)\s*$/m) : null;
   const value = match ? Number(match[1]) * (platform === "linux" ? 1024 : 1) : null;
@@ -73,7 +79,10 @@ async function seedDependencyReceipt(dbPath, queryKeys, cwd, env) {
   assert.equal(result.exit, 0, `Synthetic receipt seed failed: ${result.stderr}`);
 }
 export async function runPerformance({ cli, cliArgs = [], keep = false, tempParent = tmpdir(), env = process.env }) {
-  assert.ok(cli, "Pass --cli PATH to a built CLI"); cli = await realpath(cli); await access(cli);
+  assert.ok(cli, "Pass --cli PATH to a built CLI"); cli = await realpath(cli);
+  // Identify the binary before measuring it, and refuse a receipt if it was
+  // replaced while the workloads ran: the hash must name what was measured.
+  const cliSha256 = sha(await readFile(cli));
   const recipeBytes = await readFile(path.join(root, "benchmarks/performance/workloads.json")), recipe = JSON.parse(recipeBytes);
   const temporaryDirectory = await mkdtemp(path.join(tempParent, "oxaudit-performance-"));
   const refusedRequests = [], sockets = new Set();
@@ -139,7 +148,7 @@ export async function runPerformance({ cli, cliArgs = [], keep = false, tempPare
       workloads.push({ ...receipt, argv: args, elapsedMs: measurement.elapsedMs, memory: measurement.memory, exit: measurement.exit, stderr: measurement.stderr, reportPath, observed });
     }
     let toolCommit = null; try { toolCommit = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { /* recorded unknown */ }
-    return { schemaVersion: 1, status: "passed", measuredAt: new Date().toISOString(), cli, cliVersion: version, cliSha256: sha(await readFile(cli)), toolCommit,
+    return { schemaVersion: 1, status: "passed", measuredAt: new Date().toISOString(), cli, cliVersion: version, cliSha256: await unchanged(cli, cliSha256), toolCommit,
       environment: { platform: process.platform, architecture: arch(), osRelease: release(), cpu: cpus()[0]?.model ?? null, node: process.version },
       fixtureVersion: recipe.fixtureVersion, recipeSha256: sha(recipeBytes), temporaryDirectory, retained: keep, repetitions: 1,
       publicNetwork: "refusing loopback proxy for optional enrichment; never forwards requests; not an OS sandbox", refusedRequests, workloads,

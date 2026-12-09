@@ -267,6 +267,51 @@ impl FileSyntax {
         Some(dataflow::chain_arguments(call).len())
     }
 
+    /// Is the call named at `offset` a `<receiver>.<method>(…)` for one of
+    /// `methods`, whose result is only an operand of an equality comparison?
+    ///
+    /// A path that is compared is never opened. Node's test for "am I the
+    /// main module", `path.resolve(process.argv[1]) === fileURLToPath(…)`,
+    /// builds a path from argv and touches no file. Parentheses around the
+    /// call are looked through; anything else around it (an argument, an
+    /// assignment, a further member access) answers false, so the finding
+    /// stays.
+    pub fn call_is_only_compared_at(&self, content: &str, offset: usize, methods: &[&str]) -> bool {
+        use super::dataflow;
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        let Some(call) = dataflow::enclosing_call(tree.root_node(), offset) else {
+            return false;
+        };
+        if call.kind() != "call_expression" || !dataflow::names_the_call(call, offset) {
+            return false;
+        }
+        let named = call
+            .child_by_field_name("function")
+            .filter(|callee| callee.kind() == "member_expression")
+            .and_then(|callee| callee.child_by_field_name("property"))
+            .and_then(|property| content.get(property.byte_range()))
+            .is_some_and(|name| methods.contains(&name));
+        if !named {
+            return false;
+        }
+        let mut node = call;
+        while let Some(parent) = node.parent() {
+            if parent.kind() == "parenthesized_expression" {
+                node = parent;
+                continue;
+            }
+            return parent.kind() == "binary_expression"
+                && parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| {
+                        matches!(operator.kind(), "===" | "!==" | "==" | "!=")
+                    });
+        }
+        false
+    }
+
     /// Byte ranges of this file that exist only for tests.
     ///
     /// Path classification is right about which files are tests and says
