@@ -54,7 +54,9 @@ export function Dashboard() {
       </p>
       <ActiveProjectBar />
       <ProjectHome />
-      <section aria-label="Tools" className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))]">
+      {/* Tiles wrap at 320px and the last row stretches to fill it, so no row
+          ends in an empty cell (as on oxFuzz's dashboard). */}
+      <section aria-label="Tools" className="flex flex-wrap gap-3 *:min-w-0 *:flex-[1_1_320px]">
         {tools.map(([category, title, description, actionLabel, page]) => (
           <ToolLaunchCard
             key={page}

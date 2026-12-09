@@ -21,6 +21,27 @@ lists what each release ships.
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop workbench adopts oxFuzz's floating window shell. The sidebar,
+  top bar and status bar float as inset, rounded panels, so their borders no
+  longer meet in T-junctions, and the page scrolls between the bars. Page
+  toggles and the theme switch sit in one toolbar group. On macOS the window
+  buttons sit inside the floating sidebar, level with the top bar's controls.
+- No vertical scrollbar is drawn; every area still scrolls. Horizontal
+  scrollbars stay as a thin bar so wide tables and code still show that they
+  continue.
+- Status-bar labels stay neutral and the dot alone carries the state: hollow
+  when off or absent, a pulsing accent while working.
+- Recent projects that share a name show their parent folder after it, dimmed.
+- The Dashboard's tool tiles wrap without leaving an empty cell.
+
+### Fixed
+
+- Monospace fields (paths, hosts, ignored folders, live-scan targets) no longer
+  let the macOS webview turn typed straight quotes into curly ones, or
+  autocorrect and capitalize what is typed.
+
 ### Added
 
 - Assistant answers and the CVE briefing render tables, strikethrough and task

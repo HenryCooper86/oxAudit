@@ -53,13 +53,21 @@ function ThemeToggle(): JSX.Element | null {
   );
 }
 
-/** Page toggles registered through `useHeaderActions`, left of the theme button. */
-function PageActions(): JSX.Element | null {
+/** A hairline between toolbar groups, as in oxFuzz's top bar. */
+function ToolbarDivider(): JSX.Element {
+  return <span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-border-strong" />;
+}
+
+/**
+ * Page toggles registered through `useHeaderActions`, left of the theme
+ * button. `divided` closes the group with a hairline before the theme button.
+ */
+function PageActions({ divided }: { divided: boolean }): JSX.Element | null {
   const owners = useHeaderActionStore((state) => state.owners);
   const actions = useMemo(() => selectHeaderActions({ owners }), [owners]);
   if (actions.length === 0) return null;
   return (
-    <div data-header-actions className="flex items-center gap-1">
+    <div data-header-actions className="flex items-center gap-0.5">
       {actions.map((action) => {
         const { id, label, icon: Icon, pressed, controls, keyShortcuts, disabled, onSelect } = action;
         if (action.kind === "status") {
@@ -110,14 +118,17 @@ function PageActions(): JSX.Element | null {
           </HeaderToggle>
         );
       })}
+      {divided && <ToolbarDivider />}
     </div>
   );
 }
 
 /**
- * The shell header, after oxFuzz: sidebar toggle, the current page's icon and
- * title on the left; page toggles and the theme button on the right. It is the
- * window's drag region when the macOS title bar overlays the webview.
+ * The shell top bar, after oxFuzz's floating shell: an inset, rounded 40px
+ * bar level with the sidebar's top edge. Sidebar toggle, the current page's
+ * icon and title on the left; page toggles and the theme button as one
+ * toolbar group on the right. It is the window's drag region when the macOS
+ * title bar overlays the webview.
  */
 export function WorkbenchHeader({
   onOpenNavigation,
@@ -137,16 +148,17 @@ export function WorkbenchHeader({
   const meta = PAGE_META[page];
   const PageIcon = PAGE_ICONS[page];
   const Title = inSettings || SHELL_HEADING_PAGES.has(page) ? "h1" : "span";
+  const themeShown = useAppStore((state) => state.settings !== null);
 
   return (
     <header
       data-tauri-drag-region
-      className={`flex h-[52px] min-w-0 select-none items-center justify-between gap-3 border-b border-border bg-surface-primary pr-4 min-[900px]:pr-6 ${reserveTrafficLights ? "pl-[78px]" : "pl-4 min-[900px]:pl-6"}`}
+      className={`shell-panel mx-2 mt-2 flex h-10 min-w-0 select-none items-center justify-between gap-3 pr-1.5 ${reserveTrafficLights ? "pl-[80px]" : "pl-1.5"}`}
     >
-      <div className="flex min-w-0 items-center gap-3" data-tauri-drag-region>
+      <div className="flex min-w-0 items-center gap-2" data-tauri-drag-region>
         <span className="hidden max-[900px]:inline-flex">
           <HeaderToggle id="navigation-menu-button" label="Open navigation" onClick={onOpenNavigation}>
-            <Menu aria-hidden="true" size={18} />
+            <Menu aria-hidden="true" size={17} />
           </HeaderToggle>
         </span>
         <span className="inline-flex max-[900px]:hidden">
@@ -156,9 +168,10 @@ export function WorkbenchHeader({
             controls="primary-navigation"
             onClick={onToggleNavigation}
           >
-            <PanelLeft aria-hidden="true" size={18} />
+            <PanelLeft aria-hidden="true" size={17} />
           </HeaderToggle>
         </span>
+        <ToolbarDivider />
         {inSettings ? (
           /* oxFuzz's settings header: the section title, italic display, 17px. */
           <Title
@@ -169,12 +182,12 @@ export function WorkbenchHeader({
           </Title>
         ) : (
           <>
-            <span data-tauri-drag-region className="inline-flex shrink-0 text-text-secondary">
-              <PageIcon aria-hidden="true" size={18} strokeWidth={1.75} />
+            <span data-tauri-drag-region className="inline-flex shrink-0 text-text-muted">
+              <PageIcon aria-hidden="true" size={17} strokeWidth={1.75} />
             </span>
             <Title
               data-tauri-drag-region
-              className="min-w-0 truncate font-display text-[14px] font-medium text-text-secondary"
+              className="min-w-0 truncate font-display text-[13.5px] font-medium text-text-secondary"
             >
               {meta.title}
             </Title>
@@ -182,8 +195,8 @@ export function WorkbenchHeader({
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1">
-        <PageActions />
+      <div className="flex shrink-0 items-center gap-0.5">
+        <PageActions divided={themeShown} />
         <ThemeToggle />
       </div>
     </header>

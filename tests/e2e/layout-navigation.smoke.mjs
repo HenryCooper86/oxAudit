@@ -6,7 +6,7 @@
 // 900px/899px navigation boundary collapses/expands and drawers correctly.
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { test, expect, connectThroughGate, skipReadinessWizard } from "./helpers.mjs";
+import { SHELL_INSET, test, expect, connectThroughGate, skipReadinessWizard } from "./helpers.mjs";
 
 const FINDING_COUNT = 120;
 
@@ -177,7 +177,7 @@ test("long finding lists stay in the single workspace scroll; keyboard, reveal a
   await expect.poll(async () => (await inMainView(page, DETAIL_HEADING)).inView).toBe(true);
   await expect(listbox).toBeFocused();
   // Revealing the detail must not scroll the document/header out of place.
-  expect(await headerTop(page)).toBeCloseTo(0, 1);
+  expect(await headerTop(page)).toBeCloseTo(SHELL_INSET, 1);
 
   // Clicking a lower row renders its detail in view (no update above the
   // viewport).
@@ -189,7 +189,7 @@ test("long finding lists stay in the single workspace scroll; keyboard, reveal a
   await expect(page.locator(SELECTED_ROW)).toHaveAttribute("aria-posinset", String(pageSize));
   await expect(page.getByRole("heading", { name: "eval() usage", level: 2 })).toBeVisible();
   await expect.poll(async () => (await inMainView(page, DETAIL_HEADING)).inView).toBe(true);
-  expect(await headerTop(page)).toBeCloseTo(0, 1);
+  expect(await headerTop(page)).toBeCloseTo(SHELL_INSET, 1);
 
   // Paging forward returns the reader to the beginning of the results.
   await expect(page.locator(PAGINATION_STATUS)).toContainText(`Page 1 of ${pageCount}`);
@@ -200,7 +200,7 @@ test("long finding lists stay in the single workspace scroll; keyboard, reveal a
     return first.found && first.inView && first.top < first.mainTop + 60;
   }).toBe(true);
   const pagedShell = await shellGeometry(page);
-  expect(pagedShell.headerTop).toBeCloseTo(0, 1);
+  expect(pagedShell.headerTop).toBeCloseTo(SHELL_INSET, 1);
   expect(pagedShell.footerTop).toBeCloseTo(before.footerTop, 1);
 
   // A different tool must not inherit the long results' scroll offset.
@@ -285,7 +285,7 @@ test("navigation boundary: 900px show/hide control, nothing clipped at 700px, an
   expect(hiddenShell.docScrollHeight).toBeLessThanOrEqual(hiddenShell.docClientHeight + 1);
   expect(hiddenShell.docScrollWidth).toBeLessThanOrEqual(hiddenShell.docClientWidth + 1);
   expect(hiddenShell.rootScrollHeight).toBeLessThanOrEqual(hiddenShell.rootClientHeight + 1);
-  expect(hiddenShell.headerTop).toBeCloseTo(0, 1);
+  expect(hiddenShell.headerTop).toBeCloseTo(SHELL_INSET, 1);
 
   // The choice survives a reload.
   await page.reload();

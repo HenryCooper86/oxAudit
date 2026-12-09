@@ -4,7 +4,7 @@
 // the header toggles that open and close the Conversations and Activity
 // panels (docked at desktop width, a drawer at 899px), and a document that
 // never grows scrollbars of its own.
-import { test, expect, connectThroughGate, skipReadinessWizard } from "./helpers.mjs";
+import { SHELL_INSET, test, expect, connectThroughGate, skipReadinessWizard } from "./helpers.mjs";
 
 /** The document and #root stay inside the viewport. */
 function documentFits(page) {
@@ -77,10 +77,10 @@ for (const { width, height } of [
     await expect(sessions).toBeVisible();
     await expect(sessions.getByRole("button", { name: "New chat", exact: true })).toBeVisible();
     await expect(conversationsToggle).toHaveAttribute("aria-pressed", "true");
-    // oxFuzz's PanelShell: 320px against the right edge of the workspace.
+    // oxFuzz's floating PanelShell: 320px, inset 8px from the window's right edge.
     const dockBox = await page.locator("[data-assistant-panel]").boundingBox();
     expect(Math.round(dockBox.width)).toBe(320);
-    expect(Math.round(dockBox.x + dockBox.width)).toBe(width);
+    expect(Math.round(dockBox.x + dockBox.width)).toBe(width - SHELL_INSET);
     if (narrow) {
       // A drawer over the conversation, not a squeezed column.
       await expect(page.locator("[data-assistant-panel='drawer']")).toBeVisible();

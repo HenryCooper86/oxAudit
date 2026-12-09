@@ -12,9 +12,11 @@ import { StatusBar } from "./StatusBar";
 import { WorkbenchHeader } from "./WorkbenchHeader";
 
 /**
- * The workbench frame, following oxFuzz: a 240px sidebar that is either shown
- * or hidden (no icon rail), and a column of header (52px), workspace and
- * status bar (28px). Below 900px the sidebar becomes a drawer.
+ * The workbench frame, following oxFuzz's floating shell: a sidebar that is
+ * either shown or hidden (no icon rail), and a column of top bar, workspace
+ * and status bar. The sidebar, top bar and status bar float on the canvas as
+ * inset, rounded panels (`shell-panel`); the workspace scrolls between them.
+ * Below 900px the sidebar becomes a drawer.
  *
  * DOM contract (tests and overlay isolation depend on it):
  * `#root > div > section > footer`, `main#main-content` is the only vertical
@@ -119,7 +121,7 @@ export function AppShell({ children, onOpenCommands }: { children: React.ReactNo
       />
       <section
         inert={navigationOpen}
-        className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[52px_minmax(0,1fr)_28px] overflow-hidden"
+        className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden"
       >
         <WorkbenchHeader
           onOpenNavigation={() => setNavigationOpen(true)}
