@@ -56,6 +56,9 @@ test("a category recall regression fails even when another category improves", a
 for (const [name, change] of [
   ["changed pin", (r: ReturnType<typeof envelope>) => { r.provenance.benchmarkCommit = "d".repeat(40); }],
   ["changed ground truth", (r: ReturnType<typeof envelope>) => { r.provenance.expectationsSha256 = "d".repeat(64); }],
+  ["another suite's evaluator", (r: ReturnType<typeof envelope>) => { r.provenance.evaluator = "owasp-python-cwe-v1"; }],
+  ["an unknown evaluator", (r: ReturnType<typeof envelope>, b: ReturnType<typeof envelope>) => { r.provenance.evaluator = b.provenance.evaluator = "owasp-go-cwe-v1"; }],
+  ["another suite's name", (r: ReturnType<typeof envelope>) => { r.report.suite = "OWASP Benchmark for Python 0.1"; }],
   ["missing category", (r: ReturnType<typeof envelope>) => { r.report.categories.pop(); }],
   ["changed population", (r: ReturnType<typeof envelope>) => { r.report.categories[0].falseNegatives++; r.report.coveredTotals.falseNegatives++; r.report.cases++; }],
   ["incorrect totals", (r: ReturnType<typeof envelope>) => { r.report.coveredTotals.truePositives++; }],
@@ -88,6 +91,13 @@ test("new rule coverage reports the larger population while retaining the baseli
   assert.deepEqual(result.comparison.population, { allCases: 24, coveredCases: 24, uncoveredCases: 0, baselineCoveredCases: 20 });
   assert.equal(result.comparison.baselineCoveredPopulationCurrentMetrics.recall, 0.8);
   assert.equal(result.comparison.categories.find((item: { category: string }) => item.category === "httponly").status, "coverage-added");
+});
+test("a Python suite result compares with a Python suite baseline", async () => {
+  const result = await compare((r, b) => {
+    for (const side of [r, b]) { side.provenance.evaluator = "owasp-python-cwe-v1"; side.provenance.benchmarkCommit = "f1291485808b66e20ddb6b01b10dc71b3df8c8ba"; side.report.suite = "OWASP Benchmark for Python 0.1"; }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.comparison.status, "passed");
 });
 test("comparison refuses reuse of an artifact directory so old receipts cannot silently become a new run", async () => {
   const result = await compare(() => {}, true);

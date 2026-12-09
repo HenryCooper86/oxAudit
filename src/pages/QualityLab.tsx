@@ -84,8 +84,8 @@ export function QualityLabPage(): JSX.Element {
 }
 
 /** The GUI face of the CLI's `external-benchmark`: score a local OWASP
- *  Benchmark checkout. The path is the repository root whose
- *  expectedresults CSV carries the ground truth. */
+ *  Benchmark checkout, Java or Python. The path is the repository root whose
+ *  expectedresults CSV carries the ground truth and names the suite. */
 function ExternalBenchmarkPanel(): JSX.Element {
   const [path, setPath] = useState("");
   const [running, setRunning] = useState(false);
@@ -111,15 +111,16 @@ function ExternalBenchmarkPanel(): JSX.Element {
     <section aria-labelledby="external-benchmark-title" className="surface-card p-4">
       <h2 id="external-benchmark-title"><SectionLabel>External benchmark · OWASP Benchmark</SectionLabel></h2>
       <p className="mt-2 text-[12px] leading-relaxed text-text-secondary">
-        Score the scanner against the OWASP Benchmark Project's Java ground truth. Point this at a
-        local checkout of the Benchmark repository. Scoring a full checkout can take a while; the
-        figures count only the categories oxAudit has Java rules for, and say so for the rest.
+        Score the scanner against the OWASP Benchmark Project's ground truth. Point this at a
+        local checkout of its Java or Python repository; the suite is recognised from the checkout.
+        Scoring a full checkout can take a while; the figures count only the categories oxAudit
+        has rules for in that language, and say so for the rest.
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
         <Input
           aria-label="OWASP Benchmark repository path"
           className="min-w-[280px] flex-1 font-mono text-[12px]"
-          placeholder="/path/to/OWASP-Benchmark/Benchmark"
+          placeholder="/path/to/BenchmarkJava or /path/to/BenchmarkPython"
           value={path}
           onChange={(event) => setPath(event.target.value)}
           onKeyDown={(event) => {
@@ -153,7 +154,7 @@ function ExternalReportView({ report }: { report: ExternalBenchmarkReport }): JS
         <Metric label="Youden index" value={covered.youden === null ? "—" : covered.youden.toFixed(3)} />
       </MetricGrid>
       <p className="text-[12px] leading-relaxed text-text-secondary">
-        {report.suite} · {report.runtimeMs} ms. The Youden index (recall − false-positive rate) is
+        {report.suite} · {report.language} rules · {report.runtimeMs} ms. The Youden index (recall − false-positive rate) is
         the Benchmark's own score: flagging everything and flagging nothing both score zero.
       </p>
       {report.uncoveredTotals.trueNegatives + uncoveredVulnerable > 0 && (

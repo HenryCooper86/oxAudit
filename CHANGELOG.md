@@ -23,6 +23,19 @@ lists what each release ships.
 
 ### Added
 
+- The OWASP Benchmark for Python as a second external quality benchmark:
+  1,230 Flask handlers labelled by the OWASP project. `oxaudit-cli
+  external-benchmark` and the Quality Lab recognise a Java or Python checkout
+  from its ground-truth file, and reports name the language whose rules
+  answered. `tools/fetch-external-benchmark.mjs` and
+  `tools/record-quality-benchmark.mjs` take `--suite java|python`, and the
+  scheduled benchmark workflow gates Python against its own baseline. That
+  first baseline shows a Youden index of 0.186 over the 816 cases in covered
+  categories: command injection, SQL injection and weak randomness are never
+  found, every `eval` and XML parser is flagged, and six categories have no
+  Python rule. See
+  [quality and performance validation](docs/quality-performance-validation.md#python-suite).
+
 - Assistant answers and the CVE briefing render tables, strikethrough and task
   lists (GitHub-flavoured markdown). Wide tables scroll inside the answer; raw
   HTML stays off and links still open only http, https and mailto addresses.
