@@ -134,7 +134,7 @@ fail_on_new = "high"
 | [`advisory-db`](#advisory-db) | Build, inspect or refresh the local advisory database |
 | [`languages`](#languages) | List the language grammars compiled into this binary |
 | [`hook`](#hook) | Install, remove or inspect the pre-commit secrets hook |
-| [`external-benchmark`](#external-benchmark) | Score against the OWASP Benchmark |
+| [`external-benchmark`](#external-benchmark) | Score against the OWASP Benchmark (Java or Python) |
 | [`monitor`](#monitor) | Re-match stored dependency inventories against a local advisory database and report the delta |
 | [`compliance`](#compliance) | Assess project evidence against built-in readiness profiles, record reviewer decisions and compile PDF, HTML, Markdown, CSV or JSON reports |
 | [`sca`](#sca) | Run a dependency scan and judge its components against the project's component policy: licenses, release health, advisories, named approvals |
@@ -557,11 +557,15 @@ which runs the `oxaudit-cli` on `PATH`.
 oxaudit-cli external-benchmark [OPTIONS]
 ```
 
-Scores against the OWASP Benchmark: ground truth oxAudit did not write.
+Scores against the OWASP Benchmark: ground truth oxAudit did not write. The
+Java suite (`expectedresults-1.2.csv`) and the Python suite
+(`expectedresults-0.1.csv`) are recognised from the checkout. Fetch either with
+`node tools/fetch-external-benchmark.mjs [--suite java|python]`; the Python
+suite lands in `benchmarks/external/owasp-benchmark-python`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--path <PATH>` | `benchmarks/external/owasp-benchmark` | Directory holding the fetched OWASP Benchmark checkout |
+| `--path <PATH>` | `benchmarks/external/owasp-benchmark` | Directory holding a fetched OWASP Benchmark checkout, Java or Python |
 | `--json` | off | Emit the full report as JSON instead of a table |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
 | `--min-score <INDEX>` | — | Exit 1 if the Youden index over covered categories falls below this (finite, from -1 through 1) |

@@ -166,7 +166,8 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct ExternalBenchmarkArgs {
-    /// Directory holding the fetched OWASP Benchmark checkout.
+    /// Directory holding a fetched OWASP Benchmark checkout (Java or Python;
+    /// the suite is recognised from its ground-truth file).
     #[arg(long, default_value = "benchmarks/external/owasp-benchmark")]
     path: PathBuf,
 
@@ -3665,7 +3666,7 @@ fn percent(value: Option<f64>) -> String {
 /// Reported apart from `benchmark` because the two answer different questions.
 /// The committed corpus asks "does it still do what we meant?" and is written
 /// by the same people who write the rules. This asks "is it any good?" against
-/// 2,740 cases labelled by somebody else, and the honest answer is lower.
+/// cases labelled by somebody else, and the honest answer is lower.
 fn run_external_benchmark(args: &ExternalBenchmarkArgs, quiet: bool) -> CliResult {
     validate_threshold(args.min_score, "--min-score", -1.0, 1.0)?;
     let cases =
@@ -3712,7 +3713,8 @@ fn render_external(report: &crate::external::ExternalReport) -> String {
     let covered = &report.covered_totals;
     let _ = writeln!(
         out,
-        "  Categories oxAudit has Java rules for: {} cases",
+        "  Categories oxAudit has {} rules for: {} cases",
+        report.language,
         covered.cases()
     );
     let _ = writeln!(
@@ -3737,9 +3739,10 @@ fn render_external(report: &crate::external::ExternalReport) -> String {
     if uncovered.cases() > 0 {
         let _ = writeln!(
             out,
-            "  Categories with no Java rule: {} cases, {} of them vulnerable and\n\
+            "  Categories with no {} rule: {} cases, {} of them vulnerable and\n\
              \x20   necessarily missed. Absent rules, not inaccurate ones — kept out of\n\
              \x20   the figures above so an average cannot blend the two.\n",
+            report.language,
             uncovered.cases(),
             uncovered.true_positives + uncovered.false_negatives
         );

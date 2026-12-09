@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   measure:
-    name: Pinned OWASP categories and owned CLI workloads
+    name: Pinned OWASP Java and Python categories and owned CLI workloads
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -45,10 +45,10 @@ jobs:
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli
 
       # Fetch source only. Never build OWASP, run its servlets or install its dependencies.
-      - name: Fetch and verify pinned external corpus
+      - name: Fetch and verify pinned Java corpus
         run: node tools/fetch-external-benchmark.mjs
 
-      - name: Record pinned external category results and provenance
+      - name: Record pinned Java category results and provenance
         id: record
         run: |
           node tools/record-quality-benchmark.mjs \
@@ -63,6 +63,30 @@ jobs:
             --result artifacts/quality/result.json \
             --baseline benchmarks/baselines/owasp-java-550021e9.json \
             --output artifacts/quality/comparison
+
+      # The Python suite is measured independently, so a Java failure still
+      # leaves a Python receipt and the reverse.
+      - name: Fetch and verify pinned Python corpus
+        if: always() && steps.build.outcome == 'success'
+        run: node tools/fetch-external-benchmark.mjs --suite python
+
+      - name: Record pinned Python category results and provenance
+        id: record-python
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          node tools/record-quality-benchmark.mjs \
+            --cli ./src-tauri/target/release/oxaudit-cli \
+            --corpus benchmarks/external/owasp-benchmark-python \
+            --output artifacts/quality-python \
+            --suite python
+
+      - name: Enforce compatible Python per-category quality baseline
+        if: always() && steps.record-python.outcome == 'success'
+        run: |
+          node tools/compare-quality-benchmark.mjs \
+            --result artifacts/quality-python/result.json \
+            --baseline benchmarks/baselines/owasp-python-f1291485.json \
+            --output artifacts/quality-python/comparison
 
       - name: Measure owned local CLI workloads
         if: always() && steps.build.outcome == 'success'

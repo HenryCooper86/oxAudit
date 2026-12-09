@@ -260,8 +260,10 @@ export interface BenchmarkCategoryScore extends BenchmarkCounts {
 /** Result of scoring a local OWASP Benchmark checkout (Quality Lab). */
 export interface ExternalBenchmarkReport {
   suite: string;
+  /** The language whose rules answer the suite: "Java" or "Python". */
+  language: string;
   cases: number;
-  /** Totals over the categories oxAudit has Java rules for. */
+  /** Totals over the categories oxAudit has rules for in that language. */
   coveredTotals: BenchmarkCounts;
   /** Totals over the categories it does not — absent rules, not wrong ones. */
   uncoveredTotals: BenchmarkCounts;
