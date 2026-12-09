@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 1,
+  "provenance": {
+    "benchmarkCommit": "f1291485808b66e20ddb6b01b10dc71b3df8c8ba",
+    "evaluator": "owasp-python-cwe-v1",
+    "expectationsSha256": "6396f37c97cfd0c018db3d8750095ce6c678a083f83620cfb3e88fe27a46bb0c",
+    "toolCommit": "c133255b9245f0d24c090f89ac3f2f76f035a6fa",
+    "toolWorkingTreeDirty": false,
+    "cliSha256": "0be03dd5bfb1433e4a7af74199d3234853cc83f7206c2ea6c4f12763b3d43c00",
+    "measuredAt": "2026-12-09T00:06:24.128Z"
+  },
+  "report": {
+    "suite": "OWASP Benchmark for Python 0.1",
+    "language": "Python",
+    "cases": 1230,
+    "coveredTotals": {
+      "truePositives": 99,
+      "falsePositives": 75,
+      "trueNegatives": 442,
+      "falseNegatives": 200
+    },
+    "uncoveredTotals": {
+      "truePositives": 0,
+      "falsePositives": 0,
+      "trueNegatives": 261,
+      "falseNegatives": 153
+    },
+    "categories": [
+      {
+        "category": "cmdi",
+        "cwe": 78,
+        "covered": true,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 7,
+        "falseNegatives": 13
+      },
+      {
+        "category": "codeinj",
+        "cwe": 94,
+        "covered": true,
+        "truePositives": 20,
+        "falsePositives": 33,
+        "trueNegatives": 0,
+        "falseNegatives": 0
+      },
+      {
+        "category": "deserialization",
+        "cwe": 502,
+        "covered": true,
+        "truePositives": 18,
+        "falsePositives": 12,
+        "trueNegatives": 24,
+        "falseNegatives": 0
+      },
+      {
+        "category": "hash",
+        "cwe": 328,
+        "covered": true,
+        "truePositives": 37,
+        "falsePositives": 0,
+        "trueNegatives": 80,
+        "falseNegatives": 34
+      },
+      {
+        "category": "ldapi",
+        "cwe": 90,
+        "covered": false,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 13,
+        "falseNegatives": 16
+      },
+      {
+        "category": "pathtraver",
+        "cwe": 22,
+        "covered": true,
+        "truePositives": 16,
+        "falsePositives": 10,
+        "trueNegatives": 93,
+        "falseNegatives": 49
+      },
+      {
+        "category": "redirect",
+        "cwe": 601,
+        "covered": false,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 21,
+        "falseNegatives": 13
+      },
+      {
+        "category": "securecookie",
+        "cwe": 614,
+        "covered": false,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 15,
+        "falseNegatives": 24
+      },
+      {
+        "category": "sqli",
+        "cwe": 89,
+        "covered": true,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 11,
+        "falseNegatives": 5
+      },
+      {
+        "category": "trustbound",
+        "cwe": 501,
+        "covered": false,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 19,
+        "falseNegatives": 18
+      },
+      {
+        "category": "weakrand",
+        "cwe": 330,
+        "covered": true,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 227,
+        "falseNegatives": 99
+      },
+      {
+        "category": "xpathi",
+        "cwe": 643,
+        "covered": false,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 135,
+        "falseNegatives": 51
+      },
+      {
+        "category": "xss",
+        "cwe": 79,
+        "covered": false,
+        "truePositives": 0,
+        "falsePositives": 0,
+        "trueNegatives": 58,
+        "falseNegatives": 31
+      },
+      {
+        "category": "xxe",
+        "cwe": 611,
+        "covered": true,
+        "truePositives": 8,
+        "falsePositives": 20,
+        "trueNegatives": 0,
+        "falseNegatives": 0
+      }
+    ],
+    "runtimeMs": 183
+  },
+  "thresholds": {
+    "maxPrecisionDrop": 0.005,
+    "maxRecallDrop": 0.005,
+    "maxFalsePositiveRateIncrease": 0.005,
+    "maxYoudenDrop": 0.01
+  },
+  "baselineNotes": {
+    "build": "macOS arm64 release CLI with default features, built from the clean tool commit; binary checksum is authoritative",
+    "purpose": "first pinned per-category detection baseline for the Python suite; timing is not a cross-host performance budget",
+    "source": "record-quality-benchmark.mjs --suite python run against the clean tree at the recorded tool commit",
+    "context": "Python analysis has no value proofs or cross-file following yet; this records where that work starts, not a target"
+  }
+}
