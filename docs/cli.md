@@ -3,7 +3,7 @@
 Every subcommand and option of `oxaudit-cli`, taken from its `--help` output
 (`oxaudit 0.3.3`). `oxaudit-cli <command> --help` prints the same text for
 the binary you have installed, and is authoritative if the two ever differ.
-The [README](../README.md#command-line) shows the common workflows; this page
+[Command-line workflows](cli-workflows.md) shows the common workflows; this page
 is the complete list.
 
 ```text
@@ -231,7 +231,7 @@ oxaudit-cli deps [OPTIONS] <PATH>
 | `--sarif-uri-prefix <PREFIX>` | scan root inside `GITHUB_WORKSPACE` under GitHub Actions, else none | Prefix SARIF result paths so code scanning resolves them from the repository root when `PATH` is a subdirectory. `""` turns it off. Every relative path is prefixed once; absolute URIs are left alone. Do not prefix the report again afterwards |
 | `--fail-on <SEVERITY>` | `none` | Exit 1 when a vulnerability at this severity or higher is reported |
 | `--ignore-dir <NAME>` | — | Directory name to ignore. Repeatable |
-| `--advisory-policy <FILE>` | `.oxaudit/advisory-policy.json` | Dismiss advisories by this policy file instead of the project's. Dismissed advisories are still reported but never gate; see [Suppressing a finding](../README.md#dependency-and-image-advisories) |
+| `--advisory-policy <FILE>` | `.oxaudit/advisory-policy.json` | Dismiss advisories by this policy file instead of the project's. Dismissed advisories are still reported but never gate; see [Suppressing a finding](configuration.md#dependency-and-image-advisories) |
 | `--ignore-invalid-policy` | off | Run even when the advisory policy file is invalid |
 | `--no-config` | off | Ignore the scan root's [project config](#project-config) |
 

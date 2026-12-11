@@ -16,8 +16,8 @@
  * and for the published release the documentation points users at:
  *
  *   CHANGELOG.md  "Published releases are …" <- authoritative (its last entry)
- *   README.md, docs/getting-started.md, examples/ci/oxaudit.yml, and the
- *   README's composite-Action example                <- must name it
+ *   README.md, docs/getting-started.md, docs/ci-integration.md,
+ *   examples/ci/oxaudit.yml, and the composite-Action examples <- must name it
  *   docs/cli.md   "(`oxaudit X`)" help header      <- must match Cargo.toml
  *
  * Run by CI on every push. Exits non-zero with an actionable message when the
@@ -122,6 +122,8 @@ if (!latestPublished) {
     ["README.md", /\[latest release\]\([^)]*\)\s*\n\s*— \[v(\d+\.\d+\.\d+)\]/, "its latest-release link"],
     ["README.md", /^\s*version: v(\d+\.\d+\.\d+)\s+# release tag of the CLI/m, "its composite-Action example"],
     ["README.md", /installs the published v(\d+\.\d+\.\d+) Linux CLI/, "its consumer-workflow summary"],
+    ["docs/ci-integration.md", /^\s*version: v(\d+\.\d+\.\d+)\s+# release tag of the CLI/m, "its composite-Action example"],
+    ["docs/ci-integration.md", /installs the published v(\d+\.\d+\.\d+) Linux CLI/, "its consumer-workflow summary"],
     ["docs/getting-started.md", /\[latest release\]\([^)]*\)\s*\n\s*— \[v(\d+\.\d+\.\d+)\]/, "its latest-release link"],
     ["docs/getting-started.md", /against published v(\d+\.\d+\.\d+) \(/, "its platform-matrix check"],
     ["examples/ci/oxaudit.yml", /^\s*OXAUDIT_TOOL_VERSION: v(\d+\.\d+\.\d+)\s*$/m, "OXAUDIT_TOOL_VERSION"],

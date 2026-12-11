@@ -3331,7 +3331,7 @@
     {
       "id": "py-path-traversal.negative.caller-supplied-path",
       "inputPath": "source/py-path-traversal__negative__caller-supplied-path.py",
-      "inputSha256": "ca9894bde849c2c88dae223c2500fcd48cfd06c747a0a50ac7fe90e0515401ce",
+      "inputSha256": "a5eacc1753b4cd6f6bfd33ee1b6697d9e15699fcbb20b7da346fc6838e7b4958",
       "language": "python",
       "scannerFamilies": [
         "source-pattern"
@@ -3397,7 +3397,7 @@
     {
       "id": "py-ssrf.negative.caller-supplied-url",
       "inputPath": "source/py-ssrf__negative__caller-supplied-url.py",
-      "inputSha256": "742913d0bba464b96d0a780e96cfeecfb0ee0d8b75110b739117ae33cf290d8c",
+      "inputSha256": "e1f27a4afca26b1bd5bbce33f7388b17461cde86b7aa1303b140c0abdf3c2f9c",
       "language": "python",
       "scannerFamilies": [
         "source-pattern"

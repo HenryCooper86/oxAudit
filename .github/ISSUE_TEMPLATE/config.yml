@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability in oxAudit
+    url: https://github.com/HenryCooper86/oxAudit/security/advisories/new
+    about: Please report security problems privately, not as a public issue.
+  - name: Documentation
+    url: https://github.com/HenryCooper86/oxAudit/blob/main/docs/README.md
+    about: Install guides, CLI reference, CI integration and how the scanners work.
+  - name: Website
+    url: https://oxaudit.bionicloud.net
+    about: Overview of oxAudit and downloads.
