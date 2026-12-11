@@ -1,0 +1,41 @@
+name: False positive or missed finding
+description: A finding that should not be reported, or a weakness oxAudit did not find.
+labels: [bug]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - False positive (reported, but not a problem)
+        - False negative (a real problem that was not reported)
+    validations:
+      required: true
+  - type: input
+    id: rule
+    attributes:
+      label: Rule id
+      description: The rule id from the finding, if there is one.
+      placeholder: java-sql-injection
+  - type: textarea
+    id: sample
+    attributes:
+      label: Minimal sample
+      description: The smallest code, lockfile or config that shows it. Use fake credentials only.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why the result is wrong
+      description: For a false positive, what makes it safe. For a miss, how the input reaches the sink.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`oxaudit-cli --version` or the commit you built."
+    validations:
+      required: true

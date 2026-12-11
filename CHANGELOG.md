@@ -35,6 +35,12 @@ lists what each release ships.
   when off or absent, a pulsing accent while working.
 - Recent projects that share a name show their parent folder after it, dimmed.
 - The Dashboard's tool tiles wrap without leaving an empty cell.
+- The README is a short overview that links to the website
+  (oxaudit.bionicloud.net). Its detail moved unchanged into focused guides:
+  Features, the desktop workbench, command-line workflows, CI and editor
+  integration, project config and suppressions, Git history scanning,
+  detection quality, the security model and an architecture overview.
+  CONTRIBUTING.md and issue and pull request templates are new.
 
 ### Fixed
 
