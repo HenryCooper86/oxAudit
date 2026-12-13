@@ -170,6 +170,7 @@ pub fn assess(
         lockfiles: Vec<String>,
         license: Option<String>,
         direct: Option<bool>,
+        occurrences: usize,
         registry: bool,
         advisories: BTreeMap<String, (Option<String>, bool)>,
     }
@@ -181,6 +182,7 @@ pub fn assess(
                 lockfiles: Vec::new(),
                 license: None,
                 direct: None,
+                occurrences: 0,
                 registry: false,
                 advisories: BTreeMap::new(),
             });
@@ -192,12 +194,16 @@ pub fn assess(
         }
         // Direct anywhere is direct; transitive needs every occurrence to
         // say so; one unknown occurrence leaves the answer unknown.
-        entry.direct = match (entry.direct, input.direct, entry.lockfiles.len()) {
-            (_, Some(true), _) | (Some(true), _, _) => Some(true),
-            (_, value, 1) => value,
-            (Some(false), Some(false), _) => Some(false),
-            _ => None,
+        entry.direct = if entry.occurrences == 0 {
+            input.direct
+        } else {
+            match (entry.direct, input.direct) {
+                (_, Some(true)) | (Some(true), _) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
         };
+        entry.occurrences += 1;
         entry.registry |= input.registry;
         for advisory in input.advisories {
             let slot = entry

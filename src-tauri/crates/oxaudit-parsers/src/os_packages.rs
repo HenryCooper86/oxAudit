@@ -466,6 +466,58 @@ pub fn parse_apk_installed(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackagePars
     Ok(packages)
 }
 
+/// True when `path` names an Azure Linux / CBL-Mariner distroless RPM container
+/// manifest (`/var/lib/rpmmanifest/container-manifest-2`).
+pub fn is_rpm_container_manifest_path(path: &str) -> bool {
+    let tail = path.rsplit('!').next().unwrap_or(path).trim_start_matches('/');
+    tail == "var/lib/rpmmanifest/container-manifest-2"
+        || tail.ends_with("/var/lib/rpmmanifest/container-manifest-2")
+}
+
+/// Parse an Azure Linux / CBL-Mariner distroless `container-manifest-2` file.
+/// Each line is tab-separated: `<name>\t<version-release>\t<installtime>\t<buildtime>\t<srpm>\t...`.
+pub fn parse_rpm_container_manifest(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseError> {
+    let text = std::str::from_utf8(bytes).map_err(OsPackageParseError::NotUtf8)?;
+    let mut packages = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let name = cols[0].trim();
+        let version = cols[1].trim();
+        if name.is_empty() || version.is_empty() {
+            continue;
+        }
+        let source_name = cols
+            .get(4)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "(none)")
+            .and_then(|srpm| {
+                let base = srpm.strip_suffix(".src.rpm").unwrap_or(srpm);
+                let mut parts = base.rsplitn(3, '-');
+                let _rel = parts.next()?;
+                let _ver = parts.next()?;
+                let pkg = parts.next()?;
+                (!pkg.is_empty()).then(|| pkg.to_string())
+            });
+        packages.push(OsPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            source_name,
+            source_version: None,
+        });
+        if packages.len() >= MAX_PACKAGES_PER_DATABASE {
+            break;
+        }
+    }
+    Ok(packages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

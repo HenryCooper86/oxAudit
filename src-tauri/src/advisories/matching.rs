@@ -138,12 +138,27 @@ fn range_affects(events: &[Value], family: versioning::VersionFamily, version: &
             .unwrap_or(sorted.len());
         sorted.insert(at, index);
     }
-    // Two transitions at the same version leave the order ambiguous; do not
-    // guess which one wins.
-    if sorted
-        .windows(2)
-        .any(|pair| order[pair[0] * count + pair[1]] == Ordering::Equal)
-    {
+    // Two transitions at the same version are ambiguous EXCEPT an inclusive
+    // single-version range (`introduced` + `last_affected` at the same version),
+    // which unambiguously means that single version is affected: `introduced`
+    // takes effect at `version == X` and `last_affected` ends affectation for
+    // `version > X`.
+    for i in 0..sorted.len().saturating_sub(1) {
+        let a = sorted[i];
+        let b = sorted[i + 1];
+        if order[a * count + b] == Ordering::Equal {
+            match (transitions[a].0, transitions[b].0) {
+                ("introduced", "last_affected") => {}
+                ("last_affected", "introduced") => sorted.swap(i, i + 1),
+                _ => return Verdict::Undetermined,
+            }
+        }
+    }
+    // Three or more transitions at the exact same version remain ambiguous.
+    if sorted.windows(3).any(|triple| {
+        order[triple[0] * count + triple[1]] == Ordering::Equal
+            && order[triple[1] * count + triple[2]] == Ordering::Equal
+    }) {
         return Verdict::Undetermined;
     }
     let transitions: Vec<(&str, &str)> =
@@ -230,10 +245,17 @@ pub fn record_affects(
             continue;
         }
         if let Some(versions) = affected.get("versions").and_then(Value::as_array) {
-            if versions
-                .iter()
-                .any(|listed| listed.as_str() == Some(version))
-            {
+            let version_family = versioning::family_for("ECOSYSTEM", ecosystem)
+                .or_else(|| versioning::family_for("SEMVER", ecosystem));
+            if versions.iter().any(|listed| {
+                listed.as_str().is_some_and(|listed_str| {
+                    listed_str == version
+                        || version_family.is_some_and(|family| {
+                            versioning::compare(family, listed_str, version)
+                                == Some(std::cmp::Ordering::Equal)
+                        })
+                })
+            }) {
                 return Verdict::Affected;
             }
         }
@@ -868,6 +890,23 @@ mod tests {
         );
         assert_eq!(
             affects(combined, "npm", "lodash", "2.0.0"),
+            Verdict::NotAffected
+        );
+    }
+
+    #[test]
+    fn single_version_introduced_and_last_affected_range_only_flags_that_version() {
+        let single = npm_range(&[("introduced", "1.2.3"), ("last_affected", "1.2.3")]);
+        assert_eq!(
+            affects(single.clone(), "npm", "lodash", "1.2.2"),
+            Verdict::NotAffected
+        );
+        assert_eq!(
+            affects(single.clone(), "npm", "lodash", "1.2.3"),
+            Verdict::Affected
+        );
+        assert_eq!(
+            affects(single, "npm", "lodash", "1.2.4"),
             Verdict::NotAffected
         );
     }

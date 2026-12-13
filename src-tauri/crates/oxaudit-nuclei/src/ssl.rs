@@ -195,7 +195,9 @@ impl SslResponseData {
     }
 
     /// The certificate does not cover the SNI (or the host when there is
-    /// none).
+    /// none). Per RFC 6125, when Subject Alternative Names (`subject_an`) are
+    /// present, hostname verification checks SANs only and must not fall back
+    /// to `subject_cn`.
     pub fn mismatched(&self) -> bool {
         let wanted = if self.sni.is_empty() {
             &self.host
@@ -205,7 +207,14 @@ impl SslResponseData {
         if wanted.is_empty() {
             return false;
         }
-        !self.domains().iter().any(|d| name_matches(d, wanted))
+        let candidates: Vec<&String> = if !self.subject_an.is_empty() {
+            self.subject_an.iter().filter(|s| !s.is_empty()).collect()
+        } else if !self.subject_cn.is_empty() {
+            vec![&self.subject_cn]
+        } else {
+            Vec::new()
+        };
+        !candidates.iter().any(|d| name_matches(d, wanted))
     }
 
     pub fn expired(&self, now: i64) -> bool {

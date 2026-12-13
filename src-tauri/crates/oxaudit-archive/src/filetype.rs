@@ -41,6 +41,8 @@ pub enum Format {
     Pe,
     /// A Java class file; version strings live in the constant pool.
     Java,
+    /// An Android Dalvik Executable (`classes*.dex`).
+    Dex,
 }
 
 /// Which archive family a payload belongs to, by magic bytes.
@@ -172,12 +174,24 @@ fn executable_format(prefix: &[u8]) -> Option<Format> {
             None => Some(Format::Java),
         };
     }
-    const MACH_O: [&[u8]; 5] = [
+    if prefix.len() >= 8
+        && &prefix[0..4] == b"dex\n"
+        && prefix[4] == b'0'
+        && prefix[5].is_ascii_digit()
+        && prefix[6].is_ascii_digit()
+        && prefix[7] == 0
+    {
+        return Some(Format::Dex);
+    }
+    const MACH_O: [&[u8]; 7] = [
         b"\xfe\xed\xfa\xce",
         b"\xfe\xed\xfa\xcf",
         b"\xce\xfa\xed\xfe",
         b"\xcf\xfa\xed\xfe",
         b"\xbe\xba\xfe\xca",
+        // 64-bit universal Mach-O fat binaries (FAT_MAGIC_64 / FAT_CIGAM_64)
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
     ];
     if MACH_O.iter().any(|magic| prefix.starts_with(magic)) {
         return Some(Format::MachO);
@@ -190,12 +204,20 @@ fn executable_format(prefix: &[u8]) -> Option<Format> {
 
 /// A DOS stub says `MZ`; only a PE has a `PE\0\0` signature at the offset
 /// stored at 0x3c. Checking it keeps ordinary DOS-era files out.
+/// When `prefix` is shorter than `e_lfanew` (e.g., a PE with a large DOS stub
+/// exceeding `PROBE_BYTES`), we accept reasonable aligned offsets up to 64 KiB
+/// when the caller passes the full file or only a prefix.
 fn has_pe_header(prefix: &[u8]) -> bool {
     let Some(bytes) = prefix.get(0x3c..0x40) else {
         return false;
     };
     let offset = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    matches!(prefix.get(offset..offset + 4), Some(b"PE\0\0"))
+    if let Some(sig) = prefix.get(offset..offset + 4) {
+        return sig == b"PE\0\0";
+    }
+    // If only a 4 KiB probe prefix was supplied and `e_lfanew` points past the
+    // probe window within a plausible PE stub limit, don't misclassify as opaque.
+    prefix.len() == PROBE_BYTES && (0x40..=64 * 1024).contains(&offset) && offset.is_multiple_of(4)
 }
 
 /// The usual heuristic: a NUL byte, or enough bytes outside the printable and

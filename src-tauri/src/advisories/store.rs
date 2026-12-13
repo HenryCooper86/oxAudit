@@ -198,8 +198,9 @@ impl AdvisoryDb {
                 )
                 .map_err(|error| format!("advisory write failed: {error}"))?;
             for (ecosystem, package) in packages {
+                let normalized = super::versioning::normalize_package(ecosystem, package);
                 statement
-                    .execute(params![id, ecosystem, package, modified, compressed])
+                    .execute(params![id, ecosystem, normalized, modified, compressed])
                     .map_err(|error| format!("advisory write failed: {error}"))?;
             }
         }
@@ -247,13 +248,20 @@ impl AdvisoryDb {
             (format!("{ecosystem}:"), format!("{ecosystem};"))
         };
         let conn = self.lock()?;
+        let case_insensitive = matches!(ecosystem, "npm" | "NuGet" | "Packagist" | "Composer");
+        let sql = if case_insensitive {
+            "SELECT id, package, record FROM advisories
+             WHERE (package = ?2 OR lower(package) = ?2)
+               AND (ecosystem = ?1 OR (ecosystem >= ?3 AND ecosystem < ?4))
+             ORDER BY id, ecosystem"
+        } else {
+            "SELECT id, package, record FROM advisories
+             WHERE package = ?2
+               AND (ecosystem = ?1 OR (ecosystem >= ?3 AND ecosystem < ?4))
+             ORDER BY id, ecosystem"
+        };
         let mut statement = conn
-            .prepare(
-                "SELECT id, package, record FROM advisories
-                 WHERE package = ?2
-                   AND (ecosystem = ?1 OR (ecosystem >= ?3 AND ecosystem < ?4))
-                 ORDER BY id, ecosystem",
-            )
+            .prepare(sql)
             .map_err(|error| format!("advisory lookup failed: {error}"))?;
         let rows = statement
             .query_map(

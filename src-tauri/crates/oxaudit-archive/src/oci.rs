@@ -78,7 +78,6 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
     let mut notes = Vec::new();
     let mut images = Vec::new();
     let mut total_layers = 0usize;
-    let mut seen_blobs = BTreeSet::new();
 
     // Manifest entries expand one level: an image index (manifest list)
     // resolves to the image manifests it selects.
@@ -96,6 +95,8 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
             let blob = root.join("blobs").join(&digest);
             let bytes = read_bounded(&blob, MAX_MANIFEST_BYTES)
                 .map_err(|error| format!("cannot read the image index {digest}: {error}"))?;
+            verify_bytes(&bytes, &digest)
+                .map_err(|error| format!("the image index {digest} failed verification: {error}"))?;
             let nested: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("the image index {digest} is not valid JSON: {error}"))?;
             let nested_entries = nested
@@ -132,6 +133,7 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
         .filter(|name| !name.is_empty())
         .unwrap_or("oci-image");
 
+    let mut verified_layers = BTreeSet::new();
     for manifest_digest in manifest_digests {
         let blob = root.join("blobs").join(&manifest_digest);
         let bytes = match read_bounded(&blob, MAX_MANIFEST_BYTES) {
@@ -141,6 +143,10 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
                 continue;
             }
         };
+        if let Err(error) = verify_bytes(&bytes, &manifest_digest) {
+            notes.push(format!("manifest {manifest_digest} skipped: {error}"));
+            continue;
+        }
         let manifest: serde_json::Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
             Err(error) => {
@@ -151,6 +157,7 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
             }
         };
         let mut layers = Vec::new();
+        let mut seen_in_manifest = BTreeSet::new();
         let empty: Vec<serde_json::Value> = Vec::new();
         let layer_entries = manifest
             .get("layers")
@@ -177,11 +184,18 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
                 ));
                 continue;
             };
-            if !seen_blobs.insert(digest.clone()) {
+            if !seen_in_manifest.insert(digest.clone()) {
                 continue;
             }
             let blob_path = root.join("blobs").join(&digest);
-            match verify_blob(&blob_path, &digest) {
+            let verified = if verified_layers.contains(&digest) {
+                Ok(())
+            } else {
+                verify_blob(&blob_path, &digest).inspect(|()| {
+                    verified_layers.insert(digest.clone());
+                })
+            };
+            match verified {
                 Ok(()) => {
                     total_layers += 1;
                     layers.push(OciLayer {
@@ -249,6 +263,17 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+fn verify_bytes(bytes: &[u8], digest: &str) -> Result<(), String> {
+    let expected = digest.rsplit('/').next().unwrap_or_default();
+    let actual = hex::encode(Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "content hashes to {actual}, not the {expected} it is named for"
+        ));
+    }
+    Ok(())
+}
+
 /// A blob qualifies as its digest only when its content hashes to the name
 /// it sits under.
 fn verify_blob(path: &Path, digest: &str) -> Result<(), String> {
@@ -269,7 +294,7 @@ fn verify_blob(path: &Path, digest: &str) -> Result<(), String> {
         hasher.update(&buffer[..read]);
     }
     let actual = hex::encode(hasher.finalize());
-    if actual != expected {
+    if !actual.eq_ignore_ascii_case(expected) {
         return Err(format!(
             "content hashes to {actual}, not the {expected} it is named for"
         ));

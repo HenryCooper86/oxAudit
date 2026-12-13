@@ -806,18 +806,19 @@ pub async fn enrich(
             {
                 Ok(json) => {
                     let parsed = parse_nvd(&json);
+                    let page_len = parsed.len();
                     pages += 1;
                     let records = json
                         .get("totalResults")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    unread = records.saturating_sub((start + parsed.len()) as u64) as usize;
-                    match next_nvd_start(records as usize, start, parsed.len(), pages) {
-                        Some(next) => start = next,
-                        None => break,
-                    }
+                    unread = records.saturating_sub((start + page_len) as u64) as usize;
                     if !parsed.is_empty() {
                         found.entry(query.key.clone()).or_default().extend(parsed);
+                    }
+                    match next_nvd_start(records as usize, start, page_len, pages) {
+                        Some(next) => start = next,
+                        None => break,
                     }
                 }
                 Err(error) => {
@@ -1263,6 +1264,8 @@ mod tests {
             vendor: String::new(),
             product: product.into(),
             version: version.into(),
+            ecosystem: None,
+            purl: None,
             paths: vec!["/fw/lib/x.so".into()],
             vulnerabilities: Vec::new(),
             detected_by: vec!["oxaudit".into()],

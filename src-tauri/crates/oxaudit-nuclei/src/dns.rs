@@ -18,27 +18,84 @@ use crate::support::Reasons;
 use crate::vars::{interpolate_detailed, interpolate_lenient, resolve_template_variables};
 use crate::yaml::Yaml;
 
-/// Adds `FQDN`, `RDN`, `DN`, `TLD` and `SD` for a host name. The registrable
-/// domain is taken as the last two labels; there is no public-suffix list, so
-/// `a.example.co.uk` gets `RDN` `co.uk`.
+/// Common multi-label public suffixes so `RDN`, `DN`, `TLD`, and `SD` split
+/// domains like `a.example.co.uk` accurately without an external PSL crate.
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp",
+    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+    "com.br", "net.br", "org.br", "gov.br", "edu.br",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "com.hk", "org.hk", "gov.hk", "edu.hk",
+    "com.tw", "org.tw", "gov.tw", "edu.tw", "net.tw",
+    "com.sg", "org.sg", "gov.sg", "edu.sg", "net.sg",
+    "co.in", "net.in", "org.in", "gov.in", "ac.in", "res.in",
+    "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr",
+    "co.za", "org.za", "gov.za", "ac.za", "net.za",
+    "com.mx", "org.mx", "gob.mx", "edu.mx", "net.mx",
+    "com.ar", "org.ar", "gob.ar", "edu.ar",
+    "com.co", "org.co", "gov.co", "edu.co",
+    "com.tr", "org.tr", "gov.tr", "edu.tr", "gen.tr",
+    "com.ua", "org.ua", "gov.ua", "edu.ua", "net.ua",
+    "com.pl", "net.pl", "org.pl", "gov.pl", "edu.pl",
+    "com.my", "org.my", "gov.my", "edu.my", "net.my",
+    "com.ph", "org.ph", "gov.ph", "edu.ph",
+    "com.vn", "org.vn", "gov.vn", "edu.vn", "net.vn",
+    "co.id", "or.id", "go.id", "ac.id", "web.id",
+    "co.il", "org.il", "gov.il", "ac.il", "net.il",
+    "co.th", "or.th", "go.th", "ac.th", "in.th",
+    "com.es", "org.es", "gob.es", "edu.es",
+    "com.pt", "org.pt", "gov.pt", "edu.pt",
+    "com.pe", "org.pe", "gob.pe", "edu.pe",
+    "com.ng", "org.ng", "gov.ng", "edu.ng",
+    "co.ke", "or.ke", "go.ke", "ac.ke",
+    "com.eg", "org.eg", "gov.eg", "edu.eg",
+    "com.sa", "org.sa", "gov.sa", "edu.sa",
+    "com.pk", "org.pk", "gov.pk", "edu.pk",
+    "com.bd", "org.bd", "gov.bd", "edu.bd",
+    "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app",
+    "netlify.app", "herokuapp.com", "appspot.com", "cloudfront.net",
+    "amazonaws.com", "azurewebsites.net", "blob.core.windows.net",
+];
+
+/// Adds `FQDN`, `RDN`, `DN`, `TLD` and `SD` for a host name, recognizing
+/// common multi-label public suffixes (e.g. `a.example.co.uk` → `RDN`
+/// `example.co.uk`, `DN` `example`, `SD` `a`, `TLD` `co.uk`).
 pub(crate) fn domain_vars(host: &str, vars: &mut Vars) {
     let fqdn = host.trim_end_matches('.');
     let labels: Vec<&str> = fqdn.split('.').filter(|l| !l.is_empty()).collect();
-    let tld = labels.last().copied().unwrap_or_default();
-    let (rdn, dn, sd) = if labels.len() >= 2 {
-        let n = labels.len();
+    let n = labels.len();
+    let suffix_len = if n >= 3 {
+        let last_two = format!(
+            "{}.{}",
+            labels[n - 2].to_ascii_lowercase(),
+            labels[n - 1].to_ascii_lowercase()
+        );
+        if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    let (tld, rdn, dn, sd) = if n > suffix_len {
+        let rdn_start = n - suffix_len - 1;
         (
-            labels[n - 2..].join("."),
-            labels[n - 2].to_string(),
-            labels[..n - 2].join("."),
+            labels[n - suffix_len..].join("."),
+            labels[rdn_start..].join("."),
+            labels[rdn_start].to_string(),
+            labels[..rdn_start].join("."),
         )
     } else {
-        (fqdn.to_string(), fqdn.to_string(), String::new())
+        let tld = labels.last().copied().unwrap_or_default().to_string();
+        (tld, fqdn.to_string(), fqdn.to_string(), String::new())
     };
     vars.insert("FQDN".into(), Value::from(fqdn.to_string()));
     vars.insert("RDN".into(), Value::from(rdn));
     vars.insert("DN".into(), Value::from(dn));
-    vars.insert("TLD".into(), Value::from(tld.to_string()));
+    vars.insert("TLD".into(), Value::from(tld));
     vars.insert("SD".into(), Value::from(sd));
 }
 

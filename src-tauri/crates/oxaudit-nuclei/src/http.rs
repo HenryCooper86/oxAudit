@@ -358,7 +358,13 @@ pub(crate) fn build_block(
     let body = y.string("body");
 
     let disable_cookie = y.boolean("disable-cookie");
-    let cookie_reuse = !disable_cookie || y.boolean("cookie-reuse") && !y.has("disable-cookie");
+    let cookie_reuse = if disable_cookie {
+        false
+    } else if y.has("cookie-reuse") {
+        y.boolean("cookie-reuse")
+    } else {
+        true
+    };
     let max_redirects = y
         .int("max-redirects")
         .and_then(|n| u32::try_from(n).ok())
@@ -496,6 +502,7 @@ pub struct HttpRun<'t> {
     matches: Vec<TemplateMatch>,
     warnings: Vec<String>,
     truncations: Vec<Truncation>,
+    block_gate_passed: bool,
     stopped: bool,
 }
 
@@ -533,6 +540,7 @@ impl<'t> HttpRun<'t> {
             matches: Vec::new(),
             warnings: Vec::new(),
             truncations: Vec::new(),
+            block_gate_passed: false,
             stopped: false,
         }
     }
@@ -612,11 +620,20 @@ impl<'t> HttpRun<'t> {
             }
             let total = self.plan.as_ref().map_or(0, |p| p.total);
             if self.job >= total {
+                // If this block contained internal gating matchers and none of
+                // its requests passed the gate, stop before executing later
+                // blocks that depend on the gate.
+                let has_internal_gate = block.ops.matchers.iter().any(|m| m.internal);
+                if has_internal_gate && !self.block_gate_passed {
+                    self.stopped = true;
+                    return None;
+                }
                 self.block += 1;
                 self.job = 0;
                 self.plan = None;
                 self.history.clear();
                 self.step = 0;
+                self.block_gate_passed = false;
                 continue;
             }
             let job = self.job;
@@ -851,6 +868,16 @@ impl<'t> HttpRun<'t> {
 
     /// Evaluates the response to the request most recently returned.
     pub fn on_response(&mut self, resp: HttpResponseData) -> StepOutcome {
+        self.on_response_truncated(resp, false)
+    }
+
+    /// Evaluates the response, indicating whether its body was truncated at a
+    /// size cap so negative body matchers will not falsely match.
+    pub fn on_response_truncated(
+        &mut self,
+        resp: HttpResponseData,
+        body_truncated: bool,
+    ) -> StepOutcome {
         let template = self.template;
         let Some(pending) = self.pending.take() else {
             return StepOutcome {
@@ -867,6 +894,7 @@ impl<'t> HttpRun<'t> {
             self.history.push(response_vars.clone());
         }
         let mut parts = ResponseParts::new("body");
+        parts.body_truncated = body_truncated;
         for (k, v) in response_vars {
             parts.set(&k, v);
         }
@@ -884,6 +912,9 @@ impl<'t> HttpRun<'t> {
         let mut parts = parts.with_base_vars(&pending.scope);
 
         let result = evaluate_block(&block.ops, &mut parts, self.ctx.as_mut());
+        if result.gate_passed {
+            self.block_gate_passed = true;
+        }
         let history_len = self.history.len();
         let mut warnings: Vec<String> = result
             .warnings

@@ -167,7 +167,7 @@ impl ScanLimits {
 enum Outcome {
     Scanned {
         bytes: u64,
-        matched: Option<FileMatches>,
+        matched: Vec<FileMatches>,
     },
     Skipped(String),
     TimedOut,
@@ -217,24 +217,76 @@ fn scan_one(
             Ok(None) => return Outcome::Cancelled,
             Err(reason) => return Outcome::Skipped(reason),
         };
+    let mut found: Vec<FileMatches> = Vec::new();
+    let mut total_scanned_bytes = bytes.len() as u64;
     match scanner.scan(&bytes, limits.timeout) {
         Ok(mut matches) => {
             mask_sensitive(&mut matches);
-            let size = bytes.len() as u64;
-            let matched = (!matches.is_empty()).then(|| FileMatches {
-                abs: file.abs.clone(),
-                rel: file.rel.clone(),
-                sha256: hex::encode(Sha256::digest(&bytes)),
-                size,
-                matches,
-            });
-            Outcome::Scanned {
-                bytes: size,
-                matched,
+            if !matches.is_empty() {
+                found.push(FileMatches {
+                    abs: file.abs.clone(),
+                    rel: file.rel.clone(),
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                    size: bytes.len() as u64,
+                    matches,
+                });
             }
         }
-        Err(oxaudit_yara::ScanError::Timeout) => Outcome::TimedOut,
-        Err(oxaudit_yara::ScanError::Engine(message)) => Outcome::EngineError(message),
+        Err(oxaudit_yara::ScanError::Timeout) => return Outcome::TimedOut,
+        Err(oxaudit_yara::ScanError::Engine(message)) => return Outcome::EngineError(message),
+    }
+
+    // Archive-aware YARA scanning: when the file is a supported archive
+    // (ZIP, APK, JAR, TAR, GZ, XZ, ZSTD, BZIP2, AR/DEB, RPM, SquashFS, CramFS),
+    // also scan extracted members with bounded depth/bytes so payloads nested
+    // inside archives or APKs are detected rather than hidden behind compression.
+    if matches!(
+        oxaudit_archive::filetype::classify(&bytes),
+        oxaudit_archive::filetype::Classification::Archive(_)
+    ) {
+        let archive_budget = oxaudit_archive::extract::ExtractBudget {
+            max_depth: 3,
+            max_entries: 2_000,
+            max_entry_bytes: limits.max_file_bytes.min(32 * 1024 * 1024),
+            max_total_bytes: limits
+                .max_file_bytes
+                .saturating_mul(4)
+                .min(256 * 1024 * 1024),
+        };
+        let mut visitor = |member: oxaudit_archive::extract::ExtractedMember| {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if member.bytes.is_empty() {
+                return true;
+            }
+            total_scanned_bytes = total_scanned_bytes.saturating_add(member.bytes.len() as u64);
+            if let Ok(mut member_matches) = scanner.scan(&member.bytes, limits.timeout) {
+                mask_sensitive(&mut member_matches);
+                if !member_matches.is_empty() {
+                    found.push(FileMatches {
+                        abs: file.abs.clone(),
+                        rel: member.path.clone(),
+                        sha256: hex::encode(Sha256::digest(&member.bytes)),
+                        size: member.bytes.len() as u64,
+                        matches: member_matches,
+                    });
+                }
+            }
+            !cancel.load(Ordering::Relaxed)
+        };
+        let _stats = oxaudit_archive::extract::extract_visit_cancellable(
+            &file.rel,
+            &bytes,
+            &archive_budget,
+            cancel,
+            &mut visitor,
+        );
+    }
+
+    Outcome::Scanned {
+        bytes: total_scanned_bytes,
+        matched: found,
     }
 }
 

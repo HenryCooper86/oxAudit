@@ -1138,6 +1138,8 @@ export interface BinaryComponent {
   vendor: string;
   product: string;
   version: string;
+  ecosystem?: string;
+  purl?: string;
   paths: string[];
   vulnerabilities: BinaryVulnerability[];
   /** Which scanners saw this component. */

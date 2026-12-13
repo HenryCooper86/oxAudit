@@ -262,6 +262,23 @@ fn assess_sink(
         };
     }
 
+    if rule_id == "gen-hardcoded-password" {
+        // Extract the quoted literal from `password = "..."` and skip obvious
+        // test/example placeholders just like SECRET_RULES does.
+        let quoted = hit
+            .match_text
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim().trim_matches(|c| c == '"' || c == '\''))
+            .unwrap_or("");
+        if secrets::is_placeholder(quoted) {
+            return SinkAssessment {
+                reportable: false,
+                gates: Vec::new(),
+                analysis: crate::models::AnalysisTier::Text,
+            };
+        }
+    }
+
     // A few rules are about *which* value reached the sink rather than who
     // chose it. An algorithm name that cannot be resolved is not evidence of
     // anything, so these stay silent rather than reporting on suspicion.
@@ -852,11 +869,13 @@ fn scan_file_in_project_and_limit(
     }
 
     if !packs.is_empty() {
-        let pack_findings = packs.scan(
+        let pack_findings = packs.scan_with_context(
             &content,
             &rel,
             detected_language,
             &|offset| parsed.spans().allows_secret_match(offset),
+            &|offset| parsed.spans().allows_code_match(offset),
+            &in_test_region,
             scan_secrets,
             scan_vulnerabilities,
         );

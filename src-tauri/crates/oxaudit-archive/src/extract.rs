@@ -63,7 +63,7 @@ pub struct ExtractBudget {
 impl Default for ExtractBudget {
     fn default() -> Self {
         Self {
-            max_depth: 3,
+            max_depth: 5,
             max_entries: 20_000,
             max_entry_bytes: DEFAULT_MAX_MEMBER_BYTES,
             max_total_bytes: 8 * 1024 * 1024 * 1024,
@@ -683,7 +683,11 @@ fn walk_cramfs_dir(
         }
         match node.mode & 0xf000 {
             0x4000 => {
-                if depth < walk.budget.max_depth {
+                // Filesystem directory nesting inside CramFS is independent of
+                // archive-within-archive nesting depth; guard only against deep
+                // or cyclic directory trees.
+                const MAX_CRAMFS_DIR_DEPTH: usize = 32;
+                if depth < MAX_CRAMFS_DIR_DEPTH {
                     walk_cramfs_dir(
                         walk,
                         node.offset as usize,
@@ -693,7 +697,7 @@ fn walk_cramfs_dir(
                     );
                 } else {
                     walk.out.stats.stopped.get_or_insert_with(|| {
-                        format!("nesting deeper than {}", walk.budget.max_depth)
+                        format!("cramfs directory nesting deeper than {MAX_CRAMFS_DIR_DEPTH}")
                     });
                 }
             }
@@ -850,27 +854,32 @@ fn extract_rpm(
     out.release(retained);
 }
 
-/// Skip the lead and both headers, returning the payload slice. A header is
-/// a big-endian magic, an index count, a data size, the index, the data, and
-/// padding to an 8-byte boundary.
+/// Skip the lead and both headers, returning the payload slice.
+///
+/// Per the RPM v3/v4 format specification, each 16-byte header intro is:
+/// `[magic:4 (8e ad e8 01)][reserved:4][nindex:4 (BE)][hsize:4 (BE)]`,
+/// followed by `nindex * 16` index bytes and `hsize` data bytes.
+/// Only the signature header (first header) is padded to an 8-byte boundary;
+/// the compressed CPIO payload starts immediately after the main header.
 fn rpm_payload(bytes: &[u8]) -> Option<&[u8]> {
     const LEAD: usize = 96;
     const HEADER_FIXED: usize = 16;
     const HEADER_MAGIC: [u8; 4] = [0x8e, 0xad, 0xe8, 0x01];
     let mut offset = LEAD;
-    for _ in 0..2 {
+    for header_idx in 0..2 {
         let fixed = bytes.get(offset..offset + HEADER_FIXED)?;
         if fixed[0..4] != HEADER_MAGIC {
             return None;
         }
-        let entries = u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
-        let data = u32::from_be_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]) as usize;
+        let entries = u32::from_be_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]) as usize;
+        let data = u32::from_be_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
         let header = HEADER_FIXED
             .checked_add(entries.checked_mul(16)?)?
             .checked_add(data)?;
-        offset = offset
-            .checked_add(header)?
-            .checked_add((8 - header % 8) % 8)?;
+        offset = offset.checked_add(header)?;
+        if header_idx == 0 {
+            offset = offset.checked_add((8 - header % 8) % 8)?;
+        }
     }
     bytes.get(offset..)
 }
@@ -1107,14 +1116,8 @@ fn extract_tar_reader(
             continue;
         };
         let entry_type = entry.header().entry_type();
-        if entry_type.is_file() {
-            if budget_stop(budget, total, out) {
-                return;
-            }
-            if entry.size() > budget.max_entry_bytes {
-                out.stats.skipped_oversized += 1;
-                continue;
-            }
+        if entry_type.is_file() && budget_stop(budget, total, out) {
+            return;
         }
         let Ok(path) = entry.path() else {
             out.stats.skipped_unreadable += 1;
@@ -1139,6 +1142,13 @@ fn extract_tar_reader(
             continue;
         }
         let expected = entry.size();
+        if expected > budget.max_entry_bytes {
+            out.stats.skipped_oversized += 1;
+            // Even when skipped for size, the upper-layer file still replaces
+            // any lower-layer copy at the same path.
+            out.record(LayerRecord::Occupied(format!("{container}!/{member}")));
+            continue;
+        }
         read_member_sized(
             container,
             &member,
@@ -1303,16 +1313,17 @@ fn extract_ar(
             long_names = &bytes[body_start..member_end];
             offset = next;
             continue;
-        } else if raw_name == "/" || raw_name == "debian-binary" {
+        } else if raw_name == "/" || raw_name == "/SYM64/" || raw_name == "debian-binary" {
             offset = next;
             continue;
         } else if let Some(name) = raw_name
-            .strip_suffix('/')
-            .and_then(|stem| stem.strip_prefix('/'))
+            .strip_prefix('/')
+            .map(|rest| rest.trim_end_matches('/'))
             .and_then(|reference| reference.parse::<usize>().ok())
             .and_then(|index| name_from_long_table(long_names, index))
         {
-            // GNU: `/N` names the Nth entry of the long-name table.
+            // GNU: `/N` (standard, no trailing slash) or `/N/` names the byte
+            // offset `N` inside the `//` long-name table.
             name
         } else {
             raw_name.trim_end_matches('/').to_string()
@@ -2308,15 +2319,63 @@ mod tests {
         );
         assert_eq!(extracted.stats.stopped, None);
 
-        // Four deep stops before the innermost container and says so; the
-        // members already pulled out survive the stop.
+        // Six deep stops before the innermost container under the default
+        // max_depth=5 budget and says so; the members already pulled out
+        // survive the stop.
         let third = tar_with(&[("inner.tar", second)]);
-        let first = tar_with(&[("docs.txt", b"notes\n".to_vec()), ("inner.tar", third)]);
+        let fourth = tar_with(&[("inner.tar", third)]);
+        let fifth = tar_with(&[("inner.tar", fourth)]);
+        let first = tar_with(&[("docs.txt", b"notes\n".to_vec()), ("inner.tar", fifth)]);
         let extracted = extract("outer.tar", &first, &budget());
         assert_eq!(paths(&extracted), vec!["outer.tar!/docs.txt"]);
         assert_eq!(
             extracted.stats.stopped.as_deref(),
-            Some("nesting deeper than 3")
+            Some("nesting deeper than 5")
+        );
+    }
+
+    #[test]
+    fn oversized_tar_member_still_records_occupied_for_layer_shadowing() {
+        let tar = tar_with(&[("usr/bin/big", vec![0x7f; 256])]);
+        let mut small = budget();
+        small.max_entry_bytes = 64;
+        let extracted = extract("layer.tar", &tar, &small);
+        assert_eq!(extracted.stats.skipped_oversized, 1);
+        assert!(
+            extracted
+                .stats
+                .occupied
+                .contains(&"layer.tar!/usr/bin/big".to_string()),
+            "oversized member must still occupy its path so lower layers are shadowed"
+        );
+    }
+
+    #[test]
+    fn gnu_ar_long_names_without_trailing_slash_resolve_correctly() {
+        fn ar_member(name: &str, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(format!("{name:<16}").as_bytes());
+            out.extend_from_slice(b"0           "); // mtime (12)
+            out.extend_from_slice(b"0     "); // uid (6)
+            out.extend_from_slice(b"0     "); // gid (6)
+            out.extend_from_slice(b"100644  "); // mode (8)
+            out.extend_from_slice(format!("{:<10}", body.len()).as_bytes());
+            out.extend_from_slice(b"`\n");
+            out.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+            out
+        }
+        let mut ar = b"!<arch>\n".to_vec();
+        ar.extend_from_slice(&ar_member("/SYM64/", &[0u8; 8]));
+        ar.extend_from_slice(&ar_member("//", b"very_long_library_member_name.bin/\n"));
+        // Real GNU ar uses `/0` without a trailing slash!
+        ar.extend_from_slice(&ar_member("/0", &busybox()));
+        let extracted = extract("libtest.a", &ar, &budget());
+        assert_eq!(
+            paths(&extracted),
+            vec!["libtest.a!/very_long_library_member_name.bin"]
         );
     }
 
@@ -2941,12 +3000,20 @@ mod squashfs_tests {
 
         let mut rpm = vec![0xedu8, 0xab, 0xee, 0xdb];
         rpm.extend_from_slice(&[0; 92]); // rest of the 96-byte lead
-        for _ in 0..2 {
-            let mut header = [0u8; 16];
-            header[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
-            // Zero index entries, zero data bytes, already 8-aligned.
-            rpm.extend_from_slice(&header);
-        }
+        // Signature header: 1 index entry (16 bytes) + 5 data bytes (unaligned -> padded by 3 bytes).
+        let mut sig_hdr = [0u8; 16];
+        sig_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
+        sig_hdr[8..12].copy_from_slice(&1u32.to_be_bytes());
+        sig_hdr[12..16].copy_from_slice(&5u32.to_be_bytes());
+        rpm.extend_from_slice(&sig_hdr);
+        rpm.extend_from_slice(&[0u8; 16 + 5 + 3]); // 16-byte index + 5-byte data + 3-byte 8-alignment pad
+        // Main header: 2 index entries (32 bytes) + 3 data bytes (NO trailing 8-byte pad before payload!).
+        let mut main_hdr = [0u8; 16];
+        main_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
+        main_hdr[8..12].copy_from_slice(&2u32.to_be_bytes());
+        main_hdr[12..16].copy_from_slice(&3u32.to_be_bytes());
+        rpm.extend_from_slice(&main_hdr);
+        rpm.extend_from_slice(&[0u8; 32 + 3]);
         rpm.extend_from_slice(&payload);
 
         let extracted = extract("tool.rpm", &rpm, &ExtractBudget::default());

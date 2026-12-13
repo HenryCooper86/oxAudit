@@ -59,6 +59,12 @@ pub struct BinaryComponent {
     pub vendor: String,
     pub product: String,
     pub version: String,
+    /// Optional OSV/package ecosystem when provenance provides one (e.g. `crates.io`, `Go`, `Maven`, `Debian:12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
+    /// Optional spec-compliant Package URL (PURL) when provenance provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purl: Option<String>,
     /// Files the component was detected in, relative to the scan target.
     pub paths: Vec<String>,
     pub vulnerabilities: Vec<BinaryVulnerability>,
@@ -225,6 +231,8 @@ pub fn parse_json2(raw: &str, target: &str, duration_ms: u64) -> Result<BinarySc
                 vendor: entry.vendor.clone(),
                 product: entry.product.clone(),
                 version: entry.version.clone(),
+                ecosystem: None,
+                purl: None,
                 paths: Vec::new(),
                 vulnerabilities: Vec::new(),
                 detected_by: vec![CVE_BIN_TOOL.to_string()],
@@ -336,6 +344,12 @@ pub fn merge_results(results: Vec<BinaryScanResult>) -> BinaryScanResult {
                     if existing.vendor.trim().is_empty() && !component.vendor.trim().is_empty() {
                         existing.vendor = component.vendor.clone();
                     }
+                    if existing.ecosystem.is_none() {
+                        existing.ecosystem = component.ecosystem.clone();
+                    }
+                    if existing.purl.is_none() {
+                        existing.purl = component.purl.clone();
+                    }
                     for path in component.paths {
                         if !existing.paths.contains(&path) {
                             existing.paths.push(path);
@@ -347,11 +361,9 @@ pub fn merge_results(results: Vec<BinaryScanResult>) -> BinaryScanResult {
                         }
                     }
                     for vulnerability in component.vulnerabilities {
-                        match existing
-                            .vulnerabilities
-                            .iter_mut()
-                            .find(|existing| existing.cve_id == vulnerability.cve_id)
-                        {
+                        match existing.vulnerabilities.iter_mut().find(|existing| {
+                            existing.cve_id.eq_ignore_ascii_case(&vulnerability.cve_id)
+                        }) {
                             None => existing.vulnerabilities.push(vulnerability),
                             Some(current) => {
                                 // Keep whichever scanner knew more.
@@ -361,6 +373,12 @@ pub fn merge_results(results: Vec<BinaryScanResult>) -> BinaryScanResult {
                                 if current.epss_probability.is_none() {
                                     current.epss_probability = vulnerability.epss_probability;
                                 }
+                                if current.epss_percentile.is_none() {
+                                    current.epss_percentile = vulnerability.epss_percentile;
+                                }
+                                current.known_exploited |= vulnerability.known_exploited;
+                                current.ransomware |= vulnerability.ransomware;
+                                current.public_exploit |= vulnerability.public_exploit;
                                 // A severity is a claim about a score and a vector,
                                 // so the three travel together. Taking the label from
                                 // one feed and the number from the other showed
@@ -648,6 +666,8 @@ mod tests {
             },
             product: product.into(),
             version: version.into(),
+            ecosystem: None,
+            purl: None,
             paths: vec![format!("/fw/{product}.so")],
             detected_by: vec![scanner.to_string()],
             vulnerabilities: cves

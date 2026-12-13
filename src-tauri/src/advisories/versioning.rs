@@ -104,14 +104,28 @@ pub fn ecosystem_within(scope: &str, ecosystem: &str) -> bool {
 
 /// Normalize a package name the way the ecosystem's registry does, so a
 /// lockfile spelling and the OSV spelling of the same package meet. PEP 503
-/// for PyPI, case-folding for npm; everything else matches exactly.
+/// for PyPI (collapsing runs of `-`, `_`, `.` to `-`), case-folding for
+/// case-insensitive registries (`npm`, `NuGet`, `Packagist`, `Composer`);
+/// everything else matches exactly.
 pub fn normalize_package(ecosystem: &str, name: &str) -> String {
     match ecosystem {
         "PyPI" => {
-            let folded = name.to_ascii_lowercase();
-            folded.replace(['-', '_', '.'], "-")
+            let mut out = String::with_capacity(name.len());
+            let mut separator = false;
+            for ch in name.chars() {
+                if matches!(ch, '-' | '_' | '.') {
+                    separator = true;
+                } else {
+                    if separator && !out.is_empty() {
+                        out.push('-');
+                    }
+                    separator = false;
+                    out.push(ch.to_ascii_lowercase());
+                }
+            }
+            out
         }
-        "npm" => name.to_ascii_lowercase(),
+        "npm" | "NuGet" | "Packagist" | "Composer" => name.to_ascii_lowercase(),
         _ => name.to_string(),
     }
 }
@@ -525,8 +539,8 @@ pub mod debian {
     use std::cmp::Ordering;
 
     pub fn compare(a: &str, b: &str) -> Option<Ordering> {
-        let (ea, ua, ra) = split_version(a);
-        let (eb, ub, rb) = split_version(b);
+        let (ea, ua, ra) = split_version(a)?;
+        let (eb, ub, rb) = split_version(b)?;
         Some(
             ea.cmp(&eb)
                 .then_with(|| compare_fragment(ua, ub))
@@ -535,15 +549,29 @@ pub mod debian {
     }
 
     /// `[epoch:]upstream[-revision]` with absent parts as zero/empty.
-    fn split_version(v: &str) -> (u64, &str, &str) {
-        let (epoch, rest) = match v.split_once(':') {
-            Some((epoch, rest)) => (epoch.parse().unwrap_or(0), rest),
-            None => (0, v),
+    /// Malformed epochs or empty upstream versions are refused (`None`) so the
+    /// matcher marks them undetermined rather than silently defaulting to 0.
+    fn split_version(v: &str) -> Option<(u64, &str, &str)> {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (epoch, rest) = match trimmed.split_once(':') {
+            Some((epoch, rest)) => {
+                if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (epoch.parse::<u64>().ok()?, rest)
+            }
+            None => (0, trimmed),
         };
-        match rest.rsplit_once('-') {
+        if rest.is_empty() {
+            return None;
+        }
+        Some(match rest.rsplit_once('-') {
             Some((upstream, revision)) => (epoch, upstream, revision),
             None => (epoch, rest, ""),
-        }
+        })
     }
 
     fn fragment_order(c: Option<char>) -> i32 {
@@ -563,10 +591,11 @@ pub mod debian {
             if a.starts_with(|c: char| c.is_ascii_digit())
                 || b.starts_with(|c: char| c.is_ascii_digit())
             {
-                let (num_a, rest_a) = take_number(a);
-                let (num_b, rest_b) = take_number(b);
-                if num_a != num_b {
-                    return num_a.cmp(&num_b);
+                let (num_a, rest_a) = take_digits(a);
+                let (num_b, rest_b) = take_digits(b);
+                let ord = num_a.len().cmp(&num_b.len()).then_with(|| num_a.cmp(num_b));
+                if ord != Ordering::Equal {
+                    return ord;
                 }
                 a = rest_a;
                 b = rest_b;
@@ -586,18 +615,13 @@ pub mod debian {
         }
     }
 
-    fn take_number(fragment: &str) -> (u64, &str) {
+    /// Arbitrary-precision unsigned decimal prefix with leading zeroes stripped.
+    fn take_digits(fragment: &str) -> (&str, &str) {
         let digits_end = fragment
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(fragment.len());
-        let digits = &fragment[..digits_end];
-        let value = digits.trim_start_matches('0');
-        let number = if value.is_empty() {
-            0
-        } else {
-            value.parse().unwrap_or(u64::MAX)
-        };
-        (number, &fragment[digits_end..])
+        let digits = fragment[..digits_end].trim_start_matches('0');
+        (digits, &fragment[digits_end..])
     }
 }
 
@@ -2159,5 +2183,28 @@ mod tests {
                 "{family:?}: {b:?} vs {a:?} (mirrored)"
             );
         }
+    }
+
+    #[test]
+    fn pep503_collapses_runs_and_debian_rejects_bad_epochs_and_handles_huge_numbers() {
+        assert_eq!(normalize_package("PyPI", "Foo__Bar..Baz"), "foo-bar-baz");
+        assert_eq!(
+            normalize_package("NuGet", "Newtonsoft.Json"),
+            "newtonsoft.json"
+        );
+        assert_eq!(
+            normalize_package("Packagist", "Symfony/Http-Kernel"),
+            "symfony/http-kernel"
+        );
+        // Malformed Debian epoch must return None (undetermined), never silently 0.
+        assert_eq!(debian::compare("abc:1.0", "1.0"), None);
+        // Arbitrary-precision digits past u64::MAX must still order accurately.
+        assert_eq!(
+            debian::compare(
+                "1.9999999999999999999999999999991",
+                "1.9999999999999999999999999999992"
+            ),
+            Some(Ordering::Less)
+        );
     }
 }

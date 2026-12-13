@@ -22,7 +22,9 @@ pub(crate) fn sorted_entries(
     entries
 }
 
+pub mod android_apk;
 pub mod bdb_hash;
+pub mod binary_meta;
 pub mod canonical_json;
 pub mod go_buildinfo;
 pub mod go_inventory;

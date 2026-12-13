@@ -133,7 +133,7 @@ impl UsageIndex {
         index.rust_sources = entries
             .iter()
             .filter(|(path, _)| path.ends_with(".rs"))
-            .map(|(_, content)| content.clone())
+            .map(|(_, content)| strip_rust_comments_and_strings(content))
             .collect();
         index
     }
@@ -148,12 +148,13 @@ impl UsageIndex {
             rust_sources: entries
                 .iter()
                 .filter(|(path, _)| path.ends_with(".rs"))
-                .map(|(_, content)| content.clone())
+                .map(|(_, content)| strip_rust_comments_and_strings(content))
                 .collect(),
             ..UsageIndex::default()
         };
         for (path, content) in entries {
-            let extracted = extract(content);
+            let cleaned = strip_comments(path, content);
+            let extracted = extract(&cleaned);
             for (ecosystem, references) in extracted.references {
                 for reference in references {
                     index
@@ -283,6 +284,138 @@ fn canonical_candidates(ecosystem: &str, package_name: &str) -> Option<Vec<Strin
 struct Extracted {
     references: Vec<(&'static str, Vec<String>)>,
     go_ambiguous: Vec<String>,
+}
+
+/// Strip line and block comments (preserving quoted string literals needed by
+/// import statements like `import "pkg"` or `require("pkg")`) so commented-out
+/// imports do not trigger false-positive direct-usage reachability.
+fn strip_comments(path: &str, source: &str) -> String {
+    let hash_comments = path.ends_with(".py") || path.ends_with(".rb") || path.ends_with(".php");
+    let slash_comments = !path.ends_with(".py") && !path.ends_with(".rb");
+    let single_quote_str = !path.ends_with(".rs");
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'`') || (single_quote_str && b == b'\'') {
+            in_str = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if slash_comments && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if slash_comments && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = source[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Strip comments AND double-quoted string literals from Rust source before
+/// matching RustSec affected function paths so log messages and doc comments
+/// do not falsely mark an advisory function as referenced.
+fn strip_rust_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                out.push(' ');
+            } else {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if b == b'"' {
+                in_str = false;
+                i += 1;
+                out.push(' ');
+            } else {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = source[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn extract(content: &str) -> Extracted {
@@ -810,6 +943,25 @@ mod tests {
             "script.js".to_string(),
             "remove_dir_all::remove_dir_all".to_string(),
         )]);
+        assert!(index
+            .referenced_functions(&["remove_dir_all::remove_dir_all".to_string()])
+            .is_empty());
+    }
+
+    #[test]
+    fn commented_imports_and_string_literals_do_not_trigger_reachability() {
+        let index = super::UsageIndex::build(&[
+            (
+                "src/app.js".to_string(),
+                "// import lodash from 'lodash';\n/* require('express') */\nconst x = 1;\n".to_string(),
+            ),
+            (
+                "src/main.rs".to_string(),
+                "// use remove_dir_all::remove_dir_all;\nfn main() { println!(\"remove_dir_all::remove_dir_all\"); }\n".to_string(),
+            ),
+        ]);
+        assert_eq!(index.lookup("npm", "lodash").referenced, Some(false));
+        assert_eq!(index.lookup("npm", "express").referenced, Some(false));
         assert!(index
             .referenced_functions(&["remove_dir_all::remove_dir_all".to_string()])
             .is_empty());

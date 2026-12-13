@@ -340,7 +340,7 @@ pub fn same_package(ecosystem: &str, left: &str, right: &str) -> bool {
             };
             normalize(left) == normalize(right)
         }
-        "NuGet" | "Packagist" => left.eq_ignore_ascii_case(right),
+        "NuGet" | "Packagist" | "Composer" => left.eq_ignore_ascii_case(right),
         _ => left == right,
     }
 }

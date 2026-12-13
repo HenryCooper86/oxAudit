@@ -41,6 +41,10 @@ pub(crate) struct LiveLimits {
     /// templates always connect directly. Proxy environment variables are
     /// never read.
     pub proxy: Option<Url>,
+    /// When enabled, lazily probes a random nonexistent path on targets that
+    /// produce 2xx HTTP matches on non-root paths to suppress catch-all SPA /
+    /// soft-404 false positives.
+    pub soft_404_calibration: bool,
 }
 
 impl Default for LiveLimits {
@@ -54,6 +58,7 @@ impl Default for LiveLimits {
             max_redirects_cap: MAX_REDIRECTS_CAP,
             max_host_errors: 30,
             proxy: None,
+            soft_404_calibration: false,
         }
     }
 }

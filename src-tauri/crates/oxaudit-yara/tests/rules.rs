@@ -256,13 +256,13 @@ fn broken_source_is_skipped_and_others_compile() {
         &CompileLimits::default(),
     )
     .unwrap();
-    assert_eq!(rs.rules().len(), 2);
+    assert_eq!(rs.rules().len(), 3);
     assert_eq!(rs.skipped().len(), 1);
     let skip = &rs.skipped()[0];
     assert_eq!(skip.origin, "bad.yar");
     assert_eq!(skip.line, Some(4));
     assert!(skip.message.contains("nope_undefined"), "{}", skip.message);
-    assert_eq!(names(&scan(&rs, b"")), ["g1", "g2"]);
+    assert_eq!(names(&scan(&rs, b"")), ["g1", "ok_but_lost", "g2"]);
 }
 
 #[test]

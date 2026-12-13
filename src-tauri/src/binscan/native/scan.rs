@@ -548,6 +548,55 @@ fn scan_buffer_at_depth(
         if stats.entries > 0 {
             annotate_packages(&mut detections, distro);
             supersede_manifest_identities(&mut detections);
+            if classification != Classification::OpaqueBinary {
+                return detections;
+            }
+            // For firmware / opaque images with embedded SquashFS partitions,
+            // keep the SquashFS detections AND still scan the outer raw bytes
+            // so bootloaders (e.g. U-Boot) and raw kernels outside SquashFS
+            // are not dropped.
+            let raw_truncated = bytes.len() > strings::MAX_FILE_BYTES;
+            if raw_truncated {
+                notes.coverage.unexamined_content += 1;
+                notes.push(format!(
+                    "{display}: scanned only the first {} bytes (prefix); later content was not examined",
+                    strings::MAX_FILE_BYTES
+                ));
+            }
+            let extracted_products: BTreeSet<(String, String)> = detections
+                .iter()
+                .map(|d| {
+                    (
+                        d.vendor.to_ascii_lowercase(),
+                        d.product.to_ascii_lowercase(),
+                    )
+                })
+                .collect();
+            let raw_bytes = &bytes[..bytes.len().min(strings::MAX_FILE_BYTES)];
+            let blob = strings::extract(raw_bytes);
+            for hit in signatures.detect(file_name, &blob, raw_bytes) {
+                let key = (
+                    hit.vendor.to_ascii_lowercase(),
+                    hit.product.to_ascii_lowercase(),
+                );
+                if extracted_products.contains(&key) {
+                    continue;
+                }
+                detections.push(Detection {
+                    vendor: hit.vendor,
+                    product: hit.product,
+                    raw_version: hit.version.clone(),
+                    version: hit.version,
+                    ecosystem: None,
+                    package_name: None,
+                    source_package: None,
+                    path: display.to_string(),
+                    source: hit.evidence.into(),
+                    truncated: truncated || raw_truncated,
+                });
+            }
+            annotate_packages(&mut detections, distro);
+            supersede_manifest_identities(&mut detections);
             return detections;
         }
         if matches!(classification, Classification::Archive(_)) {
@@ -608,6 +657,92 @@ fn scan_buffer_at_depth(
         )
     ) {
         detections.extend(go_build_info_detections(display, bytes, truncated, notes));
+        detections.extend(cargo_auditable_detections(display, bytes, truncated, notes));
+    }
+
+    if matches!(
+        classification,
+        Classification::Executable(filetype::Format::Pe)
+    ) {
+        if let Some(pe_info) = oxaudit_parsers::binary_meta::extract_pe_version_info(bytes) {
+            let candidate_name = pe_info
+                .product_name
+                .as_deref()
+                .or(pe_info.original_filename.as_deref());
+            let candidate_ver = pe_info
+                .product_version
+                .as_deref()
+                .or(pe_info.file_version.as_deref())
+                .map(|v| v.replace(',', ".").replace(' ', ""));
+            if let Some(raw_name) = candidate_name {
+                let normalized_name = raw_name
+                    .trim()
+                    .trim_end_matches(".dll")
+                    .trim_end_matches(".exe");
+                if let Some((vendor, product)) = signatures.resolve_alias(normalized_name) {
+                    let version = candidate_ver
+                        .as_deref()
+                        .map(upstream_version)
+                        .filter(|v| !v.is_empty());
+                    detections.push(Detection {
+                        vendor: vendor.to_string(),
+                        product: product.to_string(),
+                        raw_version: candidate_ver,
+                        version,
+                        ecosystem: None,
+                        package_name: None,
+                        source_package: None,
+                        path: display.to_string(),
+                        source: DetectionSource::Content,
+                        truncated,
+                    });
+                }
+            }
+        }
+    }
+
+    if matches!(
+        classification,
+        Classification::Executable(filetype::Format::MachO)
+    ) {
+        for dylib in oxaudit_parsers::binary_meta::extract_macho_dylib_info(bytes) {
+            if let Some((vendor, product)) = signatures.resolve_alias(&dylib.library_name) {
+                detections.push(Detection {
+                    vendor: vendor.to_string(),
+                    product: product.to_string(),
+                    raw_version: Some(dylib.current_version.clone()),
+                    version: Some(dylib.current_version),
+                    ecosystem: None,
+                    package_name: None,
+                    source_package: None,
+                    path: display.to_string(),
+                    source: DetectionSource::Content,
+                    truncated,
+                });
+            }
+        }
+    }
+
+    if matches!(
+        classification,
+        Classification::Executable(filetype::Format::Dex)
+    ) {
+        if let Some(dex) = oxaudit_parsers::android_apk::parse_dex(bytes) {
+            for lib in dex.libraries {
+                detections.push(Detection {
+                    vendor: String::new(),
+                    product: lib.coordinates.clone(),
+                    raw_version: lib.version.clone(),
+                    version: lib.version,
+                    ecosystem: Some("Maven".to_string()),
+                    package_name: Some(lib.coordinates),
+                    source_package: None,
+                    path: display.to_string(),
+                    source: DetectionSource::JarManifest,
+                    truncated,
+                });
+            }
+        }
     }
 
     let blob = strings::extract(bytes);
@@ -630,6 +765,68 @@ fn scan_buffer_at_depth(
     detections
 }
 
+/// Extract Rust crate dependencies embedded by `cargo auditable` in `.dep-v0`
+/// / `__DATA,__dep_v0` sections (zlib-compressed JSON, capped at 16 MiB).
+fn cargo_auditable_detections(
+    display: &str,
+    bytes: &[u8],
+    truncated: bool,
+    notes: &mut ScanNotes,
+) -> Vec<Detection> {
+    const MAX_AUDITABLE_JSON_BYTES: u64 = 16 * 1024 * 1024;
+    let Some(compressed) = oxaudit_parsers::binary_meta::extract_dep_v0_section(bytes) else {
+        return Vec::new();
+    };
+    if compressed.is_empty() {
+        return Vec::new();
+    }
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut json_bytes = Vec::new();
+    use std::io::Read;
+    if let Err(err) = decoder
+        .by_ref()
+        .take(MAX_AUDITABLE_JSON_BYTES + 1)
+        .read_to_end(&mut json_bytes)
+    {
+        notes.coverage.partial_inventories += 1;
+        notes.push(format!(
+            "{display}: cargo-auditable .dep-v0 section could not be decompressed: {err}"
+        ));
+        return Vec::new();
+    }
+    if json_bytes.len() as u64 > MAX_AUDITABLE_JSON_BYTES {
+        notes.coverage.partial_inventories += 1;
+        notes.push(format!(
+            "{display}: cargo-auditable .dep-v0 section exceeded the {MAX_AUDITABLE_JSON_BYTES}-byte cap"
+        ));
+        return Vec::new();
+    }
+    let crates = match oxaudit_parsers::binary_meta::parse_cargo_auditable_json(&json_bytes) {
+        Ok(crates) => crates,
+        Err(reason) => {
+            notes.coverage.partial_inventories += 1;
+            notes.push(format!("{display}: {reason}"));
+            return Vec::new();
+        }
+    };
+    crates
+        .into_iter()
+        .filter(|c| c.source == "crates.io")
+        .map(|c| Detection {
+            vendor: String::new(),
+            product: c.name.clone(),
+            version: Some(c.version.clone()),
+            raw_version: Some(c.version),
+            ecosystem: Some("crates.io".to_string()),
+            package_name: Some(c.name),
+            source_package: None,
+            path: display.to_string(),
+            source: DetectionSource::GoBuildInfo,
+            truncated,
+        })
+        .collect()
+}
+
 /// The standard library and modules a Go binary was linked with, from its
 /// build information. The standard library is asked about as OSV's Go
 /// `stdlib` package at the exact Go version; `toolchain` is not, because
@@ -644,6 +841,7 @@ fn go_build_info_detections(
         Ok(Some(info)) => info,
         Ok(None) => return Vec::new(),
         Err(reason) => {
+            notes.coverage.partial_inventories += 1;
             notes.push(format!("{display}: {reason}"));
             return Vec::new();
         }
@@ -799,6 +997,7 @@ const PACKAGE_METADATA_TAILS: &[&[&str]] = &[
     &["usr", "lib", "sysimage", "rpm", "Packages.db"],
     &["var", "lib", "rpm", "rpmdb.sqlite-wal"],
     &["usr", "lib", "sysimage", "rpm", "rpmdb.sqlite-wal"],
+    &["var", "lib", "rpmmanifest", "container-manifest-2"],
 ];
 
 /// A path relative to the scan root, component by component.
@@ -844,6 +1043,7 @@ fn is_metadata_file_name(path: &Path) -> bool {
                 | "rpmdb.sqlite-wal"
                 | "Packages"
                 | "Packages.db"
+                | "container-manifest-2"
         )
     )
 }
@@ -998,6 +1198,89 @@ fn scan_member(
         }
         return;
     }
+    if oxaudit_parsers::android_apk::is_android_manifest_path(&member.path) {
+        if let Some(manifest) = oxaudit_parsers::android_apk::parse_android_manifest(&member.bytes)
+        {
+            if let Some(pkg) = manifest.package_name.as_ref().filter(|p| !p.is_empty()) {
+                detections.push(Detection {
+                    vendor: String::new(),
+                    product: pkg.clone(),
+                    version: manifest.version_name.clone(),
+                    raw_version: manifest.version_name.clone(),
+                    ecosystem: None,
+                    package_name: Some(pkg.clone()),
+                    source_package: None,
+                    path: member.path.clone(),
+                    source: DetectionSource::JarManifest,
+                    truncated: false,
+                });
+            }
+            for issue in &manifest.issues {
+                notes.push(format!(
+                    "{} [APK {} / {}]: {}",
+                    member.path, issue.severity, issue.code, issue.detail
+                ));
+            }
+            return;
+        }
+    }
+    if let Some((coordinates, version)) =
+        oxaudit_parsers::android_apk::parse_meta_inf_version(&member.path, &member.bytes)
+    {
+        if *maven_artifacts < MAX_MAVEN_ARTIFACTS {
+            detections.push(Detection {
+                vendor: String::new(),
+                product: coordinates.clone(),
+                version: Some(version.clone()),
+                raw_version: Some(version),
+                ecosystem: Some("Maven".to_string()),
+                package_name: Some(coordinates),
+                source_package: None,
+                path: member.path.clone(),
+                source: DetectionSource::PomProperties,
+                truncated: false,
+            });
+            *maven_artifacts += 1;
+        }
+        return;
+    }
+    if let Some((coordinates, version)) =
+        oxaudit_parsers::android_apk::parse_app_metadata_properties(&member.path, &member.bytes)
+    {
+        if *maven_artifacts < MAX_MAVEN_ARTIFACTS {
+            detections.push(Detection {
+                vendor: String::new(),
+                product: coordinates.clone(),
+                version: Some(version.clone()),
+                raw_version: Some(version),
+                ecosystem: Some("Maven".to_string()),
+                package_name: Some(coordinates),
+                source_package: None,
+                path: member.path.clone(),
+                source: DetectionSource::PomProperties,
+                truncated: false,
+            });
+            *maven_artifacts += 1;
+        }
+        return;
+    }
+    if oxaudit_parsers::android_apk::is_apk_signature_path(&member.path) {
+        if let Some(sig) = oxaudit_parsers::android_apk::inspect_apk_signature(&member.bytes) {
+            if sig.debug_certificate {
+                notes.push(format!(
+                    "{} [APK high / apk-debug-signed]: APK is signed with an Android Debug certificate and must not be distributed to production",
+                    member.path
+                ));
+            }
+            if let Some(algo) = sig.weak_digest_algorithm {
+                notes.push(format!(
+                    "{} [APK medium / apk-weak-signature-algorithm]: APK v1 signature uses weak digest algorithm {algo}",
+                    member.path
+                ));
+            }
+        }
+        return;
+    }
     let member_name = member
         .path
         .rsplit('/')
@@ -1122,6 +1405,8 @@ fn scan_os_metadata(
         Some(os_packages::parse_dpkg_status(bytes))
     } else if os_packages::is_apk_installed_path(path) {
         Some(os_packages::parse_apk_installed(bytes))
+    } else if os_packages::is_rpm_container_manifest_path(path) {
+        Some(os_packages::parse_rpm_container_manifest(bytes))
     } else {
         None
     };
@@ -1265,6 +1550,12 @@ struct LayerBook {
     /// `oci-layout` and `index.json`, which mark one saved in OCI form.
     oci_layout: bool,
     oci_index: bool,
+    /// Raw `index.json` bytes from an OCI archive tar (bounded to `MAX_MANIFEST_BYTES`).
+    oci_index_bytes: Option<Vec<u8>>,
+    /// Small JSON blobs under `blobs/sha256/<hex>` seen at the root of an OCI archive tar.
+    oci_json_blobs: HashMap<String, Vec<u8>>,
+    /// Resolved OCI archive layer stacks once `index.json` + manifest blobs are inspected.
+    oci_stacks: Option<Result<Vec<Vec<String>>, String>>,
     /// Layer order known before any member is read — a registry pull's or an
     /// OCI layout's — for images whose layers are separate files.
     stacks: Option<Vec<Vec<String>>>,
@@ -1398,8 +1689,107 @@ impl LayerBook {
             RootManifest::Foreign if marked => {
                 LayerOrder::Unreadable("its manifest.json is not one of images")
             }
+            RootManifest::Absent if self.oci_layout && self.oci_index => match &self.oci_stacks {
+                Some(Ok(stacks)) => LayerOrder::Ordered(stacks),
+                Some(Err(reason)) => LayerOrder::Unreadable(reason),
+                None => LayerOrder::Unreadable("its OCI index.json could not be resolved"),
+            },
             RootManifest::Absent if marked => LayerOrder::Unreadable("it has no manifest.json"),
             RootManifest::Absent | RootManifest::Foreign => LayerOrder::NotAnImage,
+        }
+    }
+
+    /// Resolve `oci-archive` (`index.json` + `blobs/sha256/<hex>`) layer stacks
+    /// when a saved OCI tarball has no Docker `manifest.json`.
+    fn finalize_oci_archive(&mut self) {
+        if self.manifest != RootManifest::Absent || !self.oci_layout || !self.oci_index {
+            return;
+        }
+        let Some(index_bytes) = self.oci_index_bytes.as_deref() else {
+            self.oci_stacks = Some(Err("its OCI index.json exceeded the size limit".into()));
+            return;
+        };
+        let index: serde_json::Value = match serde_json::from_slice(index_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.oci_stacks = Some(Err(format!("its OCI index.json is not valid JSON: {e}")));
+                return;
+            }
+        };
+        let Some(entries) = index.get("manifests").and_then(serde_json::Value::as_array) else {
+            self.oci_stacks = Some(Err("its OCI index.json lists no manifests".into()));
+            return;
+        };
+        let mut manifest_digests = Vec::new();
+        for entry in entries {
+            let Some(digest) = entry
+                .get("digest")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|d| d.strip_prefix("sha256:"))
+            else {
+                continue;
+            };
+            let media_type = entry
+                .get("mediaType")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let blob_key = format!("blobs/sha256/{digest}");
+            if media_type.contains("index") || media_type.contains("manifest.list") {
+                if let Some(nested_bytes) = self.oci_json_blobs.get(&blob_key) {
+                    if let Ok(nested) = serde_json::from_slice::<serde_json::Value>(nested_bytes) {
+                        if let Some(nested_entries) = nested
+                            .get("manifests")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for nested_entry in nested_entries {
+                                if let Some(nd) = nested_entry
+                                    .get("digest")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(|d| d.strip_prefix("sha256:"))
+                                {
+                                    manifest_digests.push(format!("blobs/sha256/{nd}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                manifest_digests.push(blob_key);
+            }
+        }
+        let mut stacks = Vec::new();
+        for manifest_blob in manifest_digests {
+            let Some(bytes) = self.oci_json_blobs.get(&manifest_blob) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                continue;
+            };
+            let Some(layer_entries) = manifest.get("layers").and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            let stack: Vec<String> = layer_entries
+                .iter()
+                .filter_map(|layer| {
+                    let digest = layer
+                        .get("digest")
+                        .and_then(serde_json::Value::as_str)?
+                        .strip_prefix("sha256:")?;
+                    Some(layer_name(&format!("blobs/sha256/{digest}")))
+                })
+                .collect();
+            if !stack.is_empty() {
+                stacks.push(stack);
+            }
+        }
+        if stacks.is_empty() {
+            self.oci_stacks = Some(Err(
+                "its OCI index.json resolved no readable image manifests".into(),
+            ));
+        } else {
+            self.oci_stacks = Some(Ok(stacks));
         }
     }
 
@@ -1442,7 +1832,23 @@ impl LayerBook {
             return;
         };
         let name = name.trim_start_matches('/');
-        if name.contains(['!', '/']) {
+        if name.contains('!') {
+            return;
+        }
+        if let Some(hex) = name.strip_prefix("blobs/sha256/") {
+            if !hex.contains('/')
+                && hex.len() == 64
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && bytes.len() <= MAX_MANIFEST_BYTES
+                && self.oci_json_blobs.len() < 64
+                && bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+            {
+                self.oci_json_blobs
+                    .insert(format!("blobs/sha256/{hex}"), bytes.to_vec());
+            }
+            return;
+        }
+        if name.contains('/') {
             return;
         }
         match name {
@@ -1451,7 +1857,12 @@ impl LayerBook {
             }
             "repositories" => self.legacy = true,
             "oci-layout" => self.oci_layout = true,
-            "index.json" => self.oci_index = true,
+            "index.json" => {
+                self.oci_index = true;
+                if bytes.len() <= MAX_MANIFEST_BYTES {
+                    self.oci_index_bytes = Some(bytes.to_vec());
+                }
+            }
             _ => {}
         }
     }
@@ -1480,11 +1891,29 @@ impl LayerBook {
     /// What the layers above `layer` do to `file` in one image: replace it,
     /// or delete it with a whiteout. `None` when the image still shows it.
     fn hidden_by(&self, stack: &[String], layer: &str, file: &str) -> Option<Removal> {
+        const RPM_DB_SUFFIXES: [&str; 4] = [
+            "var/lib/rpm/rpmdb.sqlite",
+            "usr/lib/sysimage/rpm/rpmdb.sqlite",
+            "var/lib/rpm/Packages",
+            "usr/lib/sysimage/rpm/Packages",
+        ];
+        let rpm_root = RPM_DB_SUFFIXES
+            .iter()
+            .find_map(|suffix| file.strip_suffix(suffix))
+            .filter(|root| root.is_empty() || root.ends_with('/'));
+
         let above = stack.iter().rposition(|name| name == layer)? + 1;
         stack[above..].iter().find_map(|upper| {
             self.files
                 .get(upper)
-                .is_some_and(|files| files.contains(file))
+                .is_some_and(|files| {
+                    files.contains(file)
+                        || rpm_root.is_some_and(|root| {
+                            RPM_DB_SUFFIXES
+                                .iter()
+                                .any(|suffix| files.contains(&format!("{root}{suffix}")))
+                        })
+                })
                 .then_some(Removal::Replaced)
                 .or_else(|| {
                     self.whiteouts
@@ -1582,7 +2011,8 @@ impl LayerBook {
     /// Reduce the detections to each image's merged filesystem, and give its
     /// package entries the identity that filesystem declares. A container
     /// that is not a saved image is left exactly as scanned.
-    fn resolve(&self, detections: &mut Vec<Detection>) -> Resolution {
+    fn resolve(&mut self, detections: &mut Vec<Detection>) -> Resolution {
+        self.finalize_oci_archive();
         let mut resolution = Resolution::default();
         let stacks: &[Vec<String>] = match self.order() {
             LayerOrder::NotAnImage => return resolution,
@@ -1873,15 +2303,54 @@ fn parse_pom_properties(bytes: &[u8]) -> Option<(String, String, String)> {
     Some((group?, artifact?, version?))
 }
 
+/// Build a spec-compliant Package URL (PURL) from a detection when provenance
+/// supplies a known ecosystem and version.
+pub(crate) fn detection_purl(ecosystem: Option<&str>, name: &str, version: &str) -> Option<String> {
+    let eco = ecosystem?;
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    let eco_base = eco.split(':').next().unwrap_or(eco);
+    match eco_base {
+        "crates.io" => Some(format!("pkg:cargo/{name}@{version}")),
+        "Go" => Some(format!("pkg:golang/{name}@{version}")),
+        "Maven" => {
+            if let Some((group, artifact)) = name.split_once(':') {
+                Some(format!("pkg:maven/{group}/{artifact}@{version}"))
+            } else {
+                Some(format!("pkg:maven/{name}@{version}"))
+            }
+        }
+        "PyPI" => Some(format!("pkg:pypi/{name}@{version}")),
+        "npm" => Some(format!("pkg:npm/{}@{version}", name.replace('@', "%40"))),
+        "Debian" | "Ubuntu" => Some(format!(
+            "pkg:deb/{}/{name}@{version}",
+            eco_base.to_ascii_lowercase()
+        )),
+        "Alpine" => Some(format!("pkg:apk/alpine/{name}@{version}")),
+        "Red Hat" | "Rocky Linux" | "AlmaLinux" | "openSUSE" | "Azure Linux" | "openEuler" => {
+            let ns = eco_base.to_ascii_lowercase().replace(' ', "-");
+            Some(format!("pkg:rpm/{ns}/{name}@{version}"))
+        }
+        _ => None,
+    }
+}
+
 pub fn fold(detections: Vec<Detection>) -> Vec<BinaryComponent> {
     let mut grouped: BTreeMap<(String, String), (BinaryComponent, DetectionSource)> =
         BTreeMap::new();
 
     for detection in detections {
-        let key = (
-            detection.product.to_ascii_lowercase(),
-            detection.version.clone().unwrap_or_default(),
+        let version = detection.version.clone().unwrap_or_default();
+        let purl = detection_purl(
+            detection.ecosystem.as_deref(),
+            detection
+                .package_name
+                .as_deref()
+                .unwrap_or(&detection.product),
+            &version,
         );
+        let key = (detection.product.to_ascii_lowercase(), version.clone());
         match grouped.get_mut(&key) {
             None => {
                 grouped.insert(
@@ -1890,7 +2359,9 @@ pub fn fold(detections: Vec<Detection>) -> Vec<BinaryComponent> {
                         BinaryComponent {
                             vendor: detection.vendor,
                             product: detection.product,
-                            version: detection.version.unwrap_or_default(),
+                            version,
+                            ecosystem: detection.ecosystem,
+                            purl,
                             paths: vec![detection.path],
                             vulnerabilities: Vec::new(),
                             detected_by: vec![NATIVE.to_string()],
@@ -1906,6 +2377,12 @@ pub fn fold(detections: Vec<Detection>) -> Vec<BinaryComponent> {
                 // A signature knows the vendor; the package note does not.
                 if component.vendor.is_empty() && !detection.vendor.is_empty() {
                     component.vendor = detection.vendor;
+                }
+                if component.ecosystem.is_none() {
+                    component.ecosystem = detection.ecosystem;
+                }
+                if component.purl.is_none() {
+                    component.purl = purl;
                 }
                 if detection.source > *best {
                     *best = detection.source;
@@ -2582,6 +3059,9 @@ mod tests {
             legacy: false,
             oci_layout: false,
             oci_index: false,
+            oci_index_bytes: None,
+            oci_json_blobs: HashMap::new(),
+            oci_stacks: None,
             stacks: None,
             keys: HashMap::new(),
             container: String::new(),

@@ -706,6 +706,8 @@ mod advisory_policy_tests {
             vendor: String::new(),
             product: product.into(),
             version: version.into(),
+            ecosystem: None,
+            purl: None,
             paths: vec![format!("image.tar!/{product}")],
             vulnerabilities: vec![vulnerability("CVE-2099-2222")],
             detected_by: vec!["oxaudit".into()],

@@ -52,6 +52,8 @@ pub(crate) fn build_client(
         .danger_accept_invalid_certs(true)
         .tls_info(true)
         .gzip(true)
+        .brotli(true)
+        .deflate(true)
         .http1_only()
         .connect_timeout(limits.timeout)
         .timeout(limits.timeout)

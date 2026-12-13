@@ -354,8 +354,10 @@ fn is_identifier_kind(kind: &str) -> bool {
         kind,
         "identifier"
             | "shorthand_property_identifier"
-            // PHP calls a bare identifier a `name`; Swift a `simple_identifier`.
+            // PHP calls a bare identifier a `name` and variables `variable_name`;
+            // Swift calls an identifier `simple_identifier`.
             | "name"
+            | "variable_name"
             | "simple_identifier"
     )
 }
@@ -1344,14 +1346,20 @@ pub fn enclosing_function<'tree>(root: Node<'tree>, offset: usize) -> Option<Nod
                 | "arrow_function"
                 | "method_definition"
                 | "function"
+                // Ruby
+                | "method"
+                | "singleton_method"
                 // Rust
                 | "function_item"
-                // Java
+                | "closure_expression"
+                // Java / Go / C#
                 | "method_declaration"
                 | "constructor_declaration"
                 // Go
                 | "func_literal"
                 | "method_declaration_go"
+                // Kotlin / Swift
+                | "lambda_literal"
         ) {
             return Some(node);
         }
@@ -1529,12 +1537,32 @@ fn bound_value<'tree>(node: Node<'tree>, source: &str, name: &str) -> Option<Nod
             .child_by_field_name("name")
             .filter(|target| text(*target, source) == name)
             .and(node.child_by_field_name("value")),
-        // Rust
+        // C / C++ (`int x = expr;`)
+        "init_declarator" => node
+            .child_by_field_name("declarator")
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Go `var x = expr` / `const x = expr`
+        "var_spec" | "const_spec" => node
+            .child_by_field_name("name")
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Rust `let`, `const`, `static`
         "let_declaration" => node
             .child_by_field_name("pattern")
             .filter(|target| text(*target, source) == name)
             .and(node.child_by_field_name("value")),
-        // Python, Go (`=` and `:=`)
+        "const_item" | "static_item" => node
+            .child_by_field_name("name")
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Kotlin / Swift `val x = expr` / `let x = expr`
+        "property_declaration" => node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("pattern"))
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Python, Go (`=` and `:=`), PHP (`$x = expr`)
         "assignment" | "assignment_expression" | "short_var_declaration" => node
             .child_by_field_name("left")
             .filter(|target| text(*target, source) == name)

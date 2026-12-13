@@ -93,6 +93,17 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
             .detected_by
             .iter()
             .any(|detector| detector == crate::binscan::native::scan::NATIVE);
+        let multi_scanner = component.detected_by.len() > 1;
+        let has_structured_id = component.purl.is_some() || component.ecosystem.is_some();
+        let confidence = if multi_scanner {
+            0.95
+        } else if has_structured_id {
+            0.90
+        } else if native {
+            0.85
+        } else {
+            0.75
+        };
         components.push(Component {
             depends_on: Vec::new(),
             license: None,
@@ -100,8 +111,8 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
             name: component.product.clone(),
             version: (!component.version.is_empty()).then(|| component.version.clone()),
             supplier: (!component.vendor.is_empty()).then(|| component.vendor.clone()),
-            ecosystem: None,
-            purl: None,
+            ecosystem: component.ecosystem.clone(),
+            purl: component.purl.clone(),
             cpes: if component.vendor.is_empty() || component.version.is_empty() {
                 Vec::new()
             } else {
@@ -118,7 +129,7 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
                     IdentityMethod::ExternalTool
                 },
                 value: format!("{}:{}", component.product, component.version),
-                confidence: if native { 0.85 } else { 0.75 },
+                confidence,
                 source_artifact_id: artifact.id.clone(),
             }],
         });

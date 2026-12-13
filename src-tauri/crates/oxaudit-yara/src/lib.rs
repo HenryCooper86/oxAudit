@@ -214,6 +214,127 @@ fn describe_error(source: &RuleSource, err: &yara_x::errors::CompileError) -> Sk
 
 /// Compile one source in a fresh compiler and return its rule identifiers.
 /// Nothing from a failing source can leak into the real compiler this way.
+/// Split a multi-rule YARA file into single-rule `RuleSource` chunks,
+/// preserving supported `import "..."` statements so one failing rule or
+/// unsupported module does not discard valid sibling rules in the same file.
+fn split_yara_rules(source: &RuleSource) -> Vec<(RuleSource, usize)> {
+    const SUPPORTED_IMPORTS: &[&str] = &[
+        "pe", "elf", "macho", "dotnet", "lnk", "dex", "math", "hash", "string", "time", "console",
+    ];
+    let text = source.text.as_str();
+    let mut imports = String::new();
+    let mut import_lines = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("import ") {
+            let mod_name = rest.trim().trim_matches('"');
+            if SUPPORTED_IMPORTS.contains(&mod_name) {
+                imports.push_str(trimmed);
+                imports.push('\n');
+                import_lines += 1;
+            }
+        }
+    }
+
+    // Walk top-level rule blocks tracking comments, string literals, and `{}` depth.
+    let bytes = text.as_bytes();
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut block_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && block_start.is_none() {
+            // Check for top-level `rule `, `private rule `, or `global rule ` at a word boundary.
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            if prev_ok {
+                let tail = &text[i..];
+                if tail.starts_with("rule ")
+                    || tail.starts_with("rule\t")
+                    || tail.starts_with("private ")
+                    || tail.starts_with("global ")
+                {
+                    block_start = Some(i);
+                }
+            }
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(start) = block_start.take() {
+                    blocks.push((start, i + 1));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (start, end))| {
+            let start_newlines = text[..start].bytes().filter(|&b| b == b'\n').count();
+            let line_offset = start_newlines.saturating_sub(import_lines);
+            (
+                RuleSource {
+                    namespace: format!("{}#r{}", source.namespace, idx),
+                    origin: source.origin.clone(),
+                    text: format!("{imports}{}", &text[start..end]),
+                },
+                line_offset,
+            )
+        })
+        .collect()
+}
+
 fn trial(source: &RuleSource) -> Result<Vec<String>, SkippedSource> {
     let mut compiler = new_compiler();
     add_to(&mut compiler, source)?;
@@ -289,35 +410,78 @@ impl RuleSet {
         }
 
         let mut skipped = Vec::new();
-        let mut accepted: Vec<&RuleSource> = Vec::new();
+        let mut accepted: Vec<RuleSource> = Vec::new();
         let mut origin_by_ns_rule = std::collections::HashMap::new();
         let mut compiler = new_compiler();
         for source in sources {
-            let identifiers = match trial(source) {
-                Ok(ids) => ids,
-                Err(skip) => {
-                    skipped.push(skip);
-                    continue;
-                }
-            };
-            match add_to(&mut compiler, source) {
-                Ok(()) => {
-                    accepted.push(source);
-                    for id in identifiers {
-                        origin_by_ns_rule
-                            .insert((source.namespace.clone(), id), source.origin.clone());
+            match trial(source) {
+                Ok(identifiers) => {
+                    match add_to(&mut compiler, source) {
+                        Ok(()) => {
+                            accepted.push(source.clone());
+                            for id in identifiers {
+                                origin_by_ns_rule
+                                    .insert((source.namespace.clone(), id), source.origin.clone());
+                            }
+                        }
+                        Err(skip) => {
+                            skipped.push(skip);
+                            compiler = new_compiler();
+                            for prior in &accepted {
+                                let _ = add_to(&mut compiler, prior);
+                            }
+                        }
                     }
                 }
-                Err(skip) => {
-                    // Failed only in combination with earlier sources (for
-                    // example a duplicate rule name in one namespace). YARA-X
-                    // may have kept some of its rules, so rebuild from the
-                    // sources already accepted.
-                    skipped.push(skip);
-                    compiler = new_compiler();
-                    for prior in &accepted {
-                        // These compiled before and nothing was removed.
-                        let _ = add_to(&mut compiler, prior);
+                Err(whole_skip) => {
+                    // When a multi-rule file fails to compile as a whole (for
+                    // example one rule references an unavailable module like
+                    // `vt` or has a syntax error), split into individual rule
+                    // blocks and compile each valid rule independently so good
+                    // rules in the same file are not lost.
+                    let split = split_yara_rules(source);
+                    if split.len() <= 1 {
+                        skipped.push(whole_skip);
+                        continue;
+                    }
+                    let mut any_accepted = false;
+                    for (piece, line_offset) in split {
+                        match trial(&piece) {
+                            Ok(identifiers) => match add_to(&mut compiler, &piece) {
+                                Ok(()) => {
+                                    any_accepted = true;
+                                    accepted.push(piece.clone());
+                                    for id in identifiers {
+                                        origin_by_ns_rule.insert(
+                                            (piece.namespace.clone(), id),
+                                            piece.origin.clone(),
+                                        );
+                                    }
+                                }
+                                Err(mut skip) => {
+                                    if let Some(l) = skip.line {
+                                        skip.line = Some(l.saturating_add(u32::try_from(line_offset).unwrap_or(u32::MAX)));
+                                    }
+                                    skipped.push(skip);
+                                    compiler = new_compiler();
+                                    for prior in &accepted {
+                                        let _ = add_to(&mut compiler, prior);
+                                    }
+                                }
+                            },
+                            Err(mut skip) => {
+                                if let Some(l) = skip.line {
+                                    skip.line = Some(l.saturating_add(u32::try_from(line_offset).unwrap_or(u32::MAX)));
+                                }
+                                skipped.push(skip);
+                            }
+                        }
+                    }
+                    if !any_accepted {
+                        // Keep the original whole-file skip if splitting salvaged nothing.
+                        if skipped.is_empty() {
+                            skipped.push(whole_skip);
+                        }
                     }
                 }
             }
