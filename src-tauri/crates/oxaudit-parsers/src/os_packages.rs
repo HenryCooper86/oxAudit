@@ -469,7 +469,11 @@ pub fn parse_apk_installed(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackagePars
 /// True when `path` names an Azure Linux / CBL-Mariner distroless RPM container
 /// manifest (`/var/lib/rpmmanifest/container-manifest-2`).
 pub fn is_rpm_container_manifest_path(path: &str) -> bool {
-    let tail = path.rsplit('!').next().unwrap_or(path).trim_start_matches('/');
+    let tail = path
+        .rsplit('!')
+        .next()
+        .unwrap_or(path)
+        .trim_start_matches('/');
     tail == "var/lib/rpmmanifest/container-manifest-2"
         || tail.ends_with("/var/lib/rpmmanifest/container-manifest-2")
 }

@@ -89,6 +89,19 @@ pub struct BinaryScanSummary {
     pub unknown: usize,
 }
 
+/// A deterministic security finding extracted from an Android APK (manifest,
+/// signing block, DEX bytecode, or `resources.arsc`).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkSecurityFinding {
+    pub code: String,
+    pub severity: String,
+    pub cwe: String,
+    pub title: String,
+    pub detail: String,
+    pub path: String,
+}
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct BinaryScanResult {
@@ -103,6 +116,9 @@ pub struct BinaryScanResult {
     pub scanners: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_analysis: Option<oxaudit_scanners::SemanticAnalysisReport>,
+    /// Native Android APK security findings (manifest, DEX, signing, resources).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apk_issues: Vec<ApkSecurityFinding>,
 }
 
 // --- the wire shape, exactly as cve-bin-tool writes it ---------------------
@@ -301,6 +317,7 @@ pub fn parse_json2(raw: &str, target: &str, duration_ms: u64) -> Result<BinarySc
         duration_ms,
         scanners: vec![CVE_BIN_TOOL.to_string()],
         semantic_analysis: None,
+        apk_issues: Vec::new(),
     })
 }
 
@@ -329,12 +346,30 @@ pub fn merge_results(results: Vec<BinaryScanResult>) -> BinaryScanResult {
     let scanners: Vec<String> = merged.iter().flat_map(|r| r.scanners.clone()).collect();
 
     let mut grouped: BTreeMap<(String, String), BinaryComponent> = BTreeMap::new();
+    let mut apk_issues: Vec<ApkSecurityFinding> = Vec::new();
     for result in merged {
+        for issue in result.apk_issues {
+            if !apk_issues.contains(&issue) {
+                apk_issues.push(issue);
+            }
+        }
         for component in result.components {
-            let key = (
-                component.product.to_ascii_lowercase(),
-                component.version.clone(),
-            );
+            // Normalize distro aliases (e.g. `libssl3` -> `openssl`) and distro
+            // packaging revisions when merging across native, grype, and cve-bin-tool
+            // so the same component is not listed twice.
+            let canonical_product = super::native::signature::SIGNATURES
+                .resolve_alias(&component.product)
+                .map(|(_, prod)| prod.to_ascii_lowercase())
+                .unwrap_or_else(|| component.product.to_ascii_lowercase());
+            let canonical_version = if component.version.contains(':')
+                || component.version.contains("+deb")
+                || component.version.contains(".el")
+            {
+                oxaudit_parsers::package_note::upstream_version(&component.version)
+            } else {
+                component.version.clone()
+            };
+            let key = (canonical_product, canonical_version);
             match grouped.get_mut(&key) {
                 None => {
                     grouped.insert(key, component);
@@ -433,6 +468,7 @@ pub fn merge_results(results: Vec<BinaryScanResult>) -> BinaryScanResult {
         duration_ms,
         scanners,
         semantic_analysis: None,
+        apk_issues,
     }
 }
 
@@ -704,6 +740,7 @@ mod tests {
             duration_ms: 100,
             scanners: vec![scanner.to_string()],
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         }
     }
 

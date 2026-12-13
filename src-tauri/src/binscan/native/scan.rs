@@ -241,6 +241,7 @@ struct ScanNotes {
     lines: Vec<String>,
     coverage: ScanCoverage,
     layers: LayerBook,
+    apk_issues: Vec<crate::binscan::report::ApkSecurityFinding>,
 }
 
 impl Deref for ScanNotes {
@@ -262,6 +263,21 @@ impl ScanNotes {
     fn absorb(&mut self, other: ScanNotes) {
         self.coverage.absorb(&other.coverage);
         self.lines.extend(other.lines);
+        for issue in other.apk_issues {
+            if !self.apk_issues.contains(&issue) {
+                self.apk_issues.push(issue);
+            }
+        }
+    }
+
+    fn record_apk_issue(&mut self, issue: crate::binscan::report::ApkSecurityFinding) {
+        self.lines.push(format!(
+            "{} [APK {} / {}]: {}",
+            issue.path, issue.severity, issue.code, issue.detail
+        ));
+        if !self.apk_issues.contains(&issue) {
+            self.apk_issues.push(issue);
+        }
     }
 
     /// A file the scan could not read at all.
@@ -546,6 +562,19 @@ fn scan_buffer_at_depth(
         };
         notes.extraction(display, &stats);
         if stats.entries > 0 {
+            if file_name.to_ascii_lowercase().ends_with(".apk") {
+                let sig_block = oxaudit_parsers::android_apk::inspect_apk_signing_block(bytes);
+                if sig_block.is_none_or(|b| !b.has_v2 && !b.has_v3) {
+                    notes.record_apk_issue(crate::binscan::report::ApkSecurityFinding {
+                        code: "apk-missing-v2-v3-signature".into(),
+                        severity: "medium".into(),
+                        cwe: "CWE-347".into(),
+                        title: "Android APK lacks v2/v3 full-file signature block".into(),
+                        detail: "APK carries no APK Signing Block v2/v3 (relies only on legacy v1 JAR signing, leaving it exposed to Janus-style signature bypass on older Android versions)".into(),
+                        path: display.to_string(),
+                    });
+                }
+            }
             annotate_packages(&mut detections, distro);
             supersede_manifest_identities(&mut detections);
             if classification != Classification::OpaqueBinary {
@@ -740,6 +769,16 @@ fn scan_buffer_at_depth(
                     path: display.to_string(),
                     source: DetectionSource::JarManifest,
                     truncated,
+                });
+            }
+            for issue in dex.issues {
+                notes.record_apk_issue(crate::binscan::report::ApkSecurityFinding {
+                    code: issue.code.into(),
+                    severity: issue.severity.into(),
+                    cwe: issue.cwe.into(),
+                    title: issue.title.into(),
+                    detail: issue.detail,
+                    path: display.to_string(),
                 });
             }
         }
@@ -1216,13 +1255,32 @@ fn scan_member(
                 });
             }
             for issue in &manifest.issues {
-                notes.push(format!(
-                    "{} [APK {} / {}]: {}",
-                    member.path, issue.severity, issue.code, issue.detail
-                ));
+                notes.record_apk_issue(crate::binscan::report::ApkSecurityFinding {
+                    code: issue.code.into(),
+                    severity: issue.severity.into(),
+                    cwe: issue.cwe.into(),
+                    title: issue.title.into(),
+                    detail: issue.detail.clone(),
+                    path: member.path.clone(),
+                });
             }
             return;
         }
+    }
+    if oxaudit_parsers::android_apk::is_resources_arsc_path(&member.path) {
+        if let Some(resources) = oxaudit_parsers::android_apk::parse_resources_arsc(&member.bytes) {
+            for issue in resources.issues {
+                notes.record_apk_issue(crate::binscan::report::ApkSecurityFinding {
+                    code: issue.code.into(),
+                    severity: issue.severity.into(),
+                    cwe: issue.cwe.into(),
+                    title: issue.title.into(),
+                    detail: issue.detail,
+                    path: member.path.clone(),
+                });
+            }
+        }
+        return;
     }
     if let Some((coordinates, version)) =
         oxaudit_parsers::android_apk::parse_meta_inf_version(&member.path, &member.bytes)
@@ -1267,16 +1325,24 @@ fn scan_member(
     if oxaudit_parsers::android_apk::is_apk_signature_path(&member.path) {
         if let Some(sig) = oxaudit_parsers::android_apk::inspect_apk_signature(&member.bytes) {
             if sig.debug_certificate {
-                notes.push(format!(
-                    "{} [APK high / apk-debug-signed]: APK is signed with an Android Debug certificate and must not be distributed to production",
-                    member.path
-                ));
+                notes.record_apk_issue(crate::binscan::report::ApkSecurityFinding {
+                    code: "apk-debug-signed".into(),
+                    severity: "high".into(),
+                    cwe: "CWE-295".into(),
+                    title: "Android APK signed with debug certificate".into(),
+                    detail: "APK is signed with an Android Debug certificate and must not be distributed to production".into(),
+                    path: member.path.clone(),
+                });
             }
             if let Some(algo) = sig.weak_digest_algorithm {
-                notes.push(format!(
-                    "{} [APK medium / apk-weak-signature-algorithm]: APK v1 signature uses weak digest algorithm {algo}",
-                    member.path
-                ));
+                notes.record_apk_issue(crate::binscan::report::ApkSecurityFinding {
+                    code: "apk-weak-signature-algorithm".into(),
+                    severity: "medium".into(),
+                    cwe: "CWE-327".into(),
+                    title: "Android APK uses weak v1 signature digest algorithm".into(),
+                    detail: format!("APK v1 signature uses weak digest algorithm {algo}"),
+                    path: member.path.clone(),
+                });
             }
         }
         return;
@@ -1344,17 +1410,12 @@ fn scan_os_metadata(
         }
         return true;
     }
-    if os_packages::is_rpmdb_ndb_path(path) {
-        notes.coverage.partial_inventories += 1;
-        notes.push(format!(
-            "rpm NDB database at {path} is not read; its packages are not reported or matched"
-        ));
-        return true;
-    }
     let rpm_database = if os_packages::is_rpmdb_sqlite_path(path) {
         Some(super::rpmdb::read_sqlite(bytes))
     } else if os_packages::is_rpmdb_bdb_path(path) {
         Some(super::rpmdb::read_bdb(bytes))
+    } else if os_packages::is_rpmdb_ndb_path(path) {
+        Some(super::rpmdb::read_ndb(bytes))
     } else {
         None
     };
@@ -2443,6 +2504,7 @@ impl NativeScan {
                 duration_ms: started.elapsed().as_millis() as u64,
                 scanners: vec![NATIVE.to_string()],
                 semantic_analysis: None,
+                apk_issues: notes.apk_issues,
             },
         }
     }
@@ -4183,10 +4245,11 @@ mod tests {
             scanned
                 .notes
                 .iter()
-                .any(|note| note.contains("Packages.db") && note.contains("not read")),
+                .any(|note| note.contains("Packages.db") && note.contains("could not be read")),
             "{:?}",
             scanned.notes
         );
+        assert!(scanned.coverage.partial_inventories > 0);
     }
 
     #[test]

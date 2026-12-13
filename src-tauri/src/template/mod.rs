@@ -113,6 +113,16 @@ pub struct TemplateScanRequest {
     /// Live scans: requests per second overall. `None` uses the setting.
     #[serde(default)]
     pub rate_limit: Option<u32>,
+    /// Live scans: lazily probe a nonexistent path/subdomain when a match
+    /// occurs so catch-all SPA soft-404s and wildcard DNS records are
+    /// suppressed. Default false so default runs only send template-declared
+    /// requests.
+    #[serde(default)]
+    pub soft_404_calibration: bool,
+    /// Live scans: scan-level HTTP headers (`[name, value]`) sent with every
+    /// HTTP template request unless the template sets that header itself.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     /// Files larger than this are listed as skipped. Default 64.
     #[serde(default)]
     pub max_file_size_mb: Option<u32>,
@@ -185,6 +195,18 @@ pub fn validate_request(request: &TemplateScanRequest) -> Result<ScanMode, Strin
             return Err(format!(
                 "the authorization statement is over {MAX_STATEMENT_CHARS} characters"
             ));
+        }
+        if request.headers.len() > 64 {
+            return Err("at most 64 extra HTTP headers are accepted".into());
+        }
+        for (name, value) in &request.headers {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| !b.is_ascii_graphic() || b == b':') {
+                return Err(format!("invalid HTTP header name {name:?}"));
+            }
+            if value.contains('\r') || value.contains('\n') || value.contains('\0') {
+                return Err(format!("invalid HTTP header value for {name:?}"));
+            }
         }
     }
     Ok(mode)

@@ -187,13 +187,31 @@ fn pattern_hit_stays_in_sink(parsed: &syntax::FileSyntax, hit: &patterns::Patter
 /// tell the difference. A string literal is prose too, with one exception the
 /// guard itself declares: `java-xxe`'s fix is a feature URI passed as a string
 /// argument, so for that rule the quoted text is the mitigation.
-fn hardening_present(rule_id: &str, content: &str, spans: &syntax::SyntaxSpans) -> bool {
+fn hardening_present(
+    rule_id: &str,
+    content: &str,
+    parsed: &syntax::FileSyntax,
+    hit_offset: usize,
+) -> bool {
     let Some((pattern, in_string)) = patterns::guard(rule_id) else {
         return false;
     };
+    let spans = parsed.spans();
+    // Module-level import guards (such as Python's `defusedxml`) legitimately
+    // live at the top of the file; call/factory hardening guards (`java-xxe`,
+    // `java-path-traversal`, `cs-process-start`) are scoped to the enclosing
+    // function when an AST is available so one hardened parser does not hide a
+    // second unhardened sink elsewhere in the same file.
+    let fn_range = if rule_id == "py-xxe" {
+        None
+    } else {
+        parsed.enclosing_function_range(hit_offset)
+    };
     pattern.find_iter(content).any(|found| {
         let offset = found.start();
-        spans.allows_hardening_match(offset)
+        let in_scope = fn_range.is_none_or(|(start, end)| offset >= start && offset <= end);
+        in_scope
+            && spans.allows_hardening_match(offset)
             && (in_string || spans.context_at(offset) != syntax::Context::StringLiteral)
     })
 }
@@ -222,7 +240,7 @@ fn assess_sink(
     // A defect that is the absence of hardening is disproved by the hardening
     // appearing anywhere in the file, as code.
     let rule_id = patterns::SOURCE_RULES[hit.rule_index].id;
-    if hardening_present(rule_id, content, parsed.spans()) {
+    if hardening_present(rule_id, content, parsed, hit.offset) {
         return SinkAssessment {
             reportable: false,
             gates: Vec::new(),
@@ -672,7 +690,8 @@ fn scan_file_in_project_and_limit(
     // none, so most files are never parsed. Parsing costs more than all the
     // matching, so this is where a scan's time goes or does not.
     let detected_language = fs_utils::detect_language(path).unwrap_or("");
-    let parsed = std::cell::LazyCell::new(|| syntax::parse(&content, detected_language));
+    let parsed =
+        std::cell::LazyCell::new(|| syntax::parse_for_path(&rel, &content, detected_language));
     let (raw_secret_hits, secret_hit_overflow) =
         secrets::scan_content_bounded(&content, max_findings.saturating_add(1));
     let secret_hits: Vec<_> = raw_secret_hits

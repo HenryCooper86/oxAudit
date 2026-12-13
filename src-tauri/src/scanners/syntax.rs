@@ -47,6 +47,13 @@ pub struct FileSyntax {
 }
 
 impl FileSyntax {
+    /// Byte range of the function enclosing `offset`, if parsed.
+    pub fn enclosing_function_range(&self, offset: usize) -> Option<(usize, usize)> {
+        let root = self.tree.as_ref()?.root_node();
+        let func = super::dataflow::enclosing_function(root, offset)?;
+        Some((func.start_byte(), func.end_byte()))
+    }
+
     pub fn spans(&self) -> &SyntaxSpans {
         &self.spans
     }
@@ -469,7 +476,15 @@ impl SyntaxSpans {
 fn language_for(language: &str) -> Option<tree_sitter::Language> {
     match language {
         #[cfg(feature = "grammar-javascript")]
-        "javascript" | "typescript" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        "javascript" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        #[cfg(feature = "grammar-typescript")]
+        "typescript" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        #[cfg(all(not(feature = "grammar-typescript"), feature = "grammar-javascript"))]
+        "typescript" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        #[cfg(feature = "grammar-typescript")]
+        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        #[cfg(all(not(feature = "grammar-typescript"), feature = "grammar-javascript"))]
+        "tsx" => Some(tree_sitter_javascript::LANGUAGE.into()),
         #[cfg(feature = "grammar-python")]
         "python" => Some(tree_sitter_python::LANGUAGE.into()),
         #[cfg(feature = "grammar-java")]
@@ -661,6 +676,25 @@ fn is_interpolation_kind(kind: &str) -> bool {
 /// trade a false positive for a blind spot.
 pub fn analyze(content: &str, language: &str) -> SyntaxSpans {
     parse(content, language).spans
+}
+
+/// Parse once using the best grammar for `(path, language)` — distinguishing
+/// `.ts`/`.mts`/`.cts` (`LANGUAGE_TYPESCRIPT`) and `.tsx` (`LANGUAGE_TSX`)
+/// from plain JavaScript so TypeScript type syntax does not produce error ASTs.
+pub fn parse_for_path(path: &str, content: &str, language: &str) -> FileSyntax {
+    let lower = path.to_ascii_lowercase();
+    let effective = if language == "javascript" {
+        if lower.ends_with(".tsx") {
+            "tsx"
+        } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+            "typescript"
+        } else {
+            language
+        }
+    } else {
+        language
+    };
+    parse(content, effective)
 }
 
 /// Parse once and keep the tree for both span queries and taint queries.

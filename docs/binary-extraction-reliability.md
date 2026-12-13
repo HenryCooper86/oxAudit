@@ -53,11 +53,17 @@ skipped with an unreadable-content note.
 
 The defaults are 100,000 files and 20 GiB of inventory input, up to four file
 workers, 128 MiB per ordinary file/member, 20,000 visited members per extraction,
-three container levels, and 8 GiB of accounted member bytes per extraction.
+five container levels, and 8 GiB of accounted member bytes per extraction.
 Streamed tar inputs separately stop at 8 GiB of decoded bytes including framing
-and skipped content. CramFS directory recursion also uses the depth limit;
-embedded filesystems inside members consume the remaining container depth.
-Compressed-wrapper staging buffers are bounded by the per-member cap.
+and skipped content. CramFS directory recursion is bounded independently at 32
+directory levels so deep firmware directory trees are not truncated by archive
+nesting depth; embedded filesystems inside members consume the remaining
+container depth. Compressed-wrapper staging buffers are bounded by the
+per-member cap. Native structural extractors additionally parse Android APKs
+(binary AXML manifests, DEX headers/strings, `resources.arsc`, `META-INF`
+library versions, and v1/v2/v3 signing metadata), RPM NDB (`Packages.db`) and
+Azure Linux `container-manifest-2` inventories, Rust `cargo-auditable`
+`.dep-v0` payloads, PE `VS_VERSION_INFO`, and Mach-O `LC_ID_DYLIB`.
 
 A process-shared native payload allowance reserves 1,153 MiB plus nine probe
 bytes for each archive/opaque workspace, with a total of 2,306 MiB plus eighteen

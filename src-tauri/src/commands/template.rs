@@ -324,7 +324,10 @@ mod engine {
         let (mut live_plan, recorded_authorization) = match mode {
             ScanMode::Path => (None, None),
             ScanMode::Targets => {
-                let plan = live::plan(&request.targets, live_settings, request.rate_limit)?;
+                let mut plan = live::plan(&request.targets, live_settings, request.rate_limit)?;
+                plan.limits.soft_404_calibration = request.soft_404_calibration;
+                plan.limits.extra_headers = request.headers.clone();
+                plan.limits.validate()?;
                 let authorization = request.authorization.clone().unwrap_or_default();
                 (
                     Some(plan),
@@ -2462,6 +2465,8 @@ http:
                 template_ids: self.template_ids.clone(),
                 include_intrusive: self.include_intrusive,
                 rate_limit: self.rate_limit,
+                soft_404_calibration: self.soft_404_calibration,
+                headers: self.headers.clone(),
                 max_file_size_mb: self.max_file_size_mb,
                 operation_id: self.operation_id.clone(),
             }

@@ -547,11 +547,22 @@ pub async fn fetch_image_layer_files<F: FnMut(String)>(
     cancel: &AtomicBool,
     on_progress: F,
 ) -> Result<ImageLayerFiles, String> {
+    fetch_image_layer_files_for_platform(http, reference, None, cancel, on_progress).await
+}
+
+pub async fn fetch_image_layer_files_for_platform<F: FnMut(String)>(
+    http: &reqwest::Client,
+    reference: &RegistryRef,
+    platform: Option<&str>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<ImageLayerFiles, String> {
     tokio::time::timeout(
         Duration::from_secs(20 * 60),
-        fetch_image_files_bounded(
+        fetch_image_files_bounded_for_platform(
             http,
             reference,
+            platform,
             cancel,
             MAX_LAYER_BYTES,
             MAX_TOTAL_LAYER_BYTES,
@@ -562,9 +573,51 @@ pub async fn fetch_image_layer_files<F: FnMut(String)>(
     .map_err(|_| "image pull exceeded the 20-minute deadline".to_string())?
 }
 
+fn parse_platform_spec(spec: Option<&str>) -> Result<(String, String, Option<String>), String> {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(("linux".to_string(), host_architecture().to_string(), None));
+    };
+    let parts: Vec<&str> = raw.split('/').collect();
+    match parts.as_slice() {
+        [os, arch] if !os.is_empty() && !arch.is_empty() => {
+            Ok((os.to_ascii_lowercase(), arch.to_ascii_lowercase(), None))
+        }
+        [os, arch, variant] if !os.is_empty() && !arch.is_empty() && !variant.is_empty() => Ok((
+            os.to_ascii_lowercase(),
+            arch.to_ascii_lowercase(),
+            Some(variant.to_ascii_lowercase()),
+        )),
+        _ => Err(format!(
+            "invalid platform `{raw}`: expected <os>/<arch> (e.g. linux/amd64 or linux/arm64)"
+        )),
+    }
+}
+
+#[cfg(test)]
 async fn fetch_image_files_bounded<F: FnMut(String)>(
     http: &reqwest::Client,
     reference: &RegistryRef,
+    cancel: &AtomicBool,
+    max_layer_bytes: u64,
+    max_total_bytes: u64,
+    on_progress: F,
+) -> Result<ImageLayerFiles, String> {
+    fetch_image_files_bounded_for_platform(
+        http,
+        reference,
+        None,
+        cancel,
+        max_layer_bytes,
+        max_total_bytes,
+        on_progress,
+    )
+    .await
+}
+
+async fn fetch_image_files_bounded_for_platform<F: FnMut(String)>(
+    http: &reqwest::Client,
+    reference: &RegistryRef,
+    platform: Option<&str>,
     cancel: &AtomicBool,
     max_layer_bytes: u64,
     max_total_bytes: u64,
@@ -589,24 +642,40 @@ async fn fetch_image_files_bounded<F: FnMut(String)>(
     let mut manifest_json: Value = serde_json::from_slice(&manifest.bytes)
         .map_err(|error| format!("manifest is not JSON: {error}"))?;
 
-    // A manifest list / image index points at platform manifests; pick this
-    // machine's (linux, host arch) so the layers match what would run here.
+    // A manifest list / image index points at platform manifests; pick the
+    // requested `<os>/<arch>[/<variant>]` or default to `(linux, host arch)`.
     if manifest_json.get("manifests").is_some() {
-        let arch = host_architecture();
+        let (target_os, target_arch, target_variant) = parse_platform_spec(platform)?;
         let empty = Vec::new();
         let digest = manifest_json["manifests"]
             .as_array()
             .unwrap_or(&empty)
             .iter()
             .filter(|entry| {
-                let os = entry.pointer("/platform/os").and_then(Value::as_str);
+                let os = entry
+                    .pointer("/platform/os")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
                 let architecture = entry
                     .pointer("/platform/architecture")
-                    .and_then(Value::as_str);
-                os == Some("linux") && architecture == Some(arch)
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                let variant = entry
+                    .pointer("/platform/variant")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                os.as_deref() == Some(target_os.as_str())
+                    && architecture.as_deref() == Some(target_arch.as_str())
+                    && (target_variant.is_none() || variant == target_variant)
             })
             .find_map(|entry| entry.get("digest").and_then(Value::as_str))
-            .ok_or_else(|| format!("image index carries no linux/{arch} manifest"))?;
+            .ok_or_else(|| {
+                if let Some(v) = target_variant {
+                    format!("image index carries no {target_os}/{target_arch}/{v} manifest")
+                } else {
+                    format!("image index carries no {target_os}/{target_arch} manifest")
+                }
+            })?;
         manifest = client.fetch_manifest(digest).await?;
         manifest_json = serde_json::from_slice(&manifest.bytes)
             .map_err(|error| format!("platform manifest is not JSON: {error}"))?;

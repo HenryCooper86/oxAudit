@@ -426,3 +426,31 @@ fn extractor_case_insensitive_and_missing_part() {
     assert!(!r.matched);
     assert!(!r.warnings.is_empty());
 }
+
+#[test]
+fn json_extractor_navigates_nested_paths_and_arrays() {
+    let mut parts = http_parts(
+        200,
+        "Content-Type: application/json\r\n",
+        r#"{"app":{"version":"2.4.1","build-id":42},"users":[{"name":"alice"},{"name":"bob"}]}"#,
+    );
+    let block = ops(concat!(
+        "extractors:\n",
+        " - type: json\n   name: ver\n   json: ['.app.version']\n",
+        " - type: json\n   name: bid\n   json: ['.app[\"build-id\"]']\n",
+        " - type: json\n   name: first_user\n   json: ['.users[0].name']\n",
+        " - type: json\n   name: all_users\n   json: ['.users[].name']\n",
+    ));
+    let r = evaluate_block(&block, &mut parts, &mut ctx());
+    assert!(r.matched);
+    let get = |n: &str| {
+        r.extracted
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(get("ver").expect("ver"), ["2.4.1"]);
+    assert_eq!(get("bid").expect("bid"), ["42"]);
+    assert_eq!(get("first_user").expect("first_user"), ["alice"]);
+    assert_eq!(get("all_users").expect("all_users"), ["alice", "bob"]);
+}

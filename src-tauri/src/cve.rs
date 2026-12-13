@@ -32,6 +32,9 @@ pub struct CveState {
     /// (timestamp, count) of requests in the current 30s window
     pub window: Mutex<(Instant, usize)>,
     pub cache: Mutex<HashMap<String, (Instant, CveSearchResult)>>,
+    /// Raw NVD JSON cache keyed by sorted query parameters so repeated CPE
+    /// lookups across scans/components avoid redundant NVD calls.
+    nvd_raw_cache: Mutex<HashMap<String, (Instant, Value)>>,
     /// The CISA KEV catalog, fetched at most once an hour. Research is
     /// interactive — a user opens several CVEs in a session — so re-downloading
     /// 1,671 entries per lookup would be wasteful. Only a successfully
@@ -64,6 +67,7 @@ impl CveState {
             osv: OsvClient::new(http),
             window: Mutex::new((Instant::now(), 0)),
             cache: Mutex::new(HashMap::new()),
+            nvd_raw_cache: Mutex::new(HashMap::new()),
             kev: Mutex::new(None),
             kev_failure: Mutex::new(None),
             kev_url: crate::exploit::KEV_URL.to_string(),
@@ -246,8 +250,17 @@ impl CveState {
         params: &[(&str, String)],
         api_key: Option<&str>,
     ) -> Result<Value, String> {
+        let mut cache_key_parts: Vec<String> =
+            params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        cache_key_parts.sort();
+        let cache_key = format!("{}?{}", self.nvd_base, cache_key_parts.join("&"));
+        if let Some((ts, cached)) = self.nvd_raw_cache.lock().unwrap().get(&cache_key) {
+            if ts.elapsed() < CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+
         let api_key = api_key.map(str::trim).filter(|key| !key.is_empty());
-        self.throttle(api_key.is_some()).await;
         let mut url = reqwest::Url::parse(&self.nvd_base).map_err(|e| e.to_string())?;
         {
             let mut q = url.query_pairs_mut();
@@ -255,25 +268,69 @@ impl CveState {
                 q.append_pair(k, v);
             }
         }
-        let mut req = self.http.get(url);
-        if let Some(key) = api_key {
-            req = req.header("apiKey", key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("NVD request failed: {e}"))?;
-        if !resp.status().is_success() {
+
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err = String::new();
+        for attempt in 0..MAX_ATTEMPTS {
+            self.throttle(api_key.is_some()).await;
+            let mut req = self.http.get(url.clone());
+            if let Some(key) = api_key {
+                req = req.header("apiKey", key);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("NVD request failed: {e}");
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
             let status = resp.status();
+            if status.is_success() {
+                let parsed: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("NVD response parse failed: {e}"))?;
+                // Only cache structurally valid NVD 2.0 envelopes so a
+                // misconfigured proxy or truncated page is never memoized.
+                if parsed.get("totalResults").and_then(Value::as_u64).is_some()
+                    && parsed
+                        .get("vulnerabilities")
+                        .and_then(Value::as_array)
+                        .is_some()
+                {
+                    let mut cache = self.nvd_raw_cache.lock().unwrap();
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, (Instant::now(), parsed.clone()));
+                }
+                return Ok(parsed);
+            }
+            let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| Duration::from_secs(secs.min(5)));
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!(
+            last_err = format!(
                 "NVD returned {status}: {}",
                 body.chars().take(300).collect::<String>()
-            ));
+            );
+            if retryable && attempt + 1 < MAX_ATTEMPTS {
+                let backoff = retry_after
+                    .unwrap_or_else(|| Duration::from_millis(500 * (attempt as u64 + 1)));
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+            return Err(last_err);
         }
-        resp.json()
-            .await
-            .map_err(|e| format!("NVD response parse failed: {e}"))
+        Err(last_err)
     }
 
     fn cache_get(&self, key: &str) -> Option<CveSearchResult> {

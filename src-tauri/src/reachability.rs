@@ -47,7 +47,16 @@ pub struct DirectUsage {
 pub fn mappable(ecosystem: &str) -> bool {
     matches!(
         ecosystem,
-        "npm" | "PyPI" | "crates.io" | "Go" | "RubyGems" | "Packagist"
+        "npm"
+            | "PyPI"
+            | "crates.io"
+            | "Go"
+            | "RubyGems"
+            | "Packagist"
+            | "Maven"
+            | "NuGet"
+            | "Hex"
+            | "Pub"
     )
 }
 
@@ -56,7 +65,7 @@ pub fn mappable(ecosystem: &str) -> bool {
 /// may import under a different name than it distributes as, so a miss is
 /// unknown, never absent.
 fn negative_sound(ecosystem: &str) -> bool {
-    matches!(ecosystem, "npm" | "Go")
+    matches!(ecosystem, "npm" | "Go" | "Pub")
 }
 
 /// One scanned project's worth of references, keyed `ecosystem \0 canonical-name`.
@@ -111,7 +120,17 @@ impl UsageIndex {
             };
             if !matches!(
                 language,
-                "javascript" | "python" | "rust" | "go" | "ruby" | "php"
+                "javascript"
+                    | "python"
+                    | "rust"
+                    | "go"
+                    | "ruby"
+                    | "php"
+                    | "java"
+                    | "kotlin"
+                    | "csharp"
+                    | "elixir"
+                    | "dart"
             ) {
                 continue;
             }
@@ -242,14 +261,21 @@ fn key(ecosystem: &str, name: &str) -> String {
 /// only disagree by accident. `None` = not mapped (Maven, NuGet, …).
 fn canonical_name(ecosystem: &str, package_name: &str) -> Option<String> {
     match ecosystem {
-        "npm" => Some(package_name.to_ascii_lowercase()),
-        // Package names and imports disagree about `-` and `_` in these three.
-        "PyPI" | "crates.io" | "RubyGems" => {
+        "npm" | "Pub" => Some(package_name.to_ascii_lowercase()),
+        // Package names and imports disagree about `-` and `_` in these ecosystems.
+        "PyPI" | "crates.io" | "RubyGems" | "Hex" => {
             Some(package_name.to_ascii_lowercase().replace('-', "_"))
         }
         "Go" => Some(package_name.to_string()),
         // Composer names are vendor/package; PHP namespaces use backslashes.
         "Packagist" => Some(package_name.to_ascii_lowercase().replace('/', "\\")),
+        // Maven coordinates `groupId:artifactId` map to Java/Kotlin `import groupId.*`.
+        "Maven" => {
+            let group = package_name.split(':').next().unwrap_or(package_name);
+            (package_name.contains(':') && !group.is_empty()).then(|| group.to_ascii_lowercase())
+        }
+        // NuGet package names map directly onto C#/F# `using Namespace.Prefix;`.
+        "NuGet" => Some(package_name.to_ascii_lowercase()),
         _ => None,
     }
 }
@@ -290,7 +316,11 @@ struct Extracted {
 /// import statements like `import "pkg"` or `require("pkg")`) so commented-out
 /// imports do not trigger false-positive direct-usage reachability.
 fn strip_comments(path: &str, source: &str) -> String {
-    let hash_comments = path.ends_with(".py") || path.ends_with(".rb") || path.ends_with(".php");
+    let hash_comments = path.ends_with(".py")
+        || path.ends_with(".rb")
+        || path.ends_with(".php")
+        || path.ends_with(".ex")
+        || path.ends_with(".exs");
     let slash_comments = !path.ends_with(".py") && !path.ends_with(".rb");
     let single_quote_str = !path.ends_with(".rs");
     let bytes = source.as_bytes();
@@ -428,9 +458,92 @@ fn extract(content: &str) -> Extracted {
             ("Go", go_referenced),
             ("RubyGems", rubygems_references(content)),
             ("Packagist", composer_references(content)),
+            ("Maven", maven_references(content)),
+            ("NuGet", nuget_references(content)),
+            ("Hex", hex_references(content)),
+            ("Pub", pub_references(content)),
         ],
         go_ambiguous,
     }
+}
+
+static JAVA_IMPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\s*import\s+(?:static\s+)?([a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)+)")
+        .expect("valid")
+});
+static CS_USING: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[a-zA-Z_]\w*\s*=\s*)?([a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)*)\s*;")
+        .expect("valid")
+});
+static EX_IMPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\s*(?:alias|import|use)\s+([A-Z][A-Za-z0-9_]*)(?:\.[A-Z][A-Za-z0-9_]*)*")
+        .expect("valid")
+});
+static DART_IMPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?m)^\s*(?:import|export)\s+['"]package:([a-zA-Z_]\w*)/"#).expect("valid")
+});
+
+/// Emit every multi-segment Java/Kotlin package prefix so `import org.apache.logging.log4j.Logger;`
+/// matches Maven groupId `org.apache.logging.log4j`.
+fn maven_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in JAVA_IMPORT.captures_iter(content) {
+        let Some(path) = captures.get(1) else {
+            continue;
+        };
+        let segments: Vec<&str> = path.as_str().split('.').collect();
+        for len in 2..=segments.len() {
+            out.push(segments[..len].join(".").to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Emit every namespace prefix from C# `using Foo.Bar.Baz;` directives.
+fn nuget_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in CS_USING.captures_iter(content) {
+        let Some(ns) = captures.get(1) else {
+            continue;
+        };
+        let segments: Vec<&str> = ns.as_str().split('.').collect();
+        for len in 1..=segments.len() {
+            out.push(segments[..len].join(".").to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Map Elixir top-level CamelCase module roots (`Phoenix.LiveView` -> `phoenix`,
+/// `Jason` -> `jason`, `Plug.Conn` -> `plug`) to Hex package names.
+fn hex_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in EX_IMPORT.captures_iter(content) {
+        let Some(root) = captures.get(1) else {
+            continue;
+        };
+        // Convert CamelCase to snake_case to match Hex package naming.
+        let mut snake = String::new();
+        for (idx, ch) in root.as_str().chars().enumerate() {
+            if ch.is_ascii_uppercase() && idx > 0 {
+                snake.push('_');
+            }
+            snake.push(ch.to_ascii_lowercase());
+        }
+        out.push(snake);
+    }
+    out
+}
+
+/// Dart `import 'package:<pkg>/...';` names the exact Pub package.
+fn pub_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in DART_IMPORT.captures_iter(content) {
+        if let Some(pkg) = captures.get(1) {
+            out.push(pkg.as_str().to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 static FROM_SPECIFIER: Lazy<Regex> =

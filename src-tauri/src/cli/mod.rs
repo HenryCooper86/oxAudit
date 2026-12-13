@@ -670,6 +670,10 @@ struct ImageArgs {
     #[arg(long, value_name = "FILE")]
     advisory_db: Option<PathBuf>,
 
+    /// Target platform for multi-arch registry image pulls (e.g. `linux/amd64`, `linux/arm64`).
+    #[arg(long, value_name = "OS/ARCH")]
+    platform: Option<String>,
+
     /// Never contact advisory providers: advisories come only from
     /// --advisory-db. A registry reference still downloads the image — that
     /// is the command you asked for; this flag governs advisory lookups.
@@ -2283,6 +2287,7 @@ fn run_image(args: &ImageArgs, quiet: bool) -> CliResult {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             ignore_invalid_policy: args.ignore_invalid_policy,
+            platform: args.platform.clone(),
             operation_id: None,
         },
     ))

@@ -117,6 +117,21 @@ pub fn read_bdb(bytes: &[u8]) -> Result<RpmDatabase, String> {
     Ok(database)
 }
 
+/// Read every installed package from an RPM NDB `Packages.db` file
+/// (openSUSE Leap 15.3+, SLE 15 SP3+).
+pub fn read_ndb(bytes: &[u8]) -> Result<RpmDatabase, String> {
+    let (blobs, skipped) =
+        oxaudit_parsers::rpm_ndb::blobs_and_skipped(bytes).map_err(str::to_string)?;
+    let mut database = RpmDatabase::default();
+    database.unreadable += skipped;
+    for blob in blobs {
+        if !database.add(Some(blob)) {
+            break;
+        }
+    }
+    Ok(database)
+}
+
 impl RpmDatabase {
     /// Decode one stored header. Returns false once the package cap is hit.
     fn add(&mut self, blob: Option<&[u8]>) -> bool {

@@ -119,7 +119,17 @@ pub fn cpe_match_string(vendor: &str, product: &str, version: &str) -> Option<St
     let product = component(product)?;
     // NVD files a pre-release under the release it leads to (`253~rc1`).
     let version = component(version.split('~').next().unwrap_or(version))?;
-    Some(format!("cpe:2.3:a:{vendor}:{product}:{version}"))
+    // Operating systems and firmware OSes live under CPE part `o`, while
+    // libraries and applications live under `a`.
+    let part = if matches!(
+        (vendor.as_str(), product.as_str()),
+        ("openwrt", "openwrt") | ("linux", "linux_kernel") | ("alpine", "alpine_linux")
+    ) {
+        'o'
+    } else {
+        'a'
+    };
+    Some(format!("cpe:2.3:{part}:{vendor}:{product}:{version}"))
 }
 
 /// Pull the fields the UI renders out of an NVD `cves/2.0` response.
@@ -1256,6 +1266,7 @@ mod tests {
             duration_ms: 0,
             scanners: vec!["oxaudit".into()],
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         }
     }
 

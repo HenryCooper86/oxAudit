@@ -60,12 +60,13 @@ installed doc-fixture-rules-590a99f8e7b4 (Doc fixture rules) — 2 file(s), 1 ru
   top-level folder (a repository download) has that folder stripped. Symbolic
   links are never followed, and a zip member that would escape the archive root
   makes the whole archive refused.
-- **What is skipped, and why.** Each skipped file is listed with a reason and
-  does not stop the import: a file that is not valid UTF-8; a file that does not
-  compile (the reason carries the line of the first error); a file that imports
-  a module oxAudit does not provide. A rule file compiles or is skipped as a
-  whole: one bad rule removes every rule in that file. Other files in the pack
-  still apply.
+- **What is skipped, and why.** Each skipped file or rule is listed with a
+  reason and does not stop the import: a file that is not valid UTF-8; a rule
+  or file that does not compile (the reason carries the line of the first
+  error); a rule that imports a module oxAudit does not provide. When a
+  multi-rule file fails whole-file compilation, oxAudit falls back to compiling
+  its individual `rule` blocks so valid rules in the same file still apply and
+  only the failing rules are skipped. Other files in the pack still apply.
 - **What is refused.** The whole import is refused, with a message, when a
   `.yar`/`.yara` file is over 1 MiB, when any file is a compiled rules file
   (`.yarc`, or starting with the bytes `YARA`) because oxAudit cannot inspect
@@ -126,8 +127,12 @@ notes.txt  (sha256 f8779e0c9306c88131483c7cfecad8093c82038d65b6725664d66c2990d6b
 
 The walk reads every file under the target. **Ignore files are not applied**
 (malware hides in folders a source scan would skip) and **symbolic links are
-not followed**: a link is listed as skipped. Files are read in a fixed order,
-and results come back in that order whatever the thread schedule was.
+not followed**: a link is listed as skipped. Supported archive containers (such
+as `.zip`, `.apk`, `.jar`, `.tar`, `.tar.gz`, `.gz`, `.xz`, `.bz2`, `.zst`) are
+scanned both as raw files and across their extracted members under bounded
+size/depth limits, reporting member matches as `<archive>!<member>`. Files are
+read in a fixed order, and results come back in that order whatever the thread
+schedule was.
 
 ## Read the results
 
@@ -278,7 +283,7 @@ What oxAudit itself decides:
 | Topic | In oxAudit |
 | --- | --- |
 | Rule sources | `.yar` and `.yara` text files, UTF-8 |
-| Compilation | Each file separately, in its own namespace `<pack>/<path>`. A failing file is skipped whole. Two files in the same pack may reuse a rule name |
+| Compilation | Each file separately, in its own namespace `<pack>/<path>`. If whole-file compilation fails, valid individual rules in the file are still recovered via per-rule fallback and only failing rules are skipped. Two files in the same pack may reuse a rule name |
 | `include` | Not supported |
 | Compiled `.yarc` | Refused at import |
 | Modules | The eleven above; `cuckoo`, `vt`, `magic` unavailable |

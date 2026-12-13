@@ -130,6 +130,17 @@ pub(super) struct TemplateArgs {
     #[arg(long, value_name = "URL")]
     pub proxy: Option<String>,
 
+    /// Live scans: lazily probe a nonexistent path/subdomain when a match
+    /// occurs so catch-all SPA soft-404s and wildcard DNS responses are
+    /// suppressed.
+    #[arg(long)]
+    pub soft_404_calibration: bool,
+
+    /// Live scans: extra HTTP header (`Name: Value`) sent with every HTTP
+    /// template request unless the template sets that header itself. Repeatable.
+    #[arg(long = "header", value_name = "NAME: VALUE")]
+    pub headers: Vec<String>,
+
     /// Files larger than this many MiB are listed as skipped (default 64, 1 to 1024).
     #[arg(long, value_name = "MB")]
     pub max_file_size_mb: Option<u32>,
@@ -239,10 +250,12 @@ pub(super) fn run_template(args: &TemplateArgs, quiet: bool) -> CliResult {
         || args.concurrency.is_some()
         || args.timeout.is_some()
         || args.max_requests.is_some()
-        || args.proxy.is_some();
+        || args.proxy.is_some()
+        || args.soft_404_calibration
+        || !args.headers.is_empty();
     if live_only && !live {
         return Err(usage(
-            "--rate-limit, --concurrency, --timeout, --max-requests and --proxy apply to live scans (--target/--target-file) only",
+            "--rate-limit, --concurrency, --timeout, --max-requests, --proxy, --soft-404-calibration and --header apply to live scans (--target/--target-file) only",
         ));
     }
     if live && !args.i_am_authorized {
@@ -324,6 +337,22 @@ pub(super) fn run_template(args: &TemplateArgs, quiet: bool) -> CliResult {
     };
     let statement = CLI_AUTHORIZATION_STATEMENT;
     debug_assert!(statement.chars().count() <= MAX_STATEMENT_CHARS);
+    let mut parsed_headers = Vec::with_capacity(args.headers.len());
+    for raw in &args.headers {
+        let Some((name, value)) = raw.split_once(':') else {
+            return Err(usage(format!(
+                "invalid --header {raw:?}; expected \"Name: Value\""
+            )));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            return Err(usage(format!(
+                "invalid --header {raw:?}; header name cannot be empty"
+            )));
+        }
+        parsed_headers.push((name.to_owned(), value.to_owned()));
+    }
     let request = TemplateScanRequest {
         path: args
             .path
@@ -346,6 +375,8 @@ pub(super) fn run_template(args: &TemplateArgs, quiet: bool) -> CliResult {
         template_ids: args.ids.clone(),
         include_intrusive: args.include_intrusive,
         rate_limit: args.rate_limit,
+        soft_404_calibration: args.soft_404_calibration,
+        headers: parsed_headers,
         max_file_size_mb: args.max_file_size_mb,
         operation_id: None,
     };

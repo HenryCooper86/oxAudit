@@ -47,6 +47,7 @@ default = ["grammars-all", "yara", "templates"]
 
 grammars-all = [
   "grammar-javascript",
+  "grammar-typescript",
   "grammar-python",
   "grammar-java",
   "grammar-rust",
@@ -64,13 +65,15 @@ grammars-all = [
 # for. A reasonable floor for a size-constrained build.
 grammars-core = [
   "grammar-javascript",
+  "grammar-typescript",
   "grammar-python",
   "grammar-java",
   "grammar-rust",
   "grammar-go",
 ]
 
-grammar-javascript = ["dep:tree-sitter-javascript"]
+grammar-javascript = ["dep:tree-sitter-javascript", "dep:tree-sitter-typescript"]
+grammar-typescript = ["dep:tree-sitter-typescript"]
 grammar-python = ["dep:tree-sitter-python"]
 grammar-java = ["dep:tree-sitter-java"]
 grammar-rust = ["dep:tree-sitter-rust"]
@@ -176,6 +179,7 @@ tree-sitter = "0.27.1"
 # Each grammar is optional and selected by a `grammar-*` feature. See the
 # [features] section for what a build without one actually does.
 tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-typescript = { version = "0.23.2", optional = true }
 tree-sitter-python = { version = "0.25.0", optional = true }
 tree-sitter-java = { version = "0.23.5", optional = true }
 tree-sitter-rust = { version = "0.24.2", optional = true }

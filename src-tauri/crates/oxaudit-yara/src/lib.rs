@@ -415,24 +415,22 @@ impl RuleSet {
         let mut compiler = new_compiler();
         for source in sources {
             match trial(source) {
-                Ok(identifiers) => {
-                    match add_to(&mut compiler, source) {
-                        Ok(()) => {
-                            accepted.push(source.clone());
-                            for id in identifiers {
-                                origin_by_ns_rule
-                                    .insert((source.namespace.clone(), id), source.origin.clone());
-                            }
-                        }
-                        Err(skip) => {
-                            skipped.push(skip);
-                            compiler = new_compiler();
-                            for prior in &accepted {
-                                let _ = add_to(&mut compiler, prior);
-                            }
+                Ok(identifiers) => match add_to(&mut compiler, source) {
+                    Ok(()) => {
+                        accepted.push(source.clone());
+                        for id in identifiers {
+                            origin_by_ns_rule
+                                .insert((source.namespace.clone(), id), source.origin.clone());
                         }
                     }
-                }
+                    Err(skip) => {
+                        skipped.push(skip);
+                        compiler = new_compiler();
+                        for prior in &accepted {
+                            let _ = add_to(&mut compiler, prior);
+                        }
+                    }
+                },
                 Err(whole_skip) => {
                     // When a multi-rule file fails to compile as a whole (for
                     // example one rule references an unavailable module like
@@ -460,7 +458,9 @@ impl RuleSet {
                                 }
                                 Err(mut skip) => {
                                     if let Some(l) = skip.line {
-                                        skip.line = Some(l.saturating_add(u32::try_from(line_offset).unwrap_or(u32::MAX)));
+                                        skip.line = Some(l.saturating_add(
+                                            u32::try_from(line_offset).unwrap_or(u32::MAX),
+                                        ));
                                     }
                                     skipped.push(skip);
                                     compiler = new_compiler();
@@ -471,7 +471,9 @@ impl RuleSet {
                             },
                             Err(mut skip) => {
                                 if let Some(l) = skip.line {
-                                    skip.line = Some(l.saturating_add(u32::try_from(line_offset).unwrap_or(u32::MAX)));
+                                    skip.line = Some(l.saturating_add(
+                                        u32::try_from(line_offset).unwrap_or(u32::MAX),
+                                    ));
                                 }
                                 skipped.push(skip);
                             }

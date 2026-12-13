@@ -72,6 +72,7 @@ export interface ImageScanRequest {
   target: string;
   advisoryDbPath?: string | null;
   offline: boolean;
+  platform?: string | null;
 }
 
 export interface ImageScanOutcome {
@@ -1158,6 +1159,15 @@ export interface BinaryScanSummary {
   unknown: number;
 }
 
+export interface ApkSecurityFinding {
+  code: string;
+  severity: string;
+  cwe: string;
+  title: string;
+  detail: string;
+  path: string;
+}
+
 export interface BinaryScanResult {
   target: string;
   components: BinaryComponent[];
@@ -1167,6 +1177,7 @@ export interface BinaryScanResult {
   /** Scanners that contributed to this result. */
   scanners: string[];
   semanticAnalysis?: SemanticAnalysisReport;
+  apkIssues?: ApkSecurityFinding[];
 }
 
 export interface SemanticAnalysisReport {
@@ -1598,6 +1609,10 @@ export interface TemplateScanRequest {
   includeIntrusive?: boolean;
   /** Live scans: requests per second overall. */
   rateLimit?: number;
+  /** Live scans: suppress catch-all SPA soft-404 and wildcard DNS false positives. */
+  soft404Calibration?: boolean;
+  /** Live scans: scan-level HTTP headers (`[name, value]`). */
+  headers?: Array<[string, string]>;
   maxFileSizeMb?: number;
   operationId?: string;
 }

@@ -3000,14 +3000,14 @@ mod squashfs_tests {
 
         let mut rpm = vec![0xedu8, 0xab, 0xee, 0xdb];
         rpm.extend_from_slice(&[0; 92]); // rest of the 96-byte lead
-        // Signature header: 1 index entry (16 bytes) + 5 data bytes (unaligned -> padded by 3 bytes).
+                                         // Signature header: 1 index entry (16 bytes) + 5 data bytes (unaligned -> padded by 3 bytes).
         let mut sig_hdr = [0u8; 16];
         sig_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
         sig_hdr[8..12].copy_from_slice(&1u32.to_be_bytes());
         sig_hdr[12..16].copy_from_slice(&5u32.to_be_bytes());
         rpm.extend_from_slice(&sig_hdr);
         rpm.extend_from_slice(&[0u8; 16 + 5 + 3]); // 16-byte index + 5-byte data + 3-byte 8-alignment pad
-        // Main header: 2 index entries (32 bytes) + 3 data bytes (NO trailing 8-byte pad before payload!).
+                                                   // Main header: 2 index entries (32 bytes) + 3 data bytes (NO trailing 8-byte pad before payload!).
         let mut main_hdr = [0u8; 16];
         main_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
         main_hdr[8..12].copy_from_slice(&2u32.to_be_bytes());

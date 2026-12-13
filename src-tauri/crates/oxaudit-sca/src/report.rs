@@ -7,9 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::license::{self, LicenseAssessment};
-use crate::policy::{
-    severity_rank, Action, AdvisoryInput, ComponentPolicy, Subject, Violation,
-};
+use crate::policy::{severity_rank, Action, AdvisoryInput, ComponentPolicy, Subject, Violation};
 use crate::release::ReleaseInfo;
 
 /// Carried by every rendering of the report.

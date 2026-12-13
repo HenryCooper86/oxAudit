@@ -95,8 +95,9 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
             let blob = root.join("blobs").join(&digest);
             let bytes = read_bounded(&blob, MAX_MANIFEST_BYTES)
                 .map_err(|error| format!("cannot read the image index {digest}: {error}"))?;
-            verify_bytes(&bytes, &digest)
-                .map_err(|error| format!("the image index {digest} failed verification: {error}"))?;
+            verify_bytes(&bytes, &digest).map_err(|error| {
+                format!("the image index {digest} failed verification: {error}")
+            })?;
             let nested: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("the image index {digest} is not valid JSON: {error}"))?;
             let nested_entries = nested

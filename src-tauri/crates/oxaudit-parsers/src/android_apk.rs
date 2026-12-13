@@ -24,12 +24,30 @@ pub struct ExportedComponent {
     pub is_launcher: bool,
 }
 
-/// Actionable static manifest security finding extracted from binary AXML.
+/// Actionable static security finding extracted from an Android APK (manifest,
+/// signing block, DEX bytecode, or `resources.arsc`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkManifestIssue {
     pub code: &'static str,
     pub severity: &'static str,
+    pub cwe: &'static str,
+    pub title: &'static str,
     pub detail: String,
+}
+
+/// Summary of `resources.arsc` global string pool security signals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApkResourcesInfo {
+    pub has_network_security_config: bool,
+    pub cleartext_urls: Vec<String>,
+    pub issues: Vec<ApkManifestIssue>,
+}
+
+/// Summary of the APK Signing Block (v2/v3/v3.1) sitting before the ZIP EOCD.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApkSigningBlockInfo {
+    pub has_v2: bool,
+    pub has_v3: bool,
 }
 
 /// Parsed summary of a binary Android `AndroidManifest.xml`.
@@ -64,6 +82,7 @@ pub struct DexInfo {
     pub class_count: usize,
     pub string_count: usize,
     pub libraries: Vec<ApkLibrary>,
+    pub issues: Vec<ApkManifestIssue>,
 }
 
 /// Findings from an APK signing block (`META-INF/*.RSA`, `.DSA`, `.EC`).
@@ -115,6 +134,11 @@ fn member_tail(path: &str) -> &str {
 /// True when `path` refers to an APK root `AndroidManifest.xml`.
 pub fn is_android_manifest_path(path: &str) -> bool {
     member_tail(path).eq_ignore_ascii_case("AndroidManifest.xml")
+}
+
+/// True when `path` refers to an APK root `resources.arsc`.
+pub fn is_resources_arsc_path(path: &str) -> bool {
+    member_tail(path).eq_ignore_ascii_case("resources.arsc")
 }
 
 /// True when `path` refers to a `META-INF/*.RSA`, `.DSA`, or `.EC` signature file.
@@ -350,8 +374,7 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
                 let tag = strings.get(name_idx).map(String::as_str).unwrap_or("");
 
                 type AxmlAttr<'a> = (&'a str, Option<String>, Option<i32>, Option<bool>);
-                let mut attrs: Vec<AxmlAttr<'_>> =
-                    Vec::with_capacity(attr_count.min(64));
+                let mut attrs: Vec<AxmlAttr<'_>> = Vec::with_capacity(attr_count.min(64));
                 if attr_size >= 20 {
                     for i in 0..attr_count.min(128) {
                         let Some(aoff) = attr_start.checked_add(i.checked_mul(attr_size)?) else {
@@ -379,13 +402,13 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
                         let bool_val = match val_type {
                             TYPE_INT_BOOLEAN => Some(val_data != 0),
                             TYPE_INT_DEC | TYPE_INT_HEX => Some(val_data != 0),
-                            TYPE_STRING => str_val
-                                .as_deref()
-                                .and_then(|s| match s.to_ascii_lowercase().as_str() {
+                            TYPE_STRING => str_val.as_deref().and_then(|s| {
+                                match s.to_ascii_lowercase().as_str() {
                                     "true" => Some(true),
                                     "false" => Some(false),
                                     _ => None,
-                                }),
+                                }
+                            }),
                             _ => None,
                         };
                         attrs.push((aname, str_val, int_val, bool_val));
@@ -544,6 +567,8 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
         info.issues.push(ApkManifestIssue {
             code: "apk-debuggable",
             severity: "high",
+            cwe: "CWE-489",
+            title: "Android application is debuggable",
             detail: "AndroidManifest.xml sets android:debuggable=\"true\", allowing runtime debugging and memory inspection on release devices".into(),
         });
     }
@@ -551,6 +576,8 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
         info.issues.push(ApkManifestIssue {
             code: "apk-cleartext-traffic",
             severity: "medium",
+            cwe: "CWE-319",
+            title: "Android application permits cleartext HTTP traffic",
             detail: "AndroidManifest.xml sets android:usesCleartextTraffic=\"true\", permitting unencrypted HTTP traffic".into(),
         });
     }
@@ -558,6 +585,8 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
         info.issues.push(ApkManifestIssue {
             code: "apk-allow-backup",
             severity: "low",
+            cwe: "CWE-921",
+            title: "Android application allows ADB backup",
             detail: "AndroidManifest.xml sets android:allowBackup=\"true\", permitting ADB backup extraction of app data".into(),
         });
     }
@@ -566,6 +595,8 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
             info.issues.push(ApkManifestIssue {
                 code: "apk-low-min-sdk",
                 severity: "low",
+                cwe: "CWE-1104",
+                title: "Android application targets legacy minSdkVersion (< 23)",
                 detail: format!(
                     "AndroidManifest.xml declares minSdkVersion={min_sdk} (< 23), exposing users to legacy runtime permission and WebView/TLS weaknesses"
                 ),
@@ -592,6 +623,8 @@ pub fn parse_android_manifest(bytes: &[u8]) -> Option<AndroidManifestInfo> {
         info.issues.push(ApkManifestIssue {
             code: "apk-exported-unprotected-components",
             severity: "medium",
+            cwe: "CWE-926",
+            title: "Android manifest exports unprotected components",
             detail: format!(
                 "AndroidManifest.xml exports {} non-launcher component(s) without an android:permission guard: {preview}",
                 unprotected.len()
@@ -799,28 +832,95 @@ pub fn parse_dex(bytes: &[u8]) -> Option<DexInfo> {
         }
     }
 
-    // 2. For matched rules that define a version prefix, scan the string pool.
-    let need_version_scan = matched_rules
-        .iter()
-        .enumerate()
-        .any(|(idx, &hit)| hit && DEX_LIBRARY_RULES[idx].version_prefix.is_some());
-    if need_version_scan {
-        for i in 0..bounded_strings {
-            let Some(s) = read_dex_string(bytes, string_ids_off, i) else {
-                continue;
-            };
-            for (idx, rule) in DEX_LIBRARY_RULES.iter().enumerate() {
-                if matched_rules[idx] && rule_versions[idx].is_none() {
-                    if let Some(prefix) = rule.version_prefix {
-                        if let Some(rest) = s.strip_prefix(prefix) {
-                            if let Some(ver) = extract_clean_version(rest) {
-                                rule_versions[idx] = Some(ver);
-                            }
+    // 2. Scan the DEX string pool for library versions AND high-signal Android
+    //    security patterns (WebView JS bridge / file access, trust-all TLS,
+    //    embedded AWS/private-key material).
+    let mut has_add_js_interface = false;
+    let mut has_set_js_enabled = false;
+    let mut has_webview_file_access = false;
+    let mut has_trust_manager = false;
+    let mut has_allow_all_hostname = false;
+    let mut has_hardcoded_secret = false;
+
+    for i in 0..bounded_strings {
+        let Some(s) = read_dex_string(bytes, string_ids_off, i) else {
+            continue;
+        };
+        for (idx, rule) in DEX_LIBRARY_RULES.iter().enumerate() {
+            if matched_rules[idx] && rule_versions[idx].is_none() {
+                if let Some(prefix) = rule.version_prefix {
+                    if let Some(rest) = s.strip_prefix(prefix) {
+                        if let Some(ver) = extract_clean_version(rest) {
+                            rule_versions[idx] = Some(ver);
                         }
                     }
                 }
             }
         }
+        match s.as_str() {
+            "addJavascriptInterface" => has_add_js_interface = true,
+            "setJavaScriptEnabled" => has_set_js_enabled = true,
+            "setAllowUniversalAccessFromFileURLs" | "setAllowFileAccessFromFileURLs" => {
+                has_webview_file_access = true;
+            }
+            "Ljavax/net/ssl/X509TrustManager;" | "checkServerTrusted" => {
+                has_trust_manager = true;
+            }
+            "AllowAllHostnameVerifier" | "ALLOW_ALL_HOSTNAME_VERIFIER" => {
+                has_allow_all_hostname = true;
+            }
+            _ => {
+                if !has_hardcoded_secret
+                    && (s.contains("-----BEGIN RSA PRIVATE KEY-----")
+                        || s.contains("-----BEGIN PRIVATE KEY-----")
+                        || s.contains("-----BEGIN EC PRIVATE KEY-----")
+                        || (s.starts_with("AKIA")
+                            && s.len() == 20
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric())))
+                {
+                    has_hardcoded_secret = true;
+                }
+            }
+        }
+    }
+
+    let mut issues = Vec::new();
+    if has_add_js_interface && has_set_js_enabled {
+        issues.push(ApkManifestIssue {
+            code: "apk-webview-js-interface",
+            severity: "medium",
+            cwe: "CWE-749",
+            title: "Android WebView exposes JavaScript bridge",
+            detail: "DEX bytecode references both setJavaScriptEnabled and addJavascriptInterface; ensure only trusted origins load and @JavascriptInterface methods are strictly bounded".into(),
+        });
+    }
+    if has_webview_file_access {
+        issues.push(ApkManifestIssue {
+            code: "apk-webview-file-access",
+            severity: "high",
+            cwe: "CWE-200",
+            title: "Android WebView enables file URL access",
+            detail: "DEX bytecode references setAllowUniversalAccessFromFileURLs / setAllowFileAccessFromFileURLs, allowing scripts in file:// contexts to read arbitrary local files".into(),
+        });
+    }
+    if has_trust_manager && has_allow_all_hostname {
+        issues.push(ApkManifestIssue {
+            code: "apk-tls-hostname-verification-disabled",
+            severity: "high",
+            cwe: "CWE-295",
+            title: "Android app disables TLS hostname verification",
+            detail: "DEX bytecode references AllowAllHostnameVerifier alongside X509TrustManager, exposing HTTPS connections to man-in-the-middle interception".into(),
+        });
+    }
+    if has_hardcoded_secret {
+        issues.push(ApkManifestIssue {
+            code: "apk-dex-hardcoded-secret",
+            severity: "high",
+            cwe: "CWE-798",
+            title: "Hardcoded credential or private key embedded in DEX bytecode",
+            detail: "DEX string table contains a hardcoded AWS access key or PEM private key block"
+                .into(),
+        });
     }
 
     let mut libraries = Vec::new();
@@ -839,7 +939,118 @@ pub fn parse_dex(bytes: &[u8]) -> Option<DexInfo> {
         class_count: class_defs_size,
         string_count: string_ids_size,
         libraries,
+        issues,
     })
+}
+
+// ---------------------------------------------------------------------------
+// `resources.arsc` (`RES_TABLE_TYPE`) parser & APK Signing Block v2/v3 detector
+// ---------------------------------------------------------------------------
+
+const RES_TABLE_TYPE: u16 = 0x0002;
+
+/// Parse the global string pool inside `resources.arsc` (`RES_TABLE_TYPE`) to
+/// surface network security config references and hardcoded cleartext endpoints.
+pub fn parse_resources_arsc(bytes: &[u8]) -> Option<ApkResourcesInfo> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let root_type = read_u16_le(bytes, 0)?;
+    let root_header = read_u16_le(bytes, 2)? as usize;
+    let root_size = read_u32_le(bytes, 4)? as usize;
+    if root_type != RES_TABLE_TYPE || root_header < 12 || root_header > bytes.len() {
+        return None;
+    }
+    let limit = root_size.min(bytes.len());
+    if root_header + 8 > limit {
+        return None;
+    }
+    let pool_type = read_u16_le(bytes, root_header)?;
+    let pool_size = read_u32_le(bytes, root_header + 4)? as usize;
+    if pool_type != RES_STRING_POOL_TYPE || root_header + pool_size > limit {
+        return None;
+    }
+    let pool = parse_string_pool(&bytes[root_header..root_header + pool_size])?;
+    let mut info = ApkResourcesInfo::default();
+    let mut seen_urls = BTreeSet::new();
+    for s in &pool {
+        if s.contains("network_security_config") {
+            info.has_network_security_config = true;
+        }
+        if let Some(rest) = s.strip_prefix("http://") {
+            let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+            let benign = host.is_empty()
+                || host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "10.0.2.2"
+                || host.ends_with(".android.com")
+                || host == "schemas.android.com"
+                || host == "www.w3.org"
+                || host == "xmlpull.org"
+                || host == "ns.adobe.com"
+                || host == "example.com";
+            if !benign && host.contains('.') && seen_urls.len() < 10 && seen_urls.insert(s.clone())
+            {
+                info.cleartext_urls.push(s.clone());
+            }
+        }
+    }
+    if !info.cleartext_urls.is_empty() {
+        info.issues.push(ApkManifestIssue {
+            code: "apk-resources-cleartext-endpoint",
+            severity: "low",
+            cwe: "CWE-319",
+            title: "Cleartext HTTP endpoint embedded in Android resources",
+            detail: format!(
+                "resources.arsc embeds {} non-local cleartext HTTP URL(s): {}",
+                info.cleartext_urls.len(),
+                info.cleartext_urls.join(", ")
+            ),
+        });
+    }
+    Some(info)
+}
+
+/// Detect the APK Signing Block (`APK Sig Block 42`) placed immediately before
+/// the ZIP central directory and identify v2 (`0x7109871a`) / v3 (`0xf05368c0` /
+/// `0x1b93ad61`) signature schemes.
+pub fn inspect_apk_signing_block(bytes: &[u8]) -> Option<ApkSigningBlockInfo> {
+    const MAGIC: &[u8; 16] = b"APK Sig Block 42";
+    const ID_V2: u32 = 0x7109_871a;
+    const ID_V3: u32 = 0xf053_68c0;
+    const ID_V31: u32 = 0x1b93_ad61;
+
+    // Locate magic near the end of the APK (usually just before central dir).
+    let magic_pos = bytes
+        .windows(MAGIC.len())
+        .rposition(|w| w == MAGIC.as_slice())?;
+    if magic_pos < 8 {
+        return None;
+    }
+    let size_of_block =
+        u64::from_le_bytes(bytes[magic_pos - 8..magic_pos].try_into().ok()?) as usize;
+    let block_end = magic_pos + MAGIC.len();
+    let block_start = block_end.checked_sub(size_of_block)?.checked_sub(8)?;
+    let pair_end = magic_pos - 8;
+    let mut cursor = block_start + 8;
+    let mut info = ApkSigningBlockInfo::default();
+    let mut pairs = 0usize;
+    while cursor + 12 <= pair_end && pairs < 64 {
+        let len = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().ok()?) as usize;
+        cursor += 8;
+        if len < 4 || cursor.checked_add(len).is_none_or(|e| e > pair_end) {
+            break;
+        }
+        let id = read_u32_le(bytes, cursor)?;
+        match id {
+            ID_V2 => info.has_v2 = true,
+            ID_V3 | ID_V31 => info.has_v3 = true,
+            _ => {}
+        }
+        cursor += len;
+        pairs += 1;
+    }
+    Some(info)
 }
 
 // ---------------------------------------------------------------------------
@@ -863,8 +1074,12 @@ pub fn inspect_apk_signature(bytes: &[u8]) -> Option<ApkSignatureInfo> {
     // sha1WithRSAEncryption: 1.2.840.113549.1.1.5 -> 06 09 2a 86 48 86 f7 0d 01 01 05
     // dsa-with-sha1:         1.2.840.10040.4.3    -> 06 07 2a 86 48 ce 38 04 03
     // ecdsa-with-SHA1:       1.2.840.10045.4.1    -> 06 07 2a 86 48 ce 3d 04 01
-    const OID_MD5_RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04];
-    const OID_SHA1_RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
+    const OID_MD5_RSA: &[u8] = &[
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04,
+    ];
+    const OID_SHA1_RSA: &[u8] = &[
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05,
+    ];
     const OID_SHA1_DSA: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03];
     const OID_SHA1_ECDSA: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
 
@@ -938,7 +1153,7 @@ mod tests {
         chunk.extend_from_slice(&(total as u32).to_le_bytes());
         chunk.extend_from_slice(&1u32.to_le_bytes()); // line
         chunk.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
-        // ext
+                                                          // ext
         chunk.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
         chunk.extend_from_slice(&name_idx.to_le_bytes());
         chunk.extend_from_slice(&20u16.to_le_bytes()); // attrStart
@@ -950,7 +1165,11 @@ mod tests {
         for &(a_name, v_type, v_data) in attrs {
             chunk.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
             chunk.extend_from_slice(&a_name.to_le_bytes());
-            let raw = if v_type == TYPE_STRING { v_data } else { u32::MAX };
+            let raw = if v_type == TYPE_STRING {
+                v_data
+            } else {
+                u32::MAX
+            };
             chunk.extend_from_slice(&raw.to_le_bytes());
             chunk.extend_from_slice(&8u16.to_le_bytes()); // typed value size
             chunk.push(0); // res0
@@ -975,25 +1194,25 @@ mod tests {
     #[test]
     fn parses_binary_axml_manifest_and_detects_security_issues() {
         let pool = [
-            "manifest",                 // 0
-            "package",                  // 1
-            "com.example.shop",         // 2
-            "versionName",              // 3
-            "2.4.1",                    // 4
-            "versionCode",              // 5
-            "uses-sdk",                 // 6
-            "minSdkVersion",            // 7
-            "targetSdkVersion",         // 8
-            "uses-permission",          // 9
-            "name",                     // 10
-            "android.permission.INTERNET", // 11
-            "application",              // 12
-            "debuggable",               // 13
-            "usesCleartextTraffic",     // 14
-            "allowBackup",              // 15
-            "service",                  // 16
+            "manifest",                     // 0
+            "package",                      // 1
+            "com.example.shop",             // 2
+            "versionName",                  // 3
+            "2.4.1",                        // 4
+            "versionCode",                  // 5
+            "uses-sdk",                     // 6
+            "minSdkVersion",                // 7
+            "targetSdkVersion",             // 8
+            "uses-permission",              // 9
+            "name",                         // 10
+            "android.permission.INTERNET",  // 11
+            "application",                  // 12
+            "debuggable",                   // 13
+            "usesCleartextTraffic",         // 14
+            "allowBackup",                  // 15
+            "service",                      // 16
             "com.example.shop.SyncService", // 17
-            "exported",                 // 18
+            "exported",                     // 18
         ];
         let mut body = Vec::new();
         body.extend_from_slice(&build_utf8_string_pool(&pool));
@@ -1065,7 +1284,10 @@ mod tests {
                 "app.apk!/META-INF/kotlinx-coroutines-core.version",
                 b"1.8.1"
             ),
-            Some(("org.jetbrains.kotlinx:kotlinx-coroutines-core".into(), "1.8.1".into()))
+            Some((
+                "org.jetbrains.kotlinx:kotlinx-coroutines-core".into(),
+                "1.8.1".into()
+            ))
         );
         assert_eq!(
             parse_app_metadata_properties(
@@ -1114,7 +1336,10 @@ mod tests {
         assert_eq!(parsed.dex_version, "039");
         assert_eq!(parsed.class_count, 1);
         assert_eq!(parsed.libraries.len(), 1);
-        assert_eq!(parsed.libraries[0].coordinates, "com.squareup.okhttp3:okhttp");
+        assert_eq!(
+            parsed.libraries[0].coordinates,
+            "com.squareup.okhttp3:okhttp"
+        );
         assert_eq!(parsed.libraries[0].version.as_deref(), Some("4.12.0"));
     }
 
@@ -1122,7 +1347,9 @@ mod tests {
     fn inspects_apk_debug_cert_and_weak_sha1_oid() {
         let mut sig = vec![0x30u8; 40];
         sig.extend_from_slice(b"CN=Android Debug,O=Android,C=US");
-        sig.extend_from_slice(&[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05]);
+        sig.extend_from_slice(&[
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05,
+        ]);
         let info = inspect_apk_signature(&sig).expect("pkcs7");
         assert!(info.debug_certificate);
         assert_eq!(info.weak_digest_algorithm, Some("SHA1withRSA"));

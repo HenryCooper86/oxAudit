@@ -37,5 +37,6 @@ pub mod package_note;
 pub mod relationships;
 pub mod report_import;
 pub mod rpm_header;
+pub mod rpm_ndb;
 pub mod rulepack_index;
 pub mod stable_json;

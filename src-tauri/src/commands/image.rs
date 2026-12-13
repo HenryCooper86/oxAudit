@@ -16,6 +16,9 @@ pub struct ImageScanRequest {
     /// Report an invalid advisory policy as a note instead of failing.
     #[serde(default)]
     pub ignore_invalid_policy: bool,
+    /// Optional target platform for multi-arch registry pulls (`os/arch`, e.g. `linux/amd64`).
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 /// Set the image vulnerabilities' reviews from the policy in force now, and
@@ -230,6 +233,7 @@ pub(crate) async fn scan_image_workflow(
             duration_ms: 0,
             scanners: vec![crate::binscan::native::scan::NATIVE.into()],
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         },
         notes: Vec::new(),
         image_digest: None,
@@ -248,7 +252,14 @@ pub(crate) async fn scan_image_workflow(
         managed.as_mut().expect("image run exists").transition(RunState::Detecting, epoch_millis()).map_err(|error| error.to_string())?;
         let scanned = if let Some(reference) = crate::binscan::registry::parse_ref(&request.target) {
             let progress_pull = progress.clone();
-            let image = crate::binscan::registry::fetch_image_layer_files(http, &reference, cancel, move |line| progress_pull(line)).await?;
+            let image = crate::binscan::registry::fetch_image_layer_files_for_platform(
+                http,
+                &reference,
+                request.platform.as_deref(),
+                cancel,
+                move |line| progress_pull(line),
+            )
+            .await?;
             image_digest = Some(image.digest.clone());
             layer_receipts = image.receipts.clone();
             attempt.image_digest = image_digest.clone();
@@ -454,6 +465,7 @@ mod tests {
                 offline: true,
                 advisory_policy_path: None,
                 ignore_invalid_policy: false,
+                platform: None,
                 operation_id: None,
             },
         )
@@ -529,6 +541,7 @@ mod tests {
                     offline: true,
                     advisory_policy_path: None,
                     ignore_invalid_policy: false,
+                    platform: None,
                     operation_id: None,
                 },
             )
@@ -584,6 +597,7 @@ mod tests {
                 offline: true,
                 advisory_policy_path: None,
                 ignore_invalid_policy: false,
+                platform: None,
                 operation_id: None
             }
         )
@@ -650,6 +664,7 @@ mod tests {
                 offline: true,
                 advisory_policy_path: None,
                 ignore_invalid_policy: false,
+                platform: None,
                 operation_id: None,
             },
         )
@@ -724,6 +739,7 @@ mod advisory_policy_tests {
             duration_ms: 0,
             scanners: Vec::new(),
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("policy.json");
@@ -761,6 +777,7 @@ mod advisory_policy_tests {
                 duration_ms: 0,
                 scanners: Vec::new(),
                 semantic_analysis: None,
+                apk_issues: Vec::new(),
             };
             let path = directory.path().join("policy.json");
             std::fs::write(
@@ -790,6 +807,7 @@ mod advisory_policy_tests {
             duration_ms: 0,
             scanners: Vec::new(),
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         };
         let path = directory.path().join("policy.json");
         std::fs::write(

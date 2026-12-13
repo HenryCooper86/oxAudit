@@ -99,9 +99,27 @@ fn elf_section<'a>(bytes: &'a [u8], target_name: &[u8]) -> Option<&'a [u8]> {
         2 => false,
         _ => return None,
     };
-    let r16 = |o: usize| if le { u16_le(bytes, o) } else { u16_be(bytes, o) };
-    let r32 = |o: usize| if le { u32_le(bytes, o) } else { u32_be(bytes, o) };
-    let r64 = |o: usize| if le { u64_le(bytes, o) } else { u64_be(bytes, o) };
+    let r16 = |o: usize| {
+        if le {
+            u16_le(bytes, o)
+        } else {
+            u16_be(bytes, o)
+        }
+    };
+    let r32 = |o: usize| {
+        if le {
+            u32_le(bytes, o)
+        } else {
+            u32_be(bytes, o)
+        }
+    };
+    let r64 = |o: usize| {
+        if le {
+            u64_le(bytes, o)
+        } else {
+            u64_be(bytes, o)
+        }
+    };
 
     let (shoff, shentsize, shnum, shstrndx) = match class {
         1 => (
@@ -123,8 +141,14 @@ fn elf_section<'a>(bytes: &'a [u8], target_name: &[u8]) -> Option<&'a [u8]> {
     }
     let strtab_hdr = shoff.checked_add(shstrndx.checked_mul(shentsize)?)?;
     let (strtab_off, strtab_size) = match class {
-        1 => (r32(strtab_hdr + 16)? as usize, r32(strtab_hdr + 20)? as usize),
-        2 => (r64(strtab_hdr + 24)? as usize, r64(strtab_hdr + 32)? as usize),
+        1 => (
+            r32(strtab_hdr + 16)? as usize,
+            r32(strtab_hdr + 20)? as usize,
+        ),
+        2 => (
+            r64(strtab_hdr + 24)? as usize,
+            r64(strtab_hdr + 32)? as usize,
+        ),
         _ => return None,
     };
     let strtab = bytes.get(strtab_off..strtab_off.checked_add(strtab_size)?)?;
@@ -279,8 +303,20 @@ fn macho_section<'a>(bytes: &'a [u8], target_sect: &[u8]) -> Option<&'a [u8]> {
         let Some((is_64, le, mut off, ncmds)) = macho_header_info(slice) else {
             continue;
         };
-        let r32 = |o: usize| if le { u32_le(slice, o) } else { u32_be(slice, o) };
-        let r64 = |o: usize| if le { u64_le(slice, o) } else { u64_be(slice, o) };
+        let r32 = |o: usize| {
+            if le {
+                u32_le(slice, o)
+            } else {
+                u32_be(slice, o)
+            }
+        };
+        let r64 = |o: usize| {
+            if le {
+                u64_le(slice, o)
+            } else {
+                u64_be(slice, o)
+            }
+        };
         for _ in 0..ncmds {
             let cmd = r32(off)?;
             let cmdsize = r32(off + 4)? as usize;
@@ -383,7 +419,9 @@ fn read_utf16le_nul(bytes: &[u8], start: usize, max_chars: usize) -> Option<Stri
 
 fn find_utf16_kv(window: &[u8], key: &str) -> Option<String> {
     let needle = encode_utf16le_with_nul(key);
-    let pos = window.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    let pos = window
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())?;
     // In Windows VS_VERSIONINFO String structs, the value follows the key
     // NUL terminator padded to a 4-byte boundary (2 or 4 bytes after key NUL).
     let mut val_start = pos + needle.len();
@@ -409,7 +447,9 @@ pub fn extract_pe_version_info(bytes: &[u8]) -> Option<PeVersionInfo> {
         return None;
     }
     let marker = encode_utf16le_with_nul("StringFileInfo");
-    let start = bytes.windows(marker.len()).position(|w| w == marker.as_slice())?;
+    let start = bytes
+        .windows(marker.len())
+        .position(|w| w == marker.as_slice())?;
     let window = &bytes[start..(start + 16 * 1024).min(bytes.len())];
     let info = PeVersionInfo {
         product_name: find_utf16_kv(window, "ProductName"),
@@ -443,7 +483,13 @@ pub fn extract_macho_dylib_info(bytes: &[u8]) -> Vec<MachODylibInfo> {
         let Some((_is_64, le, mut off, ncmds)) = macho_header_info(slice) else {
             continue;
         };
-        let r32 = |o: usize| if le { u32_le(slice, o) } else { u32_be(slice, o) };
+        let r32 = |o: usize| {
+            if le {
+                u32_le(slice, o)
+            } else {
+                u32_be(slice, o)
+            }
+        };
         for _ in 0..ncmds {
             let Some(cmd) = r32(off) else { break };
             let Some(cmdsize) = r32(off + 4).map(|v| v as usize) else {
@@ -460,8 +506,7 @@ pub fn extract_macho_dylib_info(bytes: &[u8]) -> Vec<MachODylibInfo> {
                     if name_start < cmd_end {
                         let raw = &slice[name_start..cmd_end];
                         let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                        let install_name =
-                            String::from_utf8_lossy(&raw[..nul]).trim().to_string();
+                        let install_name = String::from_utf8_lossy(&raw[..nul]).trim().to_string();
                         if !install_name.is_empty() && ver_raw != 0 {
                             let major = (ver_raw >> 16) & 0xffff;
                             let minor = (ver_raw >> 8) & 0xff;
@@ -563,7 +608,7 @@ mod tests {
         macho.extend_from_slice(&(cmdsize as u32).to_le_bytes());
         macho.extend_from_slice(&24u32.to_le_bytes()); // name offset
         macho.extend_from_slice(&0u32.to_le_bytes()); // timestamp
-        // current_version: 3.2.1 -> (3 << 16) | (2 << 8) | 1
+                                                      // current_version: 3.2.1 -> (3 << 16) | (2 << 8) | 1
         let ver = (3u32 << 16) | (2u32 << 8) | 1u32;
         macho.extend_from_slice(&ver.to_le_bytes());
         macho.extend_from_slice(&ver.to_le_bytes());

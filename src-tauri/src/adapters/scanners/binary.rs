@@ -235,6 +235,38 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
             });
         }
     }
+    for issue in &result.apk_issues {
+        let normalized_path = issue.path.replace('\\', "/");
+        let artifact = artifacts
+            .get(&normalized_path)
+            .unwrap_or(&fallback_artifact);
+        let ev_id = EvidenceId::new();
+        observations.push(ObservationRecord {
+            observation: Observation {
+                id: ObservationId::new(),
+                run_id: run_id.clone(),
+                artifact_id: artifact.id.clone(),
+                kind: ObservationKind::SourceWeakness,
+                detector_id: crate::binscan::native::scan::NATIVE.into(),
+                detector_version: env!("CARGO_PKG_VERSION").into(),
+                rule_id: Some(issue.code.clone()),
+                title: issue.title.clone(),
+                summary: format!("[{} / {}] {}", issue.severity, issue.cwe, issue.detail),
+                evidence_ids: vec![ev_id.clone()],
+            },
+            evidence: vec![EvidenceRecord {
+                id: ev_id,
+                evidence: Evidence::BinaryMatch(BinaryMatchEvidence {
+                    artifact_id: artifact.id.clone(),
+                    offset: None,
+                    section: Some(issue.cwe.clone()),
+                    matcher_id: issue.code.clone(),
+                    encoding: "apk-parser".into(),
+                    captured_value: Some(issue.detail.clone()),
+                }),
+            }],
+        });
+    }
     Ok((artifacts.into_values().collect(), components, observations))
 }
 

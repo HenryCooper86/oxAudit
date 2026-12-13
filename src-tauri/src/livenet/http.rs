@@ -317,6 +317,13 @@ impl HttpExecutor {
             let has = |name: &str, hs: &[(String, String)]| {
                 hs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
             };
+            // Scan-level custom headers (e.g. auth tokens/cookies) apply unless
+            // the template explicitly sets the same header name.
+            for (k, v) in &net.limits.extra_headers {
+                if !has(k, &sent_headers) {
+                    sent_headers.push((k.clone(), v.clone()));
+                }
+            }
             if !has("user-agent", &sent_headers) {
                 sent_headers.push(("User-Agent".into(), self.user_agent.clone()));
             }

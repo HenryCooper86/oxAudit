@@ -274,6 +274,7 @@ pub fn parse_report(raw: &str, target: &str, duration_ms: u64) -> Result<BinaryS
         duration_ms,
         scanners: vec![GRYPE.to_string()],
         semantic_analysis: None,
+        apk_issues: Vec::new(),
     })
 }
 
@@ -375,6 +376,7 @@ mod tests {
             duration_ms: 1,
             scanners: vec!["oxaudit".into()],
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         };
         let merged = crate::binscan::report::merge_results(vec![native, grype]);
         assert_eq!(merged.components.len(), 1, "{:?}", merged.components);

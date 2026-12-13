@@ -43,8 +43,13 @@ pub(crate) struct LiveLimits {
     pub proxy: Option<Url>,
     /// When enabled, lazily probes a random nonexistent path on targets that
     /// produce 2xx HTTP matches on non-root paths to suppress catch-all SPA /
-    /// soft-404 false positives.
+    /// soft-404 false positives (and random nonexistent subdomains for wildcard
+    /// DNS matches).
     pub soft_404_calibration: bool,
+    /// Optional scan-level HTTP headers (e.g. auth tokens, custom User-Agent)
+    /// added to every outbound HTTP template request unless the template sets
+    /// that header itself.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Default for LiveLimits {
@@ -59,6 +64,7 @@ impl Default for LiveLimits {
             max_host_errors: 30,
             proxy: None,
             soft_404_calibration: false,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -92,6 +98,22 @@ impl LiveLimits {
             }
             if proxy.host_str().is_none() {
                 return Err("the proxy URL has no host".into());
+            }
+        }
+        if self.extra_headers.len() > 64 {
+            return Err("at most 64 extra HTTP headers are accepted".into());
+        }
+        for (name, value) in &self.extra_headers {
+            if name.trim().is_empty()
+                || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+            {
+                return Err(format!("invalid HTTP header name {name:?}"));
+            }
+            if value.contains('\r')
+                || value.contains('\n')
+                || reqwest::header::HeaderValue::from_str(value).is_err()
+            {
+                return Err(format!("invalid HTTP header value for {name:?}"));
             }
         }
         Ok(())
