@@ -344,9 +344,12 @@ scan, which is then incomplete.
 
 - The CLI reads no settings file. Its limits are the defaults above, replaced
   by `--rate-limit` (1 to 1,000), `--concurrency` (1 to 100), `--timeout`
-  (1 to 120 seconds), `--max-requests` and `--proxy`. A value out of range is a
-  usage error (exit `2`), not a clamp, so a CI job never runs with limits it
-  did not ask for. These flags are accepted only with `--target`/
+  (1 to 120 seconds), `--max-requests`, `--proxy`, `--soft-404-calibration`
+  (opt-in lazy calibration to suppress catch-all SPA soft-404 and wildcard DNS
+  false positives), and repeatable `--header "Name: Value"` (scan-level HTTP
+  headers applied unless the template sets that header). A value out of range
+  is a usage error (exit `2`), not a clamp, so a CI job never runs with limits
+  it did not ask for. These flags are accepted only with `--target`/
   `--target-file`. The CLI has no flag for the response cap; it uses 4 MiB.
 - In the app and on the server, **Settings** supplies each limit. A per-run
   rate limit (the request field `rateLimit`, which the CLI sets with
@@ -438,8 +441,8 @@ reason; it never counts as a clean result.
 | Matcher types `status`, `size`, `word`, `regex`, `binary`, `dsl` | Supported |
 | Matcher fields `part`, `condition`, `negative`, `case-insensitive`, `encoding: hex`, `match-all`, `internal`, `name`, `matchers-condition` | Supported |
 | Matcher type `xpath`; encodings other than `hex` | Not evaluated |
-| Extractor types `regex` (with `group`), `kval`, `dsl`, and `internal` extractors that feed later requests | Supported |
-| Extractor types `json` (jq) and `xpath` | Not evaluated |
+| Extractor types `regex` (with `group`), `kval`, `dsl`, `json` (dot/bracket path expressions such as `.a.b`, `.items[0].id`, `.users[].name`), and `internal` extractors that feed later requests | Supported |
+| Complex `json` jq pipelines/filters and `xpath` extractors | Not evaluated |
 
 Parts available to matchers and extractors (`part`):
 

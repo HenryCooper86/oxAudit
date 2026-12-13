@@ -312,6 +312,7 @@ directly.
 | `--format <FORMAT>` | `text` | Output format; standards exports use the saved canonical graph |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
 | `--fail-on <SEVERITY>` | `none` | Exit 1 when a vulnerability at this severity or higher is reported |
+| `--platform <OS/ARCH>` | host / `linux/amd64` | Registry pulls: select a specific manifest platform from multi-arch image indexes (for example `linux/arm64` or `linux/amd64`) |
 | `--advisory-db <FILE>` | — | Answer distribution-package advisories from this local advisory database, with no network |
 | `--offline` | off | Never contact advisory providers: advisories come only from `--advisory-db`. A registry reference still downloads the image; this flag governs advisory lookups |
 | `--advisory-policy <FILE>` | — | Dismiss advisories by this policy file (the `.oxaudit/advisory-policy.json` format). Entries match the CVE id and component name. Dismissed advisories are still reported but never gate |
@@ -385,6 +386,8 @@ section, before a live scan.
 | `--timeout <SECONDS>` | `10` | Live scans: connect and overall timeout of one request, 1 to 120 |
 | `--max-requests <N>` | `100000` | Live scans: requests per run. Reaching it stops the scan, which is then incomplete |
 | `--proxy <URL>` | none | Live scans: send HTTP template requests through this `http://` or `https://` proxy. Proxy environment variables are never read; DNS, TCP and SSL connect directly |
+| `--soft-404-calibration` | off | Live scans: lazily probe a random nonexistent path or subdomain when a match occurs to suppress catch-all SPA soft-404 and wildcard DNS false positives |
+| `--header <NAME: VALUE>` | — | Live scans: extra HTTP header added to every HTTP template request unless the template sets that header itself. Repeatable |
 | `--max-file-size-mb <MB>` | `64` | Files larger than this are listed as skipped. 1 to 1,024 |
 | `--format <FORMAT>` | `text` | `text`, `json`, `sarif` or `oxaudit-json`. These four are the only values `--help` lists; any other value is rejected as a usage error (exit `2`) |
 | `-o`, `--output <FILE>` | stdout | Write the report here |

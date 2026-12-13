@@ -93,6 +93,17 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
             .detected_by
             .iter()
             .any(|detector| detector == crate::binscan::native::scan::NATIVE);
+        let multi_scanner = component.detected_by.len() > 1;
+        let has_structured_id = component.purl.is_some() || component.ecosystem.is_some();
+        let confidence = if multi_scanner {
+            0.95
+        } else if has_structured_id {
+            0.90
+        } else if native {
+            0.85
+        } else {
+            0.75
+        };
         components.push(Component {
             depends_on: Vec::new(),
             license: None,
@@ -100,8 +111,8 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
             name: component.product.clone(),
             version: (!component.version.is_empty()).then(|| component.version.clone()),
             supplier: (!component.vendor.is_empty()).then(|| component.vendor.clone()),
-            ecosystem: None,
-            purl: None,
+            ecosystem: component.ecosystem.clone(),
+            purl: component.purl.clone(),
             cpes: if component.vendor.is_empty() || component.version.is_empty() {
                 Vec::new()
             } else {
@@ -118,7 +129,7 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
                     IdentityMethod::ExternalTool
                 },
                 value: format!("{}:{}", component.product, component.version),
-                confidence: if native { 0.85 } else { 0.75 },
+                confidence,
                 source_artifact_id: artifact.id.clone(),
             }],
         });
@@ -223,6 +234,38 @@ pub fn binary_graph(run_id: &RunId, result: &BinaryScanResult) -> Result<super::
                 ],
             });
         }
+    }
+    for issue in &result.apk_issues {
+        let normalized_path = issue.path.replace('\\', "/");
+        let artifact = artifacts
+            .get(&normalized_path)
+            .unwrap_or(&fallback_artifact);
+        let ev_id = EvidenceId::new();
+        observations.push(ObservationRecord {
+            observation: Observation {
+                id: ObservationId::new(),
+                run_id: run_id.clone(),
+                artifact_id: artifact.id.clone(),
+                kind: ObservationKind::SourceWeakness,
+                detector_id: crate::binscan::native::scan::NATIVE.into(),
+                detector_version: env!("CARGO_PKG_VERSION").into(),
+                rule_id: Some(issue.code.clone()),
+                title: issue.title.clone(),
+                summary: format!("[{} / {}] {}", issue.severity, issue.cwe, issue.detail),
+                evidence_ids: vec![ev_id.clone()],
+            },
+            evidence: vec![EvidenceRecord {
+                id: ev_id,
+                evidence: Evidence::BinaryMatch(BinaryMatchEvidence {
+                    artifact_id: artifact.id.clone(),
+                    offset: None,
+                    section: Some(issue.cwe.clone()),
+                    matcher_id: issue.code.clone(),
+                    encoding: "apk-parser".into(),
+                    captured_value: Some(issue.detail.clone()),
+                }),
+            }],
+        });
     }
     Ok((artifacts.into_values().collect(), components, observations))
 }

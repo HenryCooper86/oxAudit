@@ -32,19 +32,45 @@ pub struct ClaimSet {
 /// The identity forms a claim subject must carry to match a component:
 /// exact purl or ecosystem-scoped coordinates. Case-insensitive, never
 /// name-only — see ADR 0003.
+fn spec_purl(ecosystem: &str, name: &str, version: &str) -> String {
+    match ecosystem.to_ascii_lowercase().as_str() {
+        "crates.io" => format!("pkg:cargo/{name}@{version}"),
+        "rubygems" => format!("pkg:gem/{name}@{version}"),
+        "packagist" => format!("pkg:composer/{name}@{version}"),
+        "go" => format!("pkg:golang/{name}@{version}"),
+        "maven" => {
+            if let Some((group, artifact)) = name.split_once(':') {
+                format!("pkg:maven/{group}/{artifact}@{version}")
+            } else {
+                format!("pkg:maven/{name}@{version}")
+            }
+        }
+        "npm" => {
+            if let Some(after_at) = name.strip_prefix('@') {
+                format!("pkg:npm/%40{after_at}@{version}")
+            } else {
+                format!("pkg:npm/{name}@{version}")
+            }
+        }
+        other => format!("pkg:{other}/{name}@{version}"),
+    }
+}
+
 fn subject_matches(subject: &str, vulnerability: &Vulnerability) -> bool {
+    let eco_lower = vulnerability.ecosystem.to_ascii_lowercase();
     let candidates = [
-        format!(
-            "pkg:{}/{}@{}",
-            vulnerability.ecosystem.to_ascii_lowercase(),
-            vulnerability.package_name,
-            vulnerability.installed_version
+        spec_purl(
+            &vulnerability.ecosystem,
+            &vulnerability.package_name,
+            &vulnerability.installed_version,
         ),
         format!(
-            "{}:{}@{}",
-            vulnerability.ecosystem.to_ascii_lowercase(),
-            vulnerability.package_name,
-            vulnerability.installed_version
+            "pkg:{eco_lower}/{}@{}",
+            vulnerability.package_name, vulnerability.installed_version
+        ),
+        format!(
+            "{eco_lower}:{}@{}",
+            vulnerability.package_name, vulnerability.installed_version
         ),
     ];
     candidates

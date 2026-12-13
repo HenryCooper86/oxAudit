@@ -792,3 +792,40 @@ fn request_conditions_are_bounded_for_large_blocks() {
         .iter()
         .any(|t| t.message.contains("request conditions disabled")));
 }
+
+#[test]
+fn explicit_cookie_reuse_false_is_honored() {
+    let t = load_supported(&header(
+        "  - path: ['{{BaseURL}}']\n    cookie-reuse: false\n    matchers:\n      - type: status\n        status: [200]\n",
+    ));
+    let spec = run(&t, "http://h.test")
+        .next_request()
+        .expect("one")
+        .expect("spec");
+    assert!(!spec.cookie_reuse);
+}
+
+#[test]
+fn failed_internal_matcher_gates_subsequent_http_blocks() {
+    let t = load_supported(&header(
+        "  - path: ['{{BaseURL}}/gate']\n    matchers:\n      - type: word\n        words: ['TARGET_APP']\n        internal: true\n  - path: ['{{BaseURL}}/exploit']\n    matchers:\n      - type: status\n        status: [200]\n",
+    ));
+    let mut r = run(&t, "http://h.test");
+    let first = r.next_request().unwrap().unwrap();
+    assert!(first.url.ends_with("/gate"));
+    r.on_response(resp(200, &[], "unrelated page"));
+    // Because the internal gate failed, the second block must not execute.
+    assert!(r.next_request().is_none());
+}
+
+#[test]
+fn negative_body_matcher_does_not_fire_on_truncated_response() {
+    let t = load_supported(&header(
+        "  - path: ['{{BaseURL}}']\n    matchers:\n      - type: word\n        words: ['SAFE_SENTINEL']\n        negative: true\n",
+    ));
+    let mut r = run(&t, "http://h.test");
+    r.next_request().unwrap().unwrap();
+    let out = r.on_response_truncated(resp(200, &[], "prefix without sentinel"), true);
+    assert!(!out.matched);
+    assert!(out.warnings.iter().any(|w| w.contains("truncated")));
+}

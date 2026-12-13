@@ -38,7 +38,7 @@
 //! evaluated".
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -260,6 +260,126 @@ struct TargetState {
     dead: Arc<AtomicBool>,
     unreachable: RefCell<Option<String>>,
     http_base: tokio::sync::OnceCell<Result<HttpTarget, String>>,
+    soft_404: tokio::sync::OnceCell<Option<Soft404Baseline>>,
+    dns_wildcard: RefCell<HashMap<oxaudit_nuclei::model::DnsType, Option<Vec<String>>>>,
+}
+
+const DNS_WILDCARD_PROBE_LABEL: &str = "__oxaudit-wc-7f3a9c2e";
+
+fn normalize_dns_answers(answers: &[String]) -> Vec<String> {
+    let mut vals: Vec<String> = answers
+        .iter()
+        .filter_map(|line| line.split_whitespace().last())
+        .map(|v| v.trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    vals.sort();
+    vals.dedup();
+    vals
+}
+
+async fn dns_wildcard_baseline(
+    state: &State<'_>,
+    net: &Net,
+    ti: usize,
+    base_name: &str,
+    qtype: oxaudit_nuclei::model::DnsType,
+) -> Option<Vec<String>> {
+    if let Some(cached) = state.per_target[ti].dns_wildcard.borrow().get(&qtype) {
+        return cached.clone();
+    }
+    let probe_spec = oxaudit_nuclei::DnsQuerySpec {
+        name: format!(
+            "{DNS_WILDCARD_PROBE_LABEL}.{}",
+            base_name.trim_end_matches('.')
+        ),
+        qtype,
+        class: oxaudit_nuclei::model::DnsClass::Inet,
+        recursion: true,
+        retries: 0,
+        request_index: 0,
+        payload_values: Vec::new(),
+    };
+    let baseline = match execute_dns(net, state.dns.as_ref(), &probe_spec).await {
+        Ok(resp) if resp.rcode.eq_ignore_ascii_case("NOERROR") && !resp.answers.is_empty() => {
+            let norm = normalize_dns_answers(&resp.answers);
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        }
+        _ => None,
+    };
+    state.per_target[ti]
+        .dns_wildcard
+        .borrow_mut()
+        .insert(qtype, baseline.clone());
+    baseline
+}
+
+/// Fingerprint of a server's response to a guaranteed-nonexistent random path,
+/// used to suppress catch-all SPA / soft-404 false positives.
+#[derive(Debug, Clone)]
+struct Soft404Baseline {
+    status: u16,
+    normalized_hash: [u8; 32],
+    body_len: usize,
+}
+
+const SOFT_404_PROBE_TOKEN: &str = "__oxaudit_soft404_probe_7f3a9c2e";
+
+fn soft_404_fingerprint(body: &[u8], request_path: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let text = String::from_utf8_lossy(body);
+    let cleaned = if !request_path.is_empty() && request_path != "/" {
+        text.replace(request_path, "<PATH>")
+    } else {
+        text.into_owned()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(cleaned.as_bytes());
+    hasher.finalize().into()
+}
+
+async fn soft_404_baseline(
+    state: &State<'_>,
+    net: &Net,
+    base: &HttpTarget,
+) -> Option<Soft404Baseline> {
+    let http = state.http.as_ref()?;
+    let port_part = base.port.map(|p| format!(":{p}")).unwrap_or_default();
+    let probe_path = format!("/{SOFT_404_PROBE_TOKEN}");
+    let url = format!("{}://{}{}{}", base.scheme, base.host, port_part, probe_path);
+    let mut spec = probe_spec(url);
+    spec.max_response_bytes = None;
+    let ex = http.execute(net, &spec, &mut CookieJar::default()).await;
+    let resp = ex.outcome.ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    Some(Soft404Baseline {
+        status: resp.status,
+        normalized_hash: soft_404_fingerprint(&resp.body, &probe_path),
+        body_len: resp.body.len(),
+    })
+}
+
+fn is_soft_404_match(baseline: &Soft404Baseline, status: u16, body: &[u8], url: &str) -> bool {
+    if status != baseline.status {
+        return false;
+    }
+    let path = reqwest::Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+    if path.is_empty() || path == "/" {
+        return false;
+    }
+    let hash = soft_404_fingerprint(body, &path);
+    hash == baseline.normalized_hash
+        || (baseline.body_len >= 128
+            && body.len().abs_diff(baseline.body_len) <= 16
+            && hash == baseline.normalized_hash)
 }
 
 #[derive(Default)]
@@ -597,7 +717,7 @@ async fn run_http(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
             return;
         }
     };
-    let mut run = HttpRun::new(&lt.template, base, Box::new(state.ctx()));
+    let mut run = HttpRun::new(&lt.template, base.clone(), Box::new(state.ctx()));
     let mut jar = CookieJar::default();
     let mut answered = 0usize;
     let mut stopped = false;
@@ -631,14 +751,39 @@ async fn run_http(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
                     .as_ref()
                     .map(exchange::render_http_request)
                     .unwrap_or_default();
+                let resp_status = resp.status;
+                let resp_body_snapshot =
+                    if state.net.limits.soft_404_calibration && (200..300).contains(&resp_status) {
+                        Some(resp.body.clone())
+                    } else {
+                        None
+                    };
                 let response = exchange::render_http_response(&resp, ex.truncated);
-                let outcome = run.on_response(resp);
+                let outcome = run.on_response_truncated(resp, ex.truncated);
                 for warning in &outcome.warnings {
                     state.template_warning(lt, warning);
                 }
                 if outcome.matched {
                     if let Some(m) = run.matches().last().cloned() {
-                        state.add_match(lt, target, Protocol::Http, m, request, response);
+                        let suppressed_soft_404 = if let Some(ref body_bytes) = resp_body_snapshot {
+                            let baseline = state.per_target[ti]
+                                .soft_404
+                                .get_or_init(|| soft_404_baseline(state, net, &base))
+                                .await;
+                            baseline.as_ref().is_some_and(|b| {
+                                is_soft_404_match(b, resp_status, body_bytes, &m.matched_at)
+                            })
+                        } else {
+                            false
+                        };
+                        if suppressed_soft_404 {
+                            state.note(format!(
+                                "{} ({}): suppressed likely soft-404 match at {} (response matches catch-all nonexistent path baseline)",
+                                lt.template.id, lt.file, m.matched_at
+                            ));
+                        } else {
+                            state.add_match(lt, target, Protocol::Http, m, request, response);
+                        }
                     }
                 }
                 if outcome.stop {
@@ -715,12 +860,37 @@ async fn run_dns(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
                 state.answered(ti);
                 answered += 1;
                 if let Some(m) = evaluate_dns(&lt.template, &spec, &dt, &resp, &mut ctx) {
-                    let request = exchange::render_dns_request(&spec);
-                    let response = exchange::render_dns_response(&resp);
-                    state.add_match(lt, target, Protocol::Dns, m, request, response);
-                    if lt.template.stop_at_first_match {
-                        stopped = true;
-                        break;
+                    let base_norm = name.trim_end_matches('.').to_ascii_lowercase();
+                    let query_norm = spec.name.trim_end_matches('.').to_ascii_lowercase();
+                    let is_subdomain_query =
+                        query_norm != base_norm && query_norm.ends_with(&format!(".{base_norm}"));
+                    let suppressed_wildcard = if state.net.limits.soft_404_calibration
+                        && is_subdomain_query
+                        && resp.rcode.eq_ignore_ascii_case("NOERROR")
+                        && !resp.answers.is_empty()
+                    {
+                        let wildcard =
+                            dns_wildcard_baseline(state, net, ti, name, spec.qtype).await;
+                        let matched_answers = normalize_dns_answers(&resp.answers);
+                        wildcard
+                            .as_ref()
+                            .is_some_and(|wc| !matched_answers.is_empty() && wc == &matched_answers)
+                    } else {
+                        false
+                    };
+                    if suppressed_wildcard {
+                        state.note(format!(
+                            "{} ({}): suppressed likely wildcard DNS match for {} (answers match nonexistent subdomain baseline)",
+                            lt.template.id, lt.file, spec.name
+                        ));
+                    } else {
+                        let request = exchange::render_dns_request(&spec);
+                        let response = exchange::render_dns_response(&resp);
+                        state.add_match(lt, target, Protocol::Dns, m, request, response);
+                        if lt.template.stop_at_first_match {
+                            stopped = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1014,6 +1184,8 @@ async fn execute(input: OwnedInput, deps: Option<NetDeps>) -> LiveRunOutput {
                 dead: Arc::new(AtomicBool::new(false)),
                 unreachable: RefCell::new(None),
                 http_base: tokio::sync::OnceCell::new(),
+                soft_404: tokio::sync::OnceCell::new(),
+                dns_wildcard: RefCell::new(HashMap::new()),
             })
             .collect(),
         targets,

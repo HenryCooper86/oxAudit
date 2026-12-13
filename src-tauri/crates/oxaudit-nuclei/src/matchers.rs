@@ -72,6 +72,10 @@ pub struct ResponseParts {
     default_part: &'static str,
     /// Record byte offsets of word/regex/binary matches.
     pub collect_spans: bool,
+    /// Set when the underlying response body was truncated at a byte cap;
+    /// `negative: true` matchers against body-dependent parts refuse to fire
+    /// because the missing pattern may lie beyond the cap.
+    pub body_truncated: bool,
 }
 
 impl ResponseParts {
@@ -81,6 +85,7 @@ impl ResponseParts {
             kval: Vec::new(),
             default_part,
             collect_spans: false,
+            body_truncated: false,
         }
     }
 
@@ -582,6 +587,17 @@ pub fn evaluate_matchers(
     let mut any_true = false;
     let mut any_visible = false;
     for m in &ops.matchers {
+        if m.negative && parts.body_truncated && matcher_depends_on_body(m, parts.default_part()) {
+            outcome.warnings.push(
+                "negative matcher skipped on truncated response body to avoid false positives"
+                    .into(),
+            );
+            all_true = false;
+            if ops.matchers_condition == Condition::And {
+                break;
+            }
+            continue;
+        }
         let single = evaluate_one(m, parts, ctx, &mut outcome.warnings);
         let matched = if single.errored {
             false
@@ -634,6 +650,20 @@ pub fn evaluate_matchers(
         outcome.spans.clear();
     }
     outcome
+}
+
+fn matcher_depends_on_body(m: &Matcher, default_part: &str) -> bool {
+    match m.kind {
+        MatcherKind::Status => false,
+        MatcherKind::Dsl => true,
+        _ => {
+            let part = m.part.as_deref().unwrap_or(default_part);
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "" | "body" | "all" | "raw" | "response" | "data"
+            )
+        }
+    }
 }
 
 /// The result of running a block's extractors and matchers on one response.

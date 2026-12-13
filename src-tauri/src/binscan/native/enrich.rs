@@ -119,7 +119,17 @@ pub fn cpe_match_string(vendor: &str, product: &str, version: &str) -> Option<St
     let product = component(product)?;
     // NVD files a pre-release under the release it leads to (`253~rc1`).
     let version = component(version.split('~').next().unwrap_or(version))?;
-    Some(format!("cpe:2.3:a:{vendor}:{product}:{version}"))
+    // Operating systems and firmware OSes live under CPE part `o`, while
+    // libraries and applications live under `a`.
+    let part = if matches!(
+        (vendor.as_str(), product.as_str()),
+        ("openwrt", "openwrt") | ("linux", "linux_kernel") | ("alpine", "alpine_linux")
+    ) {
+        'o'
+    } else {
+        'a'
+    };
+    Some(format!("cpe:2.3:{part}:{vendor}:{product}:{version}"))
 }
 
 /// Pull the fields the UI renders out of an NVD `cves/2.0` response.
@@ -806,18 +816,19 @@ pub async fn enrich(
             {
                 Ok(json) => {
                     let parsed = parse_nvd(&json);
+                    let page_len = parsed.len();
                     pages += 1;
                     let records = json
                         .get("totalResults")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    unread = records.saturating_sub((start + parsed.len()) as u64) as usize;
-                    match next_nvd_start(records as usize, start, parsed.len(), pages) {
-                        Some(next) => start = next,
-                        None => break,
-                    }
+                    unread = records.saturating_sub((start + page_len) as u64) as usize;
                     if !parsed.is_empty() {
                         found.entry(query.key.clone()).or_default().extend(parsed);
+                    }
+                    match next_nvd_start(records as usize, start, page_len, pages) {
+                        Some(next) => start = next,
+                        None => break,
                     }
                 }
                 Err(error) => {
@@ -1255,6 +1266,7 @@ mod tests {
             duration_ms: 0,
             scanners: vec!["oxaudit".into()],
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         }
     }
 
@@ -1263,6 +1275,8 @@ mod tests {
             vendor: String::new(),
             product: product.into(),
             version: version.into(),
+            ecosystem: None,
+            purl: None,
             paths: vec!["/fw/lib/x.so".into()],
             vulnerabilities: Vec::new(),
             detected_by: vec!["oxaudit".into()],

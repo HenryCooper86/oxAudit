@@ -122,6 +122,10 @@ pub fn requires_external_origin(sink_cwe: Option<&str>) -> bool {
 struct Sanitizer {
     /// Matched against the called name, or the final member of a call chain.
     name: &'static str,
+    /// Optional receiver allowlist when the bare method name is ambiguous.
+    /// `None` accepts any receiver (or bare call); `Some(list)` accepts a bare
+    /// call or a receiver whose root/final name appears in `list`.
+    receivers: Option<&'static [&'static str]>,
     /// Weakness classes this genuinely neutralizes.
     neutralizes: &'static [&'static str],
 }
@@ -135,86 +139,117 @@ const SANITIZERS: &[Sanitizer] = &[
     // Numeric coercion cannot return anything that carries code or a command.
     Sanitizer {
         name: "parseInt",
+        receivers: None,
         neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
     },
     Sanitizer {
         name: "parseFloat",
+        receivers: None,
         neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
     },
     Sanitizer {
         name: "Number",
+        receivers: None,
         neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
     },
     // Python's int()/float() raise rather than returning a hostile value.
     Sanitizer {
         name: "int",
+        receivers: None,
         neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
     },
     Sanitizer {
         name: "float",
+        receivers: None,
         neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
     },
     // Accepts literals only; cannot evaluate code.
     Sanitizer {
         name: "literal_eval",
+        receivers: Some(&["ast"]),
         neutralizes: &["CWE-95", "CWE-94"],
     },
     // Shell quoting: neutralizes metacharacters, nothing else.
     Sanitizer {
         name: "quote",
+        receivers: Some(&["shlex", "pipes", "shellescape"]),
         neutralizes: &["CWE-78"],
     },
     Sanitizer {
         name: "escapeshellarg",
+        receivers: None,
         neutralizes: &["CWE-78"],
     },
     // Markup escaping: neutralizes XSS, and explicitly not code or commands.
     Sanitizer {
         name: "escapeHtml",
+        receivers: None,
         neutralizes: &["CWE-79"],
     },
     Sanitizer {
         name: "sanitize",
+        receivers: Some(&[
+            "DOMPurify",
+            "dompurify",
+            "bleach",
+            "Sanitizer",
+            "HtmlSanitizer",
+            "PolicyFactory",
+            "nh3",
+        ]),
         neutralizes: &["CWE-79"],
     },
     // The encoders a Java web application actually reaches for. Each escapes
     // markup and nothing else, so none of them excuses a command or a query.
     Sanitizer {
         name: "encodeForHTML",
+        receivers: None,
         neutralizes: &["CWE-79"],
     },
     Sanitizer {
         name: "encodeForHTMLAttribute",
+        receivers: None,
         neutralizes: &["CWE-79"],
     },
     Sanitizer {
         name: "escapeHtml4",
+        receivers: None,
         neutralizes: &["CWE-79"],
     },
     Sanitizer {
         name: "htmlEscape",
+        receivers: None,
         neutralizes: &["CWE-79"],
     },
     // LDAP and XPath each have one encoder that covers their own syntax.
     Sanitizer {
         name: "encodeForLDAP",
+        receivers: None,
         neutralizes: &["CWE-90"],
     },
     Sanitizer {
         name: "encodeForDN",
+        receivers: None,
         neutralizes: &["CWE-90"],
     },
     Sanitizer {
         name: "encodeForXPath",
+        receivers: None,
         neutralizes: &["CWE-643"],
     },
 ];
 
 /// Does this call neutralize `sink_cwe`, or something else?
-fn sanitizes(name: &str, sink_cwe: Option<&str>) -> Taint {
+fn sanitizes(name: &str, receiver: Option<&str>, sink_cwe: Option<&str>) -> Taint {
     let Some(entry) = SANITIZERS.iter().find(|entry| entry.name == name) else {
         return Taint::Unknown;
     };
+    if let (Some(allowed), Some(recv)) = (entry.receivers, receiver) {
+        let leaf = recv.rsplit('.').next().unwrap_or(recv);
+        if !allowed.iter().any(|ok| ok.eq_ignore_ascii_case(leaf)) {
+            return Taint::Unknown;
+        }
+    }
     match sink_cwe {
         Some(cwe) if entry.neutralizes.contains(&cwe) => Taint::Sanitized { by: entry.name },
         // A recognised transform that does not cover this weakness. Worth
@@ -354,8 +389,10 @@ fn is_identifier_kind(kind: &str) -> bool {
         kind,
         "identifier"
             | "shorthand_property_identifier"
-            // PHP calls a bare identifier a `name`; Swift a `simple_identifier`.
+            // PHP calls a bare identifier a `name` and variables `variable_name`;
+            // Swift calls an identifier `simple_identifier`.
             | "name"
+            | "variable_name"
             | "simple_identifier"
     )
 }
@@ -859,9 +896,14 @@ fn classify_with_depth(
             }
         }
         if let Some(name) = called_name(node, source) {
+            let receiver = node
+                .child_by_field_name("function")
+                .and_then(|callee| callee.child_by_field_name("object"))
+                .or_else(|| node.child_by_field_name("object"))
+                .map(|obj| text(obj, source));
             // Checked before the source list: a value read from input and then
             // coerced to a number is no longer dangerous for this sink.
-            match sanitizes(name, sink_cwe) {
+            match sanitizes(name, receiver, sink_cwe) {
                 Taint::Unknown => {}
                 assessed => return assessed,
             }
@@ -1344,14 +1386,20 @@ pub fn enclosing_function<'tree>(root: Node<'tree>, offset: usize) -> Option<Nod
                 | "arrow_function"
                 | "method_definition"
                 | "function"
+                // Ruby
+                | "method"
+                | "singleton_method"
                 // Rust
                 | "function_item"
-                // Java
+                | "closure_expression"
+                // Java / Go / C#
                 | "method_declaration"
                 | "constructor_declaration"
                 // Go
                 | "func_literal"
                 | "method_declaration_go"
+                // Kotlin / Swift
+                | "lambda_literal"
         ) {
             return Some(node);
         }
@@ -1529,12 +1577,32 @@ fn bound_value<'tree>(node: Node<'tree>, source: &str, name: &str) -> Option<Nod
             .child_by_field_name("name")
             .filter(|target| text(*target, source) == name)
             .and(node.child_by_field_name("value")),
-        // Rust
+        // C / C++ (`int x = expr;`)
+        "init_declarator" => node
+            .child_by_field_name("declarator")
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Go `var x = expr` / `const x = expr`
+        "var_spec" | "const_spec" => node
+            .child_by_field_name("name")
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Rust `let`, `const`, `static`
         "let_declaration" => node
             .child_by_field_name("pattern")
             .filter(|target| text(*target, source) == name)
             .and(node.child_by_field_name("value")),
-        // Python, Go (`=` and `:=`)
+        "const_item" | "static_item" => node
+            .child_by_field_name("name")
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Kotlin / Swift `val x = expr` / `let x = expr`
+        "property_declaration" => node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("pattern"))
+            .filter(|target| text(*target, source) == name)
+            .and(node.child_by_field_name("value")),
+        // Python, Go (`=` and `:=`), PHP (`$x = expr`)
         "assignment" | "assignment_expression" | "short_var_declaration" => node
             .child_by_field_name("left")
             .filter(|target| text(*target, source) == name)
@@ -1591,29 +1659,73 @@ fn resolve_binding(
             depth,
             scope,
         } = *query;
+        let mut bindings: Vec<(usize, Node<'_>, Node<'_>)> = Vec::new();
         walk(region, &mut |node| {
             if let Some(value) = bound_value(node, source, name) {
                 // A definition after the use cannot be the one that reaches it.
                 if value.start_byte() <= before {
-                    let taint = classify_with_depth(
-                        value,
-                        source,
-                        Some(function),
-                        sink_cwe,
-                        depth + 1,
-                        scope,
-                    );
-                    // Any tainted reaching definition wins: over-approximating
-                    // toward reporting is the safe direction.
-                    *result = Some(match *result {
-                        // A tainted reaching definition already wins; keep it.
-                        Some(existing @ Taint::Tainted { .. }) => existing,
-                        Some(previous) => combine(previous, taint),
-                        None => taint,
-                    });
+                    bindings.push((value.start_byte(), node, value));
                 }
             }
         });
+        // `walk` uses a LIFO stack (visiting siblings in reverse order), so
+        // sort definitions into source order before applying overwrites.
+        bindings.sort_by_key(|(start, _, _)| *start);
+        for (_, node, value) in bindings {
+            let taint =
+                classify_with_depth(value, source, Some(function), sink_cwe, depth + 1, scope);
+            // An unconditional top-level reassignment inside the function body
+            // (outside any branch, loop, or try block) replaces the earlier
+            // binding of `name`, eliminating false positives when a tainted
+            // variable is overwritten with a constant or sanitized value before
+            // reaching a sink.
+            let unconditional = is_unconditional_in_function(node, function);
+            if unconditional {
+                *result = Some(taint);
+            } else {
+                // Any tainted reaching definition wins across branches:
+                // over-approximating toward reporting is safe.
+                *result = Some(match *result {
+                    Some(existing @ Taint::Tainted { .. }) => existing,
+                    Some(previous) => combine(previous, taint),
+                    None => taint,
+                });
+            }
+        }
+    }
+
+    fn is_unconditional_in_function(mut node: Node<'_>, function: Node<'_>) -> bool {
+        while let Some(parent) = node.parent() {
+            if parent.id() == function.id() {
+                return true;
+            }
+            if matches!(
+                parent.kind(),
+                "if_statement"
+                    | "elif_clause"
+                    | "else_clause"
+                    | "conditional_expression"
+                    | "ternary_expression"
+                    | "for_statement"
+                    | "for_in_statement"
+                    | "for_each_statement"
+                    | "enhanced_for_statement"
+                    | "while_statement"
+                    | "do_statement"
+                    | "switch_statement"
+                    | "match_statement"
+                    | "match_expression"
+                    | "try_statement"
+                    | "except_clause"
+                    | "catch_clause"
+                    | "finally_clause"
+                    | "with_statement"
+            ) {
+                return false;
+            }
+            node = parent;
+        }
+        false
     }
 
     let query = Query {

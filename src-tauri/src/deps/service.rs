@@ -86,16 +86,21 @@ impl DependencyProviders for NetworkProviders<'_> {
             let (poc, notes) = crate::exploit::fetch_poc_set(self.http, cache_path).await;
             warnings.extend(notes);
             for vulnerability in vulnerabilities {
-                if let Some(cve) = crate::exploit::cve_among(
+                let cves = crate::exploit::cves_among(
                     std::iter::once(vulnerability.id.as_str())
                         .chain(vulnerability.aliases.iter().map(String::as_str)),
-                ) {
+                );
+                for cve in cves {
                     let signal = crate::exploit::combine(&kev, &epss, &cve);
-                    vulnerability.known_exploited = signal.known_exploited;
-                    vulnerability.ransomware = signal.ransomware;
-                    vulnerability.epss = signal.epss;
-                    vulnerability.epss_percentile = signal.epss_percentile;
-                    vulnerability.public_exploit = poc.has(&cve);
+                    vulnerability.known_exploited |= signal.known_exploited;
+                    vulnerability.ransomware |= signal.ransomware;
+                    if let Some(score) = signal.epss {
+                        if vulnerability.epss.is_none_or(|cur| score > cur) {
+                            vulnerability.epss = Some(score);
+                            vulnerability.epss_percentile = signal.epss_percentile;
+                        }
+                    }
+                    vulnerability.public_exploit |= poc.has(&cve);
                 }
             }
             let poc_cache_updated_at_ms =
@@ -740,6 +745,7 @@ pub async fn scan(request: ScanRequest<'_>) -> Result<DependencyScanResult, Stri
             }
         }
         }
+        dedupe_vulnerabilities_by_alias(&mut vulnerabilities);
         // Direct usage is local evidence: attach it whether or not the
         // network sources answered. Advisories that name affected functions
         // (RustSec) additionally learn which of them this project
@@ -757,8 +763,8 @@ pub async fn scan(request: ScanRequest<'_>) -> Result<DependencyScanResult, Stri
     // the binary scanner does. A dependency vuln's CVE is in its id or aliases.
         let cve_ids: Vec<String> = vulnerabilities
         .iter()
-        .filter_map(|v| {
-            crate::exploit::cve_among(
+        .flat_map(|v| {
+            crate::exploit::cves_among(
                 std::iter::once(v.id.as_str()).chain(v.aliases.iter().map(String::as_str)),
             )
         })
@@ -903,6 +909,100 @@ pub async fn scan(request: ScanRequest<'_>) -> Result<DependencyScanResult, Stri
             Err(error)
         }
     }
+}
+
+/// Deduplicate overlapping OSV advisories (e.g. `GHSA-*` + `PYSEC-*` /
+/// `RUSTSEC-*` / `GO-*` aliasing the same `CVE-*`) for the same package
+/// installation occurrence so findings and SCA counts are not inflated.
+pub(crate) fn dedupe_vulnerabilities_by_alias(vulnerabilities: &mut Vec<Vulnerability>) {
+    let mut out: Vec<Vulnerability> = Vec::with_capacity(vulnerabilities.len());
+    for vuln in vulnerabilities.drain(..) {
+        let norm_pkg =
+            crate::advisories::versioning::normalize_package(&vuln.ecosystem, &vuln.package_name);
+        let vuln_ids: std::collections::BTreeSet<String> = std::iter::once(vuln.id.as_str())
+            .chain(vuln.aliases.iter().map(String::as_str))
+            .map(|id| id.trim().to_ascii_uppercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        let existing_idx = out.iter().position(|existing| {
+            existing.lockfile == vuln.lockfile
+                && existing.occurrence.install_path == vuln.occurrence.install_path
+                && existing.ecosystem == vuln.ecosystem
+                && existing.installed_version == vuln.installed_version
+                && crate::advisories::versioning::normalize_package(
+                    &existing.ecosystem,
+                    &existing.package_name,
+                ) == norm_pkg
+                && std::iter::once(existing.id.as_str())
+                    .chain(existing.aliases.iter().map(String::as_str))
+                    .any(|id| vuln_ids.contains(&id.trim().to_ascii_uppercase()))
+        });
+
+        match existing_idx {
+            None => out.push(vuln),
+            Some(idx) => {
+                let target = &mut out[idx];
+                // Preserve every distinct alias (including the merged record's primary id).
+                let mut known: std::collections::BTreeSet<String> =
+                    std::iter::once(target.id.to_ascii_uppercase())
+                        .chain(target.aliases.iter().map(|a| a.to_ascii_uppercase()))
+                        .collect();
+                for candidate in std::iter::once(&vuln.id).chain(vuln.aliases.iter()) {
+                    let upper = candidate.trim().to_ascii_uppercase();
+                    if !upper.is_empty() && known.insert(upper) {
+                        target.aliases.push(candidate.trim().to_string());
+                    }
+                }
+                // Keep the stronger CVSS/severity rating when merging two feeds.
+                let prefer_incoming_score = match (target.cvss_score, vuln.cvss_score) {
+                    (None, Some(_)) => true,
+                    (Some(cur), Some(inc)) => inc > cur,
+                    _ => false,
+                };
+                if prefer_incoming_score {
+                    target.cvss_score = vuln.cvss_score;
+                    if vuln.severity.is_some() {
+                        target.severity = vuln.severity;
+                    }
+                } else if target.severity.is_none() {
+                    target.severity = vuln.severity;
+                }
+                if target.summary.is_empty() && !vuln.summary.is_empty() {
+                    target.summary = vuln.summary;
+                }
+                if target.details.is_empty() && !vuln.details.is_empty() {
+                    target.details = vuln.details;
+                }
+                for fix in vuln.fixed_versions {
+                    if !target.fixed_versions.contains(&fix) {
+                        target.fixed_versions.push(fix);
+                    }
+                }
+                target.fixed_versions.sort();
+                for func in vuln.affected_functions {
+                    if !target.affected_functions.contains(&func) {
+                        target.affected_functions.push(func);
+                    }
+                }
+                for r in vuln.references {
+                    if !target.references.contains(&r) {
+                        target.references.push(r);
+                    }
+                }
+                if target.affected_range.is_none() {
+                    target.affected_range = vuln.affected_range;
+                }
+                if let Some(incoming_ev) = vuln.affected_evidence {
+                    match &mut target.affected_evidence {
+                        Some(existing_ev) => existing_ev.records.extend(incoming_ev.records),
+                        None => target.affected_evidence = Some(incoming_ev),
+                    }
+                }
+            }
+        }
+    }
+    *vulnerabilities = out;
 }
 
 #[cfg(test)]

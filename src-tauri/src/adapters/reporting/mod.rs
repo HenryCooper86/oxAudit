@@ -562,13 +562,48 @@ fn generate_ticket_csv(data: &ReportData, format: ReportFormat) -> Result<Genera
     })
 }
 
-// Older canonical inventories used `pkg/` as the package URL prefix.
-// Export that known representation using the standard URI scheme without
-// rewriting retained evidence or inventing identities from component names.
+// Older canonical inventories used `pkg/` as the package URL prefix and OSV
+// ecosystem names (`crates.io`, `rubygems`, `packagist`, `go`) rather than
+// official purl types (`cargo`, `gem`, `composer`, `golang`). Normalize both
+// forms to spec-compliant Package URLs on CycloneDX/SPDX/VEX export.
 fn standard_purl(purl: &str) -> String {
-    purl.strip_prefix("pkg/")
-        .map(|rest| format!("pkg:{rest}"))
-        .unwrap_or_else(|| purl.to_owned())
+    let body = purl
+        .strip_prefix("pkg:")
+        .or_else(|| purl.strip_prefix("pkg/"));
+    let Some(rest) = body else {
+        return purl.to_owned();
+    };
+    let Some((eco, tail)) = rest.split_once('/') else {
+        return format!("pkg:{rest}");
+    };
+    let (purl_type, normalized_tail) = match eco.to_ascii_lowercase().as_str() {
+        "crates.io" | "cargo" => ("cargo", tail.to_owned()),
+        "rubygems" | "gem" => ("gem", tail.to_owned()),
+        "packagist" | "composer" => ("composer", tail.to_owned()),
+        "go" | "golang" => ("golang", tail.to_owned()),
+        "maven" => {
+            if let Some((coords, ver)) = tail.rsplit_once('@') {
+                if let Some((group, artifact)) = coords.split_once(':') {
+                    ("maven", format!("{group}/{artifact}@{ver}"))
+                } else {
+                    ("maven", tail.to_owned())
+                }
+            } else if let Some((group, artifact)) = tail.split_once(':') {
+                ("maven", format!("{group}/{artifact}"))
+            } else {
+                ("maven", tail.to_owned())
+            }
+        }
+        "npm" => {
+            if let Some(after_at) = tail.strip_prefix('@') {
+                ("npm", format!("%40{after_at}"))
+            } else {
+                ("npm", tail.to_owned())
+            }
+        }
+        _ => (eco, tail.to_owned()),
+    };
+    format!("pkg:{purl_type}/{normalized_tail}")
 }
 
 /// What a SARIF artifact URI path encodes (RFC 3986): everything but

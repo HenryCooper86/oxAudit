@@ -127,21 +127,32 @@ impl TlsFacts {
     }
 }
 
-/// Reads once (whatever arrives first), up to `max` bytes, before `deadline`.
-/// A timeout is an empty read, not an error.
+/// Reads one logical banner/response (up to `max` bytes, before `deadline`),
+/// draining any immediately trailing packets arriving within a short 50 ms
+/// coalescing window so multi-packet banners are not truncated on the first
+/// syscall. A timeout with no bytes is an empty read, not an error.
 async fn read_once(io: &mut Box<dyn Io>, max: usize, deadline: Instant) -> Result<Vec<u8>, String> {
     if max == 0 {
         return Ok(Vec::new());
     }
+    let mut out = Vec::new();
     let mut buf = vec![0u8; max.min(64 * 1024)];
     match timeout_at(deadline, io.read(&mut buf)).await {
-        Ok(Ok(n)) => {
-            buf.truncate(n);
-            Ok(buf)
-        }
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Ok(Vec::new()),
+        Ok(Ok(0)) | Err(_) => return Ok(Vec::new()),
+        Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+        Ok(Err(e)) => return Err(e.to_string()),
     }
+    // Drain any immediately-queued continuation packets without blocking past
+    // 50 ms idle or the overall deadline.
+    while out.len() < max {
+        let want = (max - out.len()).min(buf.len());
+        let drain_until = (Instant::now() + std::time::Duration::from_millis(50)).min(deadline);
+        match timeout_at(drain_until, io.read(&mut buf[..want])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    Ok(out)
 }
 
 /// Reads until the peer closes, `max` bytes, or `deadline`.

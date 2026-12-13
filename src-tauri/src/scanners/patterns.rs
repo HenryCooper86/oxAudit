@@ -52,11 +52,14 @@ pub static SOURCE_RULES: Lazy<Vec<SourceRule>> = Lazy::new(|| {
         srule!("py-pickle", "pickle.load(s) — unsafe deserialization", &["python"], "high", "CWE-502", r"(?:pickle|cPickle)\s*\.\s*loads?\s*\(", "pickle deserialization can execute arbitrary code embedded in the payload (pickle is not a safe format).", "Never unpickle untrusted data. Use JSON/msgpack for untrusted input, or verify authenticity with a signature first."),
         srule!("py-yaml-load", "yaml.load() — unsafe deserialization", &["python"], "high", "CWE-502", r"yaml\s*\.\s*load\s*\(", "yaml.load() without an explicit safe Loader can construct arbitrary Python objects and execute code.", "Use yaml.safe_load() (or CSafeLoader) — never yaml.load() on untrusted YAML."),
         srule!("py-subprocess-shell", "subprocess with shell=True", &["python"], "high", "CWE-78", r"(?:subprocess\s*\.\s*)?(?:run|call|Popen|check_output|check_call)\s*\([\s\S]{0,200}?shell\s*=\s*True", "shell=True routes commands through /bin/sh, enabling shell metacharacter injection when arguments contain user input.", "Use shell=False with an argument list; build commands as argv arrays, never strings."),
-        srule!("py-os-system", "os.system()", &["python"], "high", "CWE-78", r"os\s*\.\s*system\s*\(", "os.system() runs a string through the shell — a command-injection sink.", "Replace with subprocess.run([...], shell=False) and validate inputs."),
+        srule!("py-os-system", "os.system() / os.popen()", &["python"], "high", "CWE-78", r"os\s*\.\s*(?:system|popen)\s*\(", "os.system()/os.popen() runs a string through the shell — a command-injection sink.", "Replace with subprocess.run([...], shell=False) and validate inputs."),
         srule!("py-sql-fstring", "SQL with f-string", &["python"], "high", "CWE-89", r#"(?:execute|executemany|executescript)\s*\(\s*f['"]"#, "F-string SQL queries embed values directly into the statement — SQL injection.", "Use parameterized queries (? placeholders / %s with driver params)."),
-        srule!("py-sql-concat", "SQL with string concatenation", &["python"], "high", "CWE-89", r"(?:execute|executemany)\s*\(\s*[^)]*\+", "SQL statements assembled with + concatenation are a SQL-injection sink.", "Use parameterized queries with bound parameters."),
+        srule!("py-sql-concat", "SQL with string concatenation or formatting", &["python"], "high", "CWE-89", r#"(?:execute|executemany)\s*\(\s*(?:[^)]*\+|['"][^'"]*['"]\s*(?:%|\.\s*format\s*\())"#, "SQL statements assembled with +, %, or .format() are SQL-injection sinks.", "Use parameterized queries with bound parameters."),
         srule!("py-verify-false", "TLS verification disabled", &["python"], "medium", "CWE-295", r"(?:requests|httpx)\s*\.\s*(?:get|post|put|delete|patch|head|request)\s*\([^)]*verify\s*=\s*False", "Disabling TLS certificate verification (verify=False) exposes traffic to man-in-the-middle attacks.", "Keep verification enabled; if a self-signed cert must be used, pin the CA bundle explicitly."),
-        srule!("py-weak-hash", "Weak hash (MD5/SHA-1)", &["python"], "medium", "CWE-327", r"(?:hashlib\s*\.\s*(?:md5|sha1)|(?:md5|sha1)\s*\()", "MD5 and SHA-1 are cryptographically broken for security purposes.", "Use hashlib.sha256/sha512, or a password hasher like argon2/bcrypt for credentials."),
+        srule!("py-weak-hash", "Weak hash (MD5/SHA-1)", &["python"], "medium", "CWE-327", r#"(?:hashlib\s*\.\s*(?:md5|sha1)\s*\(|hashlib\s*\.\s*new\s*\(\s*['"](?:md[245]|sha-?1)['"]|(?:md5|sha1)\s*\()"#, "MD5 and SHA-1 are cryptographically broken for security purposes.", "Use hashlib.sha256/sha512, or a password hasher like argon2/bcrypt for credentials."),
+        srule!("py-insecure-cookie", "Cookie without Secure or HttpOnly flag", &["python"], "medium", "CWE-614", r"\bset_cookie\s*\([^)]*(?:secure\s*=\s*False|httponly\s*=\s*False)", "Cookies set with secure=False or httponly=False can be intercepted over HTTP or read from JavaScript.", "Set secure=True, httponly=True, and an explicit samesite policy on session cookies."),
+        srule!("py-ldap-injection", "LDAP search query injection", &["python"], "high", "CWE-90", r"(?i)(?:\.\s*(?:search_s|search_ext_s|simple_bind_s)|\b\w*ldap\w*\s*\.\s*search)\s*\(", "Building an LDAP filter or DN from untrusted input allows attackers to bypass authentication or exfiltrate directory entries.", "Escape user input with ldap.filter.escape_filter_chars / ldap.dn.escape_dn_chars before constructing queries."),
+        srule!("py-xpath-injection", "XPath query injection", &["python"], "high", "CWE-643", r"\.\s*xpath\s*\(", "Passing attacker-controlled strings into XPath evaluation lets attackers alter query logic or extract arbitrary XML nodes.", "Use parameterized XPath variables (lxml XPath variables) instead of concatenating untrusted strings."),
 
         // --------------------------------------------------------------- Java
         srule!("java-runtime-exec", "Runtime.exec()", &["java", "kotlin"], "high", "CWE-78", r"(?s)\bRuntime\b\s*(?:\.\s*getRuntime\s*\(\s*\)|\w+\s*=).{0,200}?(\.\s*exec\s*\()", "Runtime.exec() runs a system command; with user input it becomes command injection.", "Avoid external commands; if required use ProcessBuilder with an argument list and validate inputs."),
@@ -561,6 +564,13 @@ const SUPERSEDES: &[(&str, &str)] = &[
     // its own match text, which is the more useful of two identical findings.
     ("java-weak-hash", "java-configured-weak-hash"),
     ("java-weak-cipher", "java-configured-weak-cipher"),
+    // Language-specific weak-hash rules supersede the generic md5/sha1 rule at
+    // the same site so callers do not get duplicate findings.
+    ("py-weak-hash", "gen-weak-crypto"),
+    ("js-weak-hash", "gen-weak-crypto"),
+    ("rs-weak-hash", "gen-weak-crypto"),
+    ("go-weak-hash", "gen-weak-crypto"),
+    ("java-weak-hash", "gen-weak-crypto"),
 ];
 
 /// Remove a broad hit wherever the specific rule already fired at that offset.

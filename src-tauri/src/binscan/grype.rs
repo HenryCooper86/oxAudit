@@ -104,6 +104,8 @@ struct Vulnerability {
 struct Epss {
     #[serde(default)]
     epss: Option<f64>,
+    #[serde(default)]
+    percentile: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +196,8 @@ pub fn parse_report(raw: &str, target: &str, duration_ms: u64) -> Result<BinaryS
             vendor: String::new(),
             product: entry.artifact.name.clone(),
             version,
+            ecosystem: (!entry.artifact.kind.is_empty()).then(|| entry.artifact.kind.clone()),
+            purl: None,
             paths: Vec::new(),
             vulnerabilities: Vec::new(),
             detected_by: vec![GRYPE.to_string()],
@@ -243,7 +247,7 @@ pub fn parse_report(raw: &str, target: &str, duration_ms: u64) -> Result<BinaryS
                 .as_ref()
                 .and_then(|f| f.state.clone()),
             epss_probability: entry.vulnerability.epss.first().and_then(|e| e.epss),
-            epss_percentile: None,
+            epss_percentile: entry.vulnerability.epss.first().and_then(|e| e.percentile),
             known_exploited: false,
             ransomware: false,
             public_exploit: false,
@@ -270,6 +274,7 @@ pub fn parse_report(raw: &str, target: &str, duration_ms: u64) -> Result<BinaryS
         duration_ms,
         scanners: vec![GRYPE.to_string()],
         semantic_analysis: None,
+        apk_issues: Vec::new(),
     })
 }
 
@@ -360,6 +365,8 @@ mod tests {
                 vendor: "mariadb".into(),
                 product: "mariadb".into(),
                 version: "11.8.6".into(),
+                ecosystem: None,
+                purl: None,
                 paths: vec!["/usr/lib/mariadb".into()],
                 vulnerabilities: Vec::new(),
                 detected_by: vec!["oxaudit".into()],
@@ -369,6 +376,7 @@ mod tests {
             duration_ms: 1,
             scanners: vec!["oxaudit".into()],
             semantic_analysis: None,
+            apk_issues: Vec::new(),
         };
         let merged = crate::binscan::report::merge_results(vec![native, grype]);
         assert_eq!(merged.components.len(), 1, "{:?}", merged.components);

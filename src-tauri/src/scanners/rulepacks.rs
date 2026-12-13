@@ -105,6 +105,32 @@ impl AppliedRulePacks {
         scan_secrets: bool,
         scan_vulnerabilities: bool,
     ) -> Vec<Finding> {
+        self.scan_with_context(
+            content,
+            relative_path,
+            detected_language,
+            spans,
+            spans,
+            &|_| false,
+            scan_secrets,
+            scan_vulnerabilities,
+        )
+    }
+
+    /// Run every applicable rule over one file's content using distinct secret
+    /// and code syntax span filters and AST test-region classification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_with_context(
+        &self,
+        content: &str,
+        relative_path: &str,
+        detected_language: &str,
+        secret_spans: &dyn Fn(usize) -> bool,
+        code_spans: &dyn Fn(usize) -> bool,
+        in_test_region: &dyn Fn(usize) -> bool,
+        scan_secrets: bool,
+        scan_vulnerabilities: bool,
+    ) -> Vec<Finding> {
         let mut findings = Vec::new();
         if self.packs.is_empty() {
             return findings;
@@ -125,10 +151,20 @@ impl AppliedRulePacks {
                     continue;
                 }
                 for hit in pack.scan_rule(rule_index, content) {
-                    if rule.engine == RuleEngine::SecretRegex && !spans(hit.start) {
-                        continue;
+                    match rule.engine {
+                        RuleEngine::SecretRegex => {
+                            if !secret_spans(hit.start) {
+                                continue;
+                            }
+                        }
+                        RuleEngine::SourceRegex => {
+                            if !code_spans(hit.start) {
+                                continue;
+                            }
+                        }
+                        _ => continue,
                     }
-                    let Some(finding) = pack_finding(
+                    let Some(mut finding) = pack_finding(
                         pack,
                         rule,
                         &hit,
@@ -139,6 +175,7 @@ impl AppliedRulePacks {
                     ) else {
                         continue;
                     };
+                    finding.in_test_region = in_test_region(hit.start);
                     findings.push(finding);
                 }
             }

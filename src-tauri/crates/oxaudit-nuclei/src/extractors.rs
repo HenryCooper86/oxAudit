@@ -52,8 +52,24 @@ pub(crate) fn build_extractors(y: &Yaml, reasons: &mut Reasons) -> Vec<Extractor
                 ExtractorKind::Dsl { exprs }
             }
             "json" => {
-                reasons.add("uses a json (jq) extractor");
-                continue;
+                let paths = e.raw_list("json");
+                let mut supported_paths = Vec::new();
+                for path in paths {
+                    if is_simple_json_path(&path) {
+                        supported_paths.push(path);
+                    } else {
+                        reasons.add(format!(
+                            "uses a json (jq) extractor expression not supported natively: {}",
+                            clip(&path)
+                        ));
+                    }
+                }
+                if supported_paths.is_empty() {
+                    continue;
+                }
+                ExtractorKind::Json {
+                    paths: supported_paths,
+                }
             }
             "xpath" => {
                 reasons.add("uses an xpath extractor");
@@ -176,6 +192,27 @@ pub fn run_extractors(
                     }
                 }
             }
+            ExtractorKind::Json { paths } => {
+                let Some(bytes) = parts.part_bytes(ex.part.as_deref()) else {
+                    out.warnings.push(format!(
+                        "extractor part `{}` is not available",
+                        ex.part.as_deref().unwrap_or(parts.default_part())
+                    ));
+                    continue;
+                };
+                if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    for path in paths {
+                        for val in eval_simple_json_path(&doc, path) {
+                            if !val.is_empty() && !values.contains(&val) {
+                                values.push(val);
+                            }
+                            if values.len() >= MAX_VALUES_PER_EXTRACTOR {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         let name = ex.name.clone().unwrap_or_default();
         if ex.internal {
@@ -190,4 +227,124 @@ pub fn run_extractors(
         }
     }
     out
+}
+
+/// Returns true when a jq-style JSON extractor path uses simple dot/bracket
+/// navigation (`.foo.bar`, `.items[0].id`, `.users[].name`, `.["a-b"]`),
+/// without pipes, filters, or jq functions.
+fn is_simple_json_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if !trimmed.starts_with('.') || trimmed.len() > 512 {
+        return false;
+    }
+    if trimmed.contains(['|', '(', ')', ';', '=', '?', '+', '*', '/', '<', '>']) {
+        return false;
+    }
+    parse_json_segments(trimmed).is_some()
+}
+
+#[derive(Debug)]
+enum JsonSegment<'a> {
+    Key(&'a str),
+    Index(usize),
+    All,
+}
+
+fn parse_json_segments(path: &str) -> Option<Vec<JsonSegment<'_>>> {
+    let mut rest = path.trim().strip_prefix('.')?;
+    let mut segs = Vec::new();
+    while !rest.is_empty() {
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            rest = after_dot;
+            continue;
+        }
+        if let Some(after_bracket) = rest.strip_prefix('[') {
+            let close = after_bracket.find(']')?;
+            let inside = after_bracket[..close].trim();
+            rest = &after_bracket[close + 1..];
+            if inside.is_empty() {
+                segs.push(JsonSegment::All);
+            } else if let Some(quoted) = inside
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| inside.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            {
+                segs.push(JsonSegment::Key(quoted));
+            } else if let Ok(idx) = inside.parse::<usize>() {
+                segs.push(JsonSegment::Index(idx));
+            } else {
+                return None;
+            }
+        } else {
+            let end = rest.find(['.', '[']).unwrap_or(rest.len());
+            let key = &rest[..end];
+            if key.is_empty() {
+                return None;
+            }
+            segs.push(JsonSegment::Key(key));
+            rest = &rest[end..];
+        }
+    }
+    (!segs.is_empty()).then_some(segs)
+}
+
+fn eval_simple_json_path(doc: &serde_json::Value, path: &str) -> Vec<String> {
+    let Some(segs) = parse_json_segments(path) else {
+        return Vec::new();
+    };
+    let mut current: Vec<&serde_json::Value> = vec![doc];
+    for seg in segs {
+        let mut next = Vec::new();
+        for node in current {
+            match seg {
+                JsonSegment::Key(k) => {
+                    if let Some(v) = node.get(k) {
+                        next.push(v);
+                    }
+                }
+                JsonSegment::Index(i) => {
+                    if let Some(v) = node.get(i) {
+                        next.push(v);
+                    }
+                }
+                JsonSegment::All => match node {
+                    serde_json::Value::Array(arr) => next.extend(arr.iter()),
+                    serde_json::Value::Object(map) => {
+                        let mut keys: Vec<&String> = map.keys().collect();
+                        keys.sort();
+                        for k in keys {
+                            if let Some(v) = map.get(k) {
+                                next.push(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            if next.len() >= MAX_VALUES_PER_EXTRACTOR {
+                break;
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    current
+        .into_iter()
+        .filter_map(|v| match v {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            other => Some(other.to_string()),
+        })
+        .map(|s| {
+            if s.len() > MAX_VALUE_BYTES {
+                s.chars().take(MAX_VALUE_BYTES).collect()
+            } else {
+                s
+            }
+        })
+        .collect()
 }

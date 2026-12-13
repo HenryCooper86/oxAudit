@@ -47,7 +47,16 @@ pub struct DirectUsage {
 pub fn mappable(ecosystem: &str) -> bool {
     matches!(
         ecosystem,
-        "npm" | "PyPI" | "crates.io" | "Go" | "RubyGems" | "Packagist"
+        "npm"
+            | "PyPI"
+            | "crates.io"
+            | "Go"
+            | "RubyGems"
+            | "Packagist"
+            | "Maven"
+            | "NuGet"
+            | "Hex"
+            | "Pub"
     )
 }
 
@@ -56,7 +65,7 @@ pub fn mappable(ecosystem: &str) -> bool {
 /// may import under a different name than it distributes as, so a miss is
 /// unknown, never absent.
 fn negative_sound(ecosystem: &str) -> bool {
-    matches!(ecosystem, "npm" | "Go")
+    matches!(ecosystem, "npm" | "Go" | "Pub")
 }
 
 /// One scanned project's worth of references, keyed `ecosystem \0 canonical-name`.
@@ -111,7 +120,17 @@ impl UsageIndex {
             };
             if !matches!(
                 language,
-                "javascript" | "python" | "rust" | "go" | "ruby" | "php"
+                "javascript"
+                    | "python"
+                    | "rust"
+                    | "go"
+                    | "ruby"
+                    | "php"
+                    | "java"
+                    | "kotlin"
+                    | "csharp"
+                    | "elixir"
+                    | "dart"
             ) {
                 continue;
             }
@@ -133,7 +152,7 @@ impl UsageIndex {
         index.rust_sources = entries
             .iter()
             .filter(|(path, _)| path.ends_with(".rs"))
-            .map(|(_, content)| content.clone())
+            .map(|(_, content)| strip_rust_comments_and_strings(content))
             .collect();
         index
     }
@@ -148,12 +167,13 @@ impl UsageIndex {
             rust_sources: entries
                 .iter()
                 .filter(|(path, _)| path.ends_with(".rs"))
-                .map(|(_, content)| content.clone())
+                .map(|(_, content)| strip_rust_comments_and_strings(content))
                 .collect(),
             ..UsageIndex::default()
         };
         for (path, content) in entries {
-            let extracted = extract(content);
+            let cleaned = strip_comments(path, content);
+            let extracted = extract(&cleaned);
             for (ecosystem, references) in extracted.references {
                 for reference in references {
                     index
@@ -241,14 +261,21 @@ fn key(ecosystem: &str, name: &str) -> String {
 /// only disagree by accident. `None` = not mapped (Maven, NuGet, …).
 fn canonical_name(ecosystem: &str, package_name: &str) -> Option<String> {
     match ecosystem {
-        "npm" => Some(package_name.to_ascii_lowercase()),
-        // Package names and imports disagree about `-` and `_` in these three.
-        "PyPI" | "crates.io" | "RubyGems" => {
+        "npm" | "Pub" => Some(package_name.to_ascii_lowercase()),
+        // Package names and imports disagree about `-` and `_` in these ecosystems.
+        "PyPI" | "crates.io" | "RubyGems" | "Hex" => {
             Some(package_name.to_ascii_lowercase().replace('-', "_"))
         }
         "Go" => Some(package_name.to_string()),
         // Composer names are vendor/package; PHP namespaces use backslashes.
         "Packagist" => Some(package_name.to_ascii_lowercase().replace('/', "\\")),
+        // Maven coordinates `groupId:artifactId` map to Java/Kotlin `import groupId.*`.
+        "Maven" => {
+            let group = package_name.split(':').next().unwrap_or(package_name);
+            (package_name.contains(':') && !group.is_empty()).then(|| group.to_ascii_lowercase())
+        }
+        // NuGet package names map directly onto C#/F# `using Namespace.Prefix;`.
+        "NuGet" => Some(package_name.to_ascii_lowercase()),
         _ => None,
     }
 }
@@ -285,6 +312,142 @@ struct Extracted {
     go_ambiguous: Vec<String>,
 }
 
+/// Strip line and block comments (preserving quoted string literals needed by
+/// import statements like `import "pkg"` or `require("pkg")`) so commented-out
+/// imports do not trigger false-positive direct-usage reachability.
+fn strip_comments(path: &str, source: &str) -> String {
+    let hash_comments = path.ends_with(".py")
+        || path.ends_with(".rb")
+        || path.ends_with(".php")
+        || path.ends_with(".ex")
+        || path.ends_with(".exs");
+    let slash_comments = !path.ends_with(".py") && !path.ends_with(".rb");
+    let single_quote_str = !path.ends_with(".rs");
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'`') || (single_quote_str && b == b'\'') {
+            in_str = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if slash_comments && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if slash_comments && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = source[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Strip comments AND double-quoted string literals from Rust source before
+/// matching RustSec affected function paths so log messages and doc comments
+/// do not falsely mark an advisory function as referenced.
+fn strip_rust_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                out.push(' ');
+            } else {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if b == b'"' {
+                in_str = false;
+                i += 1;
+                out.push(' ');
+            } else {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = source[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn extract(content: &str) -> Extracted {
     let (go_referenced, go_ambiguous) = go_references(content);
     Extracted {
@@ -295,9 +458,92 @@ fn extract(content: &str) -> Extracted {
             ("Go", go_referenced),
             ("RubyGems", rubygems_references(content)),
             ("Packagist", composer_references(content)),
+            ("Maven", maven_references(content)),
+            ("NuGet", nuget_references(content)),
+            ("Hex", hex_references(content)),
+            ("Pub", pub_references(content)),
         ],
         go_ambiguous,
     }
+}
+
+static JAVA_IMPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\s*import\s+(?:static\s+)?([a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)+)")
+        .expect("valid")
+});
+static CS_USING: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[a-zA-Z_]\w*\s*=\s*)?([a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)*)\s*;")
+        .expect("valid")
+});
+static EX_IMPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\s*(?:alias|import|use)\s+([A-Z][A-Za-z0-9_]*)(?:\.[A-Z][A-Za-z0-9_]*)*")
+        .expect("valid")
+});
+static DART_IMPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?m)^\s*(?:import|export)\s+['"]package:([a-zA-Z_]\w*)/"#).expect("valid")
+});
+
+/// Emit every multi-segment Java/Kotlin package prefix so `import org.apache.logging.log4j.Logger;`
+/// matches Maven groupId `org.apache.logging.log4j`.
+fn maven_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in JAVA_IMPORT.captures_iter(content) {
+        let Some(path) = captures.get(1) else {
+            continue;
+        };
+        let segments: Vec<&str> = path.as_str().split('.').collect();
+        for len in 2..=segments.len() {
+            out.push(segments[..len].join(".").to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Emit every namespace prefix from C# `using Foo.Bar.Baz;` directives.
+fn nuget_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in CS_USING.captures_iter(content) {
+        let Some(ns) = captures.get(1) else {
+            continue;
+        };
+        let segments: Vec<&str> = ns.as_str().split('.').collect();
+        for len in 1..=segments.len() {
+            out.push(segments[..len].join(".").to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Map Elixir top-level CamelCase module roots (`Phoenix.LiveView` -> `phoenix`,
+/// `Jason` -> `jason`, `Plug.Conn` -> `plug`) to Hex package names.
+fn hex_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in EX_IMPORT.captures_iter(content) {
+        let Some(root) = captures.get(1) else {
+            continue;
+        };
+        // Convert CamelCase to snake_case to match Hex package naming.
+        let mut snake = String::new();
+        for (idx, ch) in root.as_str().chars().enumerate() {
+            if ch.is_ascii_uppercase() && idx > 0 {
+                snake.push('_');
+            }
+            snake.push(ch.to_ascii_lowercase());
+        }
+        out.push(snake);
+    }
+    out
+}
+
+/// Dart `import 'package:<pkg>/...';` names the exact Pub package.
+fn pub_references(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in DART_IMPORT.captures_iter(content) {
+        if let Some(pkg) = captures.get(1) {
+            out.push(pkg.as_str().to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 static FROM_SPECIFIER: Lazy<Regex> =
@@ -810,6 +1056,25 @@ mod tests {
             "script.js".to_string(),
             "remove_dir_all::remove_dir_all".to_string(),
         )]);
+        assert!(index
+            .referenced_functions(&["remove_dir_all::remove_dir_all".to_string()])
+            .is_empty());
+    }
+
+    #[test]
+    fn commented_imports_and_string_literals_do_not_trigger_reachability() {
+        let index = super::UsageIndex::build(&[
+            (
+                "src/app.js".to_string(),
+                "// import lodash from 'lodash';\n/* require('express') */\nconst x = 1;\n".to_string(),
+            ),
+            (
+                "src/main.rs".to_string(),
+                "// use remove_dir_all::remove_dir_all;\nfn main() { println!(\"remove_dir_all::remove_dir_all\"); }\n".to_string(),
+            ),
+        ]);
+        assert_eq!(index.lookup("npm", "lodash").referenced, Some(false));
+        assert_eq!(index.lookup("npm", "express").referenced, Some(false));
         assert!(index
             .referenced_functions(&["remove_dir_all::remove_dir_all".to_string()])
             .is_empty());

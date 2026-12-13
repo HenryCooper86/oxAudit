@@ -482,22 +482,32 @@ pub(crate) fn parse_vulns(
             })
             .unwrap_or_default();
 
-        // severity: prefer CVSS score, fall back to affected[].database_specific.severity
-        let (severity, cvss_score) = extract_cvss(&v);
-
         // Keep matching package entries intact: ranges and explicit versions are a union.
         // Display strings are descriptive only; consumers must use structured evidence.
+        let normalized_pkg =
+            crate::advisories::versioning::normalize_package(ecosystem, package_name);
         let records = v
             .get("affected")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter(|aff| {
-                aff.pointer("/package/ecosystem").and_then(Value::as_str) == Some(ecosystem)
-                    && aff.pointer("/package/name").and_then(Value::as_str) == Some(package_name)
+                let entry_eco = aff
+                    .pointer("/package/ecosystem")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let entry_name = aff
+                    .pointer("/package/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                crate::advisories::versioning::ecosystem_within(ecosystem, entry_eco)
+                    && crate::advisories::versioning::normalize_package(ecosystem, entry_name)
+                        == normalized_pkg
             })
             .cloned()
             .collect::<Vec<_>>();
+        // severity: prefer CVSS score, fall back to top-level or matching affected[].database_specific.severity
+        let (severity, cvss_score) = extract_cvss(&v, &records);
         let affected_evidence = if records.is_empty() {
             None
         } else {
@@ -597,31 +607,70 @@ pub(crate) fn parse_vulns(
     out
 }
 
-fn extract_cvss(v: &Value) -> (Option<String>, Option<f32>) {
-    // OSV severity array: [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/..." }]
+fn extract_cvss(v: &Value, matching_records: &[Value]) -> (Option<String>, Option<f32>) {
+    // OSV severity array: prefer CVSS v4 > v3 > v2 over arbitrary array order.
     if let Some(sev) = v.get("severity").and_then(|s| s.as_array()) {
+        let mut best: Option<(u8, f32)> = None;
         for s in sev {
+            let kind = s.get("type").and_then(|x| x.as_str()).unwrap_or("");
             let score_str = s.get("score").and_then(|x| x.as_str()).unwrap_or("");
             let score = score_str
                 .parse::<f32>()
                 .ok()
                 .or_else(|| cvss_vector_to_score(score_str));
             if let Some(score) = score {
-                return (Some(score_to_severity(score)), Some(score));
-            }
-        }
-    }
-    // Fallback: affected[].database_specific.severity ("HIGH", ...)
-    if let Some(affected) = v.get("affected").and_then(|a| a.as_array()) {
-        for aff in affected {
-            if let Some(db) = aff.get("database_specific") {
-                if let Some(sev) = db.get("severity").and_then(|x| x.as_str()) {
-                    return (Some(sev.to_ascii_lowercase()), None);
+                let rank = if kind.eq_ignore_ascii_case("CVSS_V4")
+                    || score_str.starts_with("CVSS:4")
+                {
+                    3
+                } else if kind.eq_ignore_ascii_case("CVSS_V3") || score_str.starts_with("CVSS:3") {
+                    2
+                } else {
+                    1
+                };
+                if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                    best = Some((rank, score));
                 }
             }
         }
+        if let Some((_, score)) = best {
+            return (Some(score_to_severity(score)), Some(score));
+        }
+    }
+    // Fallback 1: top-level database_specific.severity (e.g. GHSA "HIGH"/"MODERATE")
+    if let Some(sev) = v
+        .pointer("/database_specific/severity")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return (Some(normalize_osv_severity(sev)), None);
+    }
+    // Fallback 2: matching affected[].database_specific.severity
+    let fallback_slice: &[Value] = if !matching_records.is_empty() {
+        matching_records
+    } else {
+        v.get("affected")
+            .and_then(|a| a.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+    for aff in fallback_slice {
+        if let Some(sev) = aff
+            .pointer("/database_specific/severity")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return (Some(normalize_osv_severity(sev)), None);
+        }
     }
     (None, None)
+}
+
+fn normalize_osv_severity(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "moderate" => "medium".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Compute the CVSS base score from a vector string (v3.x or v2.0).
@@ -695,6 +744,9 @@ fn cvss31_base(v: &str) -> Option<f32> {
     };
 
     let iss = 1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a);
+    if iss <= 0.0 {
+        return Some(0.0);
+    }
     let exploitability = 8.22 * av * ac * pr * ui;
     let base = if scope_changed {
         let impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15);

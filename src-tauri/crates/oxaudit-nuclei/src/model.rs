@@ -137,6 +137,9 @@ pub enum ExtractorKind {
     Dsl {
         exprs: Vec<DslSource>,
     },
+    Json {
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -207,7 +210,7 @@ pub struct HttpBlock {
     pub ops: Operators,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DnsType {
     A,
     Aaaa,
