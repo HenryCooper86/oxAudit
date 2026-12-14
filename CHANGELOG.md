@@ -23,6 +23,12 @@ lists what each release ships.
 
 ### Added
 
+- Four compliance profiles: OWASP Top 10:2025, the EU Cyber Resilience Act,
+  PCI DSS 4.0.1 (software and vulnerability requirements) and the NIST Secure
+  Software Development Framework 1.1. OWASP Top 10:2021 stays available.
+- Assessments say how many open findings no control of the framework covers. The
+  Compliance Center and the HTML, PDF and Markdown reports show this and the
+  other limits of the evidence, which only the CLI and JSON did before.
 - A security findings report for people who do not use oxAudit. Report Studio
   and `oxaudit-cli report` turn a project's saved scans into PDF, HTML, Markdown,
   CSV or JSON: open findings by severity, what to fix first, the decisions and
@@ -31,86 +37,6 @@ lists what each release ships.
   compliance assessments could be reported.
 - Reports can be downloaded in the browser build. They could only be saved to a
   path on the server.
-
-### Changed
-
-- PDF reports are about 70 KB instead of 6 MB or more. Only the characters a
-  report uses are embedded, not the whole Chinese-capable font.
-- Report Studio and Compliance Center remember the organization and author last
-  used, on this device only.
-
-- The desktop workbench adopts oxFuzz's floating window shell. The sidebar,
-  top bar and status bar float as inset, rounded panels, so their borders no
-  longer meet in T-junctions, and the page scrolls between the bars. Page
-  toggles and the theme switch sit in one toolbar group. On macOS the window
-  buttons sit inside the floating sidebar, level with the top bar's controls.
-- No vertical scrollbar is drawn; every area still scrolls. Horizontal
-  scrollbars stay as a thin bar so wide tables and code still show that they
-  continue.
-- Status-bar labels stay neutral and the dot alone carries the state: hollow
-  when off or absent, a pulsing accent while working.
-- Recent projects that share a name show their parent folder after it, dimmed.
-- The Dashboard's tool tiles wrap without leaving an empty cell.
-- The README is a short overview that links to the website
-  (oxaudit.bionicloud.net). Its detail moved unchanged into focused guides:
-  Features, the desktop workbench, command-line workflows, CI and editor
-  integration, project config and suppressions, Git history scanning,
-  detection quality, the security model and an architecture overview.
-  CONTRIBUTING.md and issue and pull request templates are new.
-
-### Fixed
-
-- A compliance control is no longer "supported" while the project's own scans
-  contradict it. A completed scan counted as evidence whatever it found, so a
-  project with open injection findings and a critical advisory passed OWASP A03
-  and A06. Open critical and high findings now make the control a gap, lesser
-  ones make it partial, and the assessment, its reports and the Compliance
-  Center name them. Dismissed findings stop counting and are stated. Files under
-  64 bytes are no longer evidence.
-- `scan` text output, the CI job summary and JUnit reports no longer count
-  dismissed findings as open. Totals cover open findings, a separate line counts
-  the dismissed ones, and `--show-dismissed` lists them with their reasons. JSON
-  and SARIF are unchanged.
-- Portfolio shows each project's open dependency advisories beside its source
-  findings. It used to show source findings only, so a project with a critical
-  advisory could read "0 critical". A project without a current dependency scan
-  says so.
-- A tainted variable is no longer treated as safe because one branch assigns it
-  a constant. The overwrite rule added on 2026-12-13 recognised branches from a
-  list that lacked Java's `switch` and try-with-resources, so the last `case`
-  erased the taint of the others. Java recall on the OWASP Benchmark fell from
-  95.8% to 89.8% (36 SQL injections and 31 cross-site scripting cases missed)
-  and is back at 95.8% with no added false positives. An overwrite now counts
-  only in straight-line code, and syntax the rule does not know keeps the
-  finding. No release contained the regression.
-- `row = query(row)` no longer loses the taint of `row`. The assignment was read
-  as replacing the value its own right-hand side was still using.
-- The quality benchmark workflow runs on pull requests that change detection.
-  It ran weekly, so the regression above merged before it was measured.
-- The bearer-token rule no longer reads a TypeScript field declaration such as
-  `authorization: TemplateAuthorizationRecord | null` as a token. A value made
-  only of capitalised words is a type name; tokens with digits or symbols, or
-  capitals that do not open a lowercase run, are still reported.
-- JavaScript path traversal is no longer reported for a path that is only
-  compared, as in Node's main-module test
-  `path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)`. A path
-  passed to a filesystem call, stored, or used any other way is still reported.
-- `tools/cli-performance.mjs` and `tools/record-quality-benchmark.mjs` hash the
-  CLI before measuring it and refuse to write a receipt if the binary changed
-  during the run. They hashed it only afterwards, so a rebuild mid-run produced
-  a receipt naming a binary that was never measured (CodeQL
-  `js/file-system-race`).
-- Two test fixtures that GitHub secret scanning reported (a sample Google API
-  key and a sample Telegram bot token) are assembled from pieces, so no
-  credential-shaped literal remains in the source. The self-scan's remaining
-  test and fixture credentials have reviewed, expiring suppressions in
-  `.oxaudit/policy.json`, and the self-scan reports no active findings.
-- Monospace fields (paths, hosts, ignored folders, live-scan targets) no longer
-  let the macOS webview turn typed straight quotes into curly ones, or
-  autocorrect and capitalize what is typed.
-
-### Added
-
 - The OWASP Benchmark for Python as a second external quality benchmark:
   1,230 Flask handlers labelled by the OWASP project. `oxaudit-cli
   external-benchmark` and the Quality Lab recognise a Java or Python checkout
@@ -123,7 +49,6 @@ lists what each release ships.
   found, every `eval` and XML parser is flagged, and six categories have no
   Python rule. See
   [quality and performance validation](docs/quality-performance-validation.md#python-suite).
-
 - Assistant answers and the CVE briefing render tables, strikethrough and task
   lists (GitHub-flavoured markdown). Wide tables scroll inside the answer; raw
   HTML stays off and links still open only http, https and mailto addresses.
@@ -165,6 +90,30 @@ lists what each release ships.
 
 ### Changed
 
+- PDF reports are about 70 KB instead of 6 MB or more. Only the characters a
+  report uses are embedded, not the whole Chinese-capable font.
+- Compliance Center starts with the frameworks of the latest run selected, or
+  only OWASP Top 10:2025 the first time, instead of every framework.
+- Report Studio and Compliance Center remember the organization and author last
+  used, on this device only.
+- The desktop workbench adopts oxFuzz's floating window shell. The sidebar,
+  top bar and status bar float as inset, rounded panels, so their borders no
+  longer meet in T-junctions, and the page scrolls between the bars. Page
+  toggles and the theme switch sit in one toolbar group. On macOS the window
+  buttons sit inside the floating sidebar, level with the top bar's controls.
+- No vertical scrollbar is drawn; every area still scrolls. Horizontal
+  scrollbars stay as a thin bar so wide tables and code still show that they
+  continue.
+- Status-bar labels stay neutral and the dot alone carries the state: hollow
+  when off or absent, a pulsing accent while working.
+- Recent projects that share a name show their parent folder after it, dimmed.
+- The Dashboard's tool tiles wrap without leaving an empty cell.
+- The README is a short overview that links to the website
+  (oxaudit.bionicloud.net). Its detail moved unchanged into focused guides:
+  Features, the desktop workbench, command-line workflows, CI and editor
+  integration, project config and suppressions, Git history scanning,
+  detection quality, the security model and an architecture overview.
+  CONTRIBUTING.md and issue and pull request templates are new.
 - Java source scans follow calls into the project's other files. A scan indexes
   every Java file it collects: types, methods, supertypes, and where lambdas
   appear. A call to a static method of a project class, to a receiver
@@ -260,12 +209,67 @@ lists what each release ships.
 
 ### Fixed
 
+- `--db scans.db` works. A file name without a directory failed with "Scan results
+  could not be saved". When the directory is refused because other accounts can
+  read it, the message now says so and names a path that works.
+- Compliance evidence no longer matches unrelated files by accident. A pattern
+  could match letters in the middle of a word or across directories, so a
+  "penetration test" control was supported by `dependency-refresh/rust/tests.log`,
+  and source files and test fixtures passed as policies. Words must now start a
+  word in the path, and only documents count unless a control asks for tests.
+  Assessments may show less coverage than before.
+- A compliance control is no longer "supported" while the project's own scans
+  contradict it. A completed scan counted as evidence whatever it found, so a
+  project with open injection findings and a critical advisory passed OWASP A03
+  and A06. Open critical and high findings now make the control a gap, lesser
+  ones make it partial, and the assessment, its reports and the Compliance
+  Center name them. Dismissed findings stop counting and are stated. Files under
+  64 bytes are no longer evidence.
+- `scan` text output, the CI job summary and JUnit reports no longer count
+  dismissed findings as open. Totals cover open findings, a separate line counts
+  the dismissed ones, and `--show-dismissed` lists them with their reasons. JSON
+  and SARIF are unchanged.
+- Portfolio shows each project's open dependency advisories beside its source
+  findings. It used to show source findings only, so a project with a critical
+  advisory could read "0 critical". A project without a current dependency scan
+  says so.
+- A tainted variable is no longer treated as safe because one branch assigns it
+  a constant. The overwrite rule added on 2026-12-13 recognised branches from a
+  list that lacked Java's `switch` and try-with-resources, so the last `case`
+  erased the taint of the others. Java recall on the OWASP Benchmark fell from
+  95.8% to 89.8% (36 SQL injections and 31 cross-site scripting cases missed)
+  and is back at 95.8% with no added false positives. An overwrite now counts
+  only in straight-line code, and syntax the rule does not know keeps the
+  finding. No release contained the regression.
+- `row = query(row)` no longer loses the taint of `row`. The assignment was read
+  as replacing the value its own right-hand side was still using.
+- The quality benchmark workflow runs on pull requests that change detection.
+  It ran weekly, so the regression above merged before it was measured.
+- The bearer-token rule no longer reads a TypeScript field declaration such as
+  `authorization: TemplateAuthorizationRecord | null` as a token. A value made
+  only of capitalised words is a type name; tokens with digits or symbols, or
+  capitals that do not open a lowercase run, are still reported.
+- JavaScript path traversal is no longer reported for a path that is only
+  compared, as in Node's main-module test
+  `path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)`. A path
+  passed to a filesystem call, stored, or used any other way is still reported.
+- `tools/cli-performance.mjs` and `tools/record-quality-benchmark.mjs` hash the
+  CLI before measuring it and refuse to write a receipt if the binary changed
+  during the run. They hashed it only afterwards, so a rebuild mid-run produced
+  a receipt naming a binary that was never measured (CodeQL
+  `js/file-system-race`).
+- Two test fixtures that GitHub secret scanning reported (a sample Google API
+  key and a sample Telegram bot token) are assembled from pieces, so no
+  credential-shaped literal remains in the source. The self-scan's remaining
+  test and fixture credentials have reviewed, expiring suppressions in
+  `.oxaudit/policy.json`, and the self-scan reports no active findings.
+- Monospace fields (paths, hosts, ignored folders, live-scan targets) no longer
+  let the macOS webview turn typed straight quotes into curly ones, or
+  autocorrect and capitalize what is typed.
 - Java character literals such as `'/'` were read as unknown values, so
   `path.replace('\\', '/')` kept a constant path from being proven constant.
-
 - The last navigation items no longer sit hidden behind the pinned Settings
   row on short windows: the tool list scrolls as one region above the footer.
-
 - The YARA-X dependency turns on insertion-ordered JSON maps for the whole
   build. Parsers, receipt digests and JSON outputs that depended on key order
   were made order-independent, so results and digests are the same as in a

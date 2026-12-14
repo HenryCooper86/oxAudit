@@ -72,10 +72,14 @@ can also be saved to a path on the server, which records a receipt.
 - California CCPA/CPRA regulations effective in 2026
 - NIST Privacy Framework 1.0
 - ISO/IEC 27001:2022 information security management
+- OWASP Top 10:2025 web application security risks (findings are placed by the CWE mapping OWASP publishes for each category)
+- EU Cyber Resilience Act, Regulation (EU) 2024/2847 (Annex I requirements, Article 14 reporting, support period, user information and technical documentation)
+- PCI DSS 4.0.1, only the requirements a software project can hold evidence for
+- NIST Secure Software Development Framework 1.1, SP 800-218 (version 1.2 was still a draft in December 2026)
 - OWASP Top 10:2021 web application security risks (original paraphrased categories, official publication linked)
 - SOC 2 Trust Services Criteria common criteria (original paraphrased controls; AICPA-licensed guidance required for the authoritative criteria)
 
-ISO and ISO/SAE profiles contain original high-level readiness objectives and official catalogue links only. Teams must obtain the applicable official standards and licensed guidance for authoritative requirements.
+ISO, ISO/SAE and PCI DSS profiles contain original high-level readiness objectives and official catalogue links only. Teams must obtain the applicable official standards and licensed guidance for authoritative requirements.
 
 ## Status semantics
 
@@ -98,6 +102,14 @@ the five worst findings are listed with the control.
 - A finding dismissed by a review, `.oxaudit/policy.json` or the advisory policy
   stops counting while the decision is in force. The rationale says how many
   were dismissed.
+- A document is matched by words in its path, and each word has to start a word
+  there. Source files and test directories count only for controls that ask for
+  tests. Fixtures, vendored code, format schemas, licence files, `.log` files matched only by their extension,
+  and hidden tool directories (except `.github`, `.gitlab`, `.circleci`,
+  `.azuredevops`, `.oxaudit` and `.well-known`) never count. A match is still only
+  a file name: a reviewer has to read the document.
+- A framework covers only its own subject. When open findings match none of a
+  profile's controls, the assessment states how many.
 - Informational findings, and undecided matches in tests, fixtures,
   documentation and vendored code, never count.
 - Document evidence is matched by name and never read. Files under 64 bytes are

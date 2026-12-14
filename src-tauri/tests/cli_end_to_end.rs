@@ -192,9 +192,18 @@ fn the_report_goes_to_stdout_and_progress_to_stderr() {
 #[test]
 fn quiet_silences_progress_without_touching_the_report() {
     let project = project();
+    // A catalog on disk, so an unreachable CISA site cannot add a notice.
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cache.path().join("kev-catalog.json"),
+        r#"{"vulnerabilities":[{"cveID":"CVE-2021-44228","cwes":["CWE-917"]}]}"#,
+    )
+    .unwrap();
     let output = run(&[
         "scan",
         &project.path().to_string_lossy(),
+        "--cache-dir",
+        &cache.path().to_string_lossy(),
         "--format",
         "json",
         "-q",
@@ -2611,7 +2620,7 @@ fn compliance_profiles_list_every_framework_with_the_claim_boundary() {
     let json = run(&["compliance", "profiles", "--json"]);
     assert_eq!(code(&json), 0);
     let profiles: Vec<serde_json::Value> = serde_json::from_slice(&json.stdout).unwrap();
-    assert_eq!(profiles.len(), 10);
+    assert_eq!(profiles.len(), 14);
     for profile in &profiles {
         assert!(!profile["controls"].as_array().unwrap().is_empty());
         assert!(
@@ -6865,4 +6874,34 @@ fn audit_empty_portfolio_cannot_pass_the_deny_gate() {
     ]);
     assert_eq!(code(&output), 3, "{}", stderr(&output));
     assert!(stdout(&output).contains("No completed dependency runs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_database_may_be_a_bare_file_name_and_a_shared_directory_is_explained() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("app");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("a.py"), "print(1)\n").unwrap();
+    let scan = |mode: u32| {
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_oxaudit-cli"))
+            .current_dir(directory.path())
+            .args(["scan", "app", "--db", "scans.db"])
+            .output()
+            .unwrap()
+    };
+    let private = scan(0o700);
+    assert!(private.status.success(), "{}", stderr(&private));
+    assert!(directory.path().join("scans.db").is_file());
+
+    let shared = scan(0o755);
+    assert!(!shared.status.success());
+    assert!(
+        stderr(&shared).contains("other accounts can read"),
+        "{}",
+        stderr(&shared)
+    );
 }

@@ -82,6 +82,17 @@ pub struct FindingCheck {
     pub cwes: Vec<String>,
 }
 
+impl FindingCheck {
+    fn selects(&self, finding: &FindingEvidence) -> bool {
+        self.classes.contains(&finding.class)
+            || (finding.class == FindingClass::Code
+                && finding
+                    .cwe
+                    .as_ref()
+                    .is_some_and(|cwe| self.cwes.contains(cwe)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum FindingClass {
@@ -255,6 +266,28 @@ pub fn assess(
         .map(|control| evaluate_control(control, evidence))
         .collect::<Vec<_>>();
     let summary = summarize(&controls);
+    let mut collection_limits = evidence.collection_limits.clone();
+    // A framework covers only its own subject. Say what it leaves out, so a
+    // reader does not take its controls for the whole picture.
+    let uncovered = evidence
+        .findings
+        .iter()
+        .filter(|finding| !finding.dismissed && finding.severity != Some(Severity::Info))
+        .filter(|finding| {
+            !profile.controls.iter().any(|control| {
+                control
+                    .check
+                    .findings
+                    .as_ref()
+                    .is_some_and(|check| check.selects(finding))
+            })
+        })
+        .count();
+    if uncovered > 0 {
+        collection_limits.push(format!(
+            "{uncovered} open finding(s) in this project match no control of this profile, so they are not reflected above. The security findings report lists every open finding."
+        ));
+    }
     Ok(ComplianceAssessment {
         schema_version: 1,
         id: assessment_id,
@@ -270,7 +303,7 @@ pub fn assess(
         created_at_ms,
         controls,
         summary,
-        collection_limits: evidence.collection_limits.clone(),
+        collection_limits,
     })
 }
 
@@ -328,7 +361,7 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
             .filter(|file| {
                 group
                     .iter()
-                    .any(|pattern| wildcard_match(pattern, &file.relative_path))
+                    .any(|pattern| supports_pattern(pattern, &file.relative_path))
             })
             .partition(|file| file.size_bytes >= MIN_EVIDENCE_FILE_BYTES);
         placeholders += too_small.len();
@@ -458,13 +491,7 @@ fn matching_findings(
     let mut counts = ControlFindings::default();
     let mut open = Vec::new();
     for finding in findings {
-        let selected = check.classes.contains(&finding.class)
-            || (finding.class == FindingClass::Code
-                && finding
-                    .cwe
-                    .as_ref()
-                    .is_some_and(|cwe| check.cwes.contains(cwe)));
-        if !selected || finding.severity == Some(Severity::Info) {
+        if !check.selects(finding) || finding.severity == Some(Severity::Info) {
             continue;
         }
         if finding.dismissed {
@@ -607,25 +634,111 @@ fn validate_profile(profile: &ComplianceProfile) -> Result<(), ComplianceError> 
     Ok(())
 }
 
+/// Directories whose files are inputs to tests, format definitions, or somebody
+/// else's work.
+const NOT_PROJECT_EVIDENCE: [&str; 13] = [
+    "fixtures",
+    "fixture",
+    "testdata",
+    "corpus",
+    "seeds",
+    "vendor",
+    "third_party",
+    "thirdparty",
+    "node_modules",
+    "site-packages",
+    "bower_components",
+    "schema",
+    "schemas",
+];
+
+/// Hidden directories that hold project process. Every other one belongs to an
+/// editor, an assistant or a cache.
+const PROCESS_DIRECTORIES: [&str; 6] = [
+    ".github",
+    ".gitlab",
+    ".circleci",
+    ".azuredevops",
+    ".oxaudit",
+    ".well-known",
+];
+
+const SOURCE_EXTENSIONS: [&str; 26] = [
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "java", "kt", "go", "rb", "php", "cs", "c",
+    "h", "cc", "cpp", "hpp", "swift", "m", "scala", "dart", "lua", "css", "vue",
+];
+
+/// Does this file support a control that asks for `pattern`?
+///
+/// A name is weak evidence, so the obvious accidents are refused: a source file
+/// called `provenance.rs` is not a provenance record, a test fixture is not a
+/// policy, and `.log` is a file type, not a logging policy. Source files and
+/// test directories count only where the control asks for tests.
+fn supports_pattern(pattern: &str, path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let lower = path.to_ascii_lowercase();
+    let (directories, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    let asks_for_tests = pattern.contains("test") || pattern.contains("fuzz");
+    for directory in directories.split('/') {
+        if NOT_PROJECT_EVIDENCE.contains(&directory)
+            || (directory.starts_with('.') && !PROCESS_DIRECTORIES.contains(&directory))
+            || (!asks_for_tests && matches!(directory, "test" | "tests" | "__tests__"))
+        {
+            return false;
+        }
+    }
+    if name.starts_with("license") || name == ".ds_store" {
+        return false;
+    }
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    if !asks_for_tests && extension.is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext)) {
+        return false;
+    }
+    let matched = match extension {
+        Some("log") => &path[..path.len() - ".log".len()],
+        _ => path.as_str(),
+    };
+    wildcard_match(pattern, matched)
+}
+
+/// Match `*`-separated words in order, ignoring case. Each word has to start a
+/// word in the path, so `*pen*test*` finds `pen-test` and `PenTest` but not
+/// `dependency/latest`. A word may also directly follow the one before it, as
+/// in `threatmodel.md`.
 fn wildcard_match(pattern: &str, path: &str) -> bool {
     let pattern = pattern.to_ascii_lowercase();
-    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let original = path.replace('\\', "/");
+    // ASCII lowercasing keeps every byte offset.
+    let path = original.to_ascii_lowercase();
     let parts = pattern.split('*').collect::<Vec<_>>();
     if parts.len() == 1 {
         return path == pattern || path.ends_with(&format!("/{pattern}"));
     }
+    let starts_word = |at: usize| {
+        let previous = original[..at].chars().next_back();
+        let first = original[at..].chars().next();
+        previous.is_none_or(|previous| !previous.is_alphabetic())
+            || first.is_some_and(|first| !first.is_alphabetic())
+            || (previous.is_some_and(char::is_lowercase) && first.is_some_and(char::is_uppercase))
+    };
     let mut cursor = 0usize;
+    let mut matched_any = false;
     for (index, part) in parts.iter().enumerate() {
         if part.is_empty() {
             continue;
         }
-        let Some(found) = path[cursor..].find(part) else {
+        let Some(found) = path[cursor..]
+            .match_indices(part)
+            .map(|(at, _)| cursor + at)
+            .find(|at| (matched_any && *at == cursor) || starts_word(*at))
+        else {
             return false;
         };
         if index == 0 && !pattern.starts_with('*') && found != 0 {
             return false;
         }
-        cursor += found + part.len();
+        cursor = found + part.len();
+        matched_any = true;
     }
     pattern.ends_with('*') || parts.last().is_some_and(|last| path.ends_with(last))
 }
@@ -637,7 +750,7 @@ mod tests {
     #[test]
     fn builtins_are_valid_and_reference_official_sources() {
         let profiles = builtin_profiles().unwrap();
-        assert_eq!(profiles.len(), 10);
+        assert_eq!(profiles.len(), 14);
         assert!(profiles
             .iter()
             .all(|profile| profile.source_url.starts_with("https://")));
@@ -688,6 +801,39 @@ mod tests {
             "Docs/Privacy/data-inventory.md"
         ));
         assert!(!wildcard_match("*hara*", "docs/privacy.md"));
+    }
+
+    #[test]
+    fn a_word_has_to_start_a_word_in_the_path() {
+        for path in ["docs/pen-test-2026.pdf", "docs/PenTest.pdf", "pentest.md"] {
+            assert!(wildcard_match("*pen*test*", path), "{path}");
+        }
+        assert!(wildcard_match("*threat*model*", "docs/threatmodel.md"));
+        assert!(wildcard_match("*key*management*", "docs/Schlüssel/key-management.md"));
+        assert!(!wildcard_match("*pen*test*", "dependency-refresh/rust/tests.txt"));
+        assert!(!wildcard_match("*soa*", "docs/personas.md"));
+    }
+
+    #[test]
+    fn code_fixtures_and_logs_are_not_documents() {
+        assert!(supports_pattern("*provenance*", "release/provenance.json"));
+        for (pattern, path) in [
+            ("*provenance*", "src/provenance.rs"),
+            ("*sbom*", "tests/data/sbom.json"),
+            ("*spdx*", "fuzz/seeds/import/spdx.json"),
+            ("*security*log*", "ci/security-failure.log"),
+            ("*security*review*", ".assistant/security-review.md"),
+            ("*service*account*", "docs/fixtures/service-account.yaml"),
+            ("*cyclonedx*", "src/schemas/cyclonedx-1.6.json"),
+            ("*spdx*", "docs/LICENSE-spdx"),
+        ] {
+            assert!(!supports_pattern(pattern, path), "{pattern} {path}");
+        }
+        // A control that asks for tests is answered by test code.
+        assert!(supports_pattern("*authorization*test*", "tests/authorization_test.py"));
+        assert!(supports_pattern("*codeowners*", ".github/CODEOWNERS"));
+        assert!(supports_pattern("*.github/workflows/*", ".github/workflows/ci.yml"));
+        assert!(supports_pattern("*audit*log*", "docs/audit-log.csv"));
     }
 
     fn injection_snapshot(findings: Vec<FindingEvidence>) -> EvidenceSnapshot {
@@ -802,7 +948,13 @@ mod tests {
     fn every_control_backed_by_a_scan_reads_its_findings() {
         for profile in builtin_profiles().unwrap() {
             for control in profile.controls {
-                let exempt = ["r156-inventory", "soc-cc8"].contains(&control.id.as_str());
+                let exempt = [
+                    "r156-inventory",
+                    "soc-cc8",
+                    "cra-sbom",
+                    "pci-software-inventory",
+                ]
+                .contains(&control.id.as_str());
                 assert_eq!(
                     control.check.findings.is_none(),
                     control.check.run_kinds.is_empty() || exempt,
@@ -811,5 +963,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn open_findings_no_control_covers_are_stated() {
+        let profile = builtin_profile("owasp-top-10-2025").unwrap();
+        let assessed = |findings| {
+            assess(
+                &profile,
+                &injection_snapshot(findings),
+                AssessmentMetadata {
+                    title: "t".into(),
+                    organization: "o".into(),
+                    assessor: "a".into(),
+                    scope: "s".into(),
+                },
+                "id".into(),
+                1,
+            )
+            .unwrap()
+        };
+        // OWASP maps CWE-89 to injection and has no category for CWE-120.
+        assert!(assessed(vec![finding("CWE-89", Severity::High)])
+            .collection_limits
+            .is_empty());
+        let limits = assessed(vec![finding("CWE-120", Severity::High)]).collection_limits;
+        assert!(limits[0].starts_with("1 open finding(s)"), "{limits:?}");
+    }
+
+    /// The 2025 list moved SSRF into access control and widened components
+    /// into the supply chain.
+    #[test]
+    fn owasp_2025_places_findings_in_its_own_categories() {
+        let profile = builtin_profile("owasp-top-10-2025").unwrap();
+        let category = |finding: FindingEvidence| {
+            profile
+                .controls
+                .iter()
+                .filter(|control| {
+                    control
+                        .check
+                        .findings
+                        .as_ref()
+                        .is_some_and(|check| check.selects(&finding))
+                })
+                .map(|control| control.reference.as_str())
+                .collect::<Vec<_>>()
+        };
+        for (cwe, expected) in [
+            ("CWE-918", "A01:2025"),
+            ("CWE-611", "A02:2025"),
+            ("CWE-327", "A04:2025"),
+            ("CWE-78", "A05:2025"),
+            ("CWE-295", "A07:2025"),
+            ("CWE-502", "A08:2025"),
+        ] {
+            assert_eq!(category(finding(cwe, Severity::High)), [expected], "{cwe}");
+        }
+        let mut advisory = finding("CWE-89", Severity::High);
+        advisory.class = FindingClass::Component;
+        advisory.cwe = None;
+        assert_eq!(category(advisory), ["A03:2025"]);
     }
 }

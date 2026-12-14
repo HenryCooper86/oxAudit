@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "../lib/api";
 import { useAppStore, useToastStore } from "../lib/stores";
-import type { ComplianceAssessment, ComplianceAssessmentView, ComplianceReview } from "../lib/types";
+import type { ComplianceAssessment, ComplianceAssessmentView, ComplianceProfile, ComplianceReview } from "../lib/types";
 import { ComplianceCenterPage } from "./ComplianceCenter";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -126,4 +126,32 @@ test("findings that contradict a control are listed apart from its evidence", as
   expect(await screen.findByText("Open findings against this control (worst 1 of 7)")).toBeInTheDocument();
   expect(screen.getByText("Shell command - app.py:5")).toBeInTheDocument();
   expect(screen.getByText("Matched evidence (1)")).toBeInTheDocument();
+});
+
+test("only the frameworks of the latest run start selected", async () => {
+  const profile = (id: string): ComplianceProfile => ({
+    schemaVersion: 1, id, name: id, version: "1", domain: "d", jurisdiction: "j", sourceLabel: "s",
+    sourceUrl: "https://example.com", copyrightNotice: "c", disclaimer: "d", controls: [],
+  });
+  vi.mocked(api.listComplianceProfiles).mockResolvedValue(["owasp-top-10-2025", "soc-2-tsc", "eu-cra-2024-2847"].map(profile));
+  vi.mocked(api.listComplianceAssessments).mockResolvedValue([
+    { ...first, profileId: "soc-2-tsc", createdAtMs: 9 }, { ...second, profileId: "eu-cra-2024-2847", createdAtMs: 3 },
+  ]);
+  const page = render(<ComplianceCenterPage />);
+  expect(await screen.findByRole("checkbox", { name: /soc-2-tsc/ })).toBeChecked();
+  expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(1);
+  page.unmount();
+
+  vi.mocked(api.listComplianceAssessments).mockResolvedValue([]);
+  render(<ComplianceCenterPage />);
+  expect(await screen.findByRole("checkbox", { name: /owasp-top-10-2025/ })).toBeChecked();
+  expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(1);
+});
+
+test("what an assessment could not cover is shown with it", async () => {
+  vi.spyOn(api, "loadComplianceAssessment").mockResolvedValue(view({ ...second, collectionLimits: ["2 open finding(s) match no control"] }));
+  render(<ComplianceCenterPage />);
+  await userEvent.click(await screen.findByRole("button", { name: /Assessment B/ }));
+  expect(await screen.findByText("What this assessment could not cover (1)")).toBeInTheDocument();
+  expect(screen.getByText("2 open finding(s) match no control")).toBeInTheDocument();
 });

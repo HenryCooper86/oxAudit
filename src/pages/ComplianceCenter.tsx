@@ -168,6 +168,18 @@ function ControlReviewCard({
   );
 }
 
+/**
+ * The frameworks of the latest run, or OWASP Top 10 the first time. Each one
+ * creates its own assessment, so preselecting every framework buries the few
+ * that apply.
+ */
+function initialFrameworks(profiles: ComplianceProfile[], history: ComplianceAssessment[]): string[] {
+  const latest = Math.max(...history.map((assessment) => assessment.createdAtMs));
+  const used = history.filter((assessment) => assessment.createdAtMs === latest).map((assessment) => assessment.profileId);
+  const wanted = used.length > 0 ? used : ["owasp-top-10-2025"];
+  return profiles.map((profile) => profile.id).filter((id) => wanted.includes(id));
+}
+
 export function ComplianceCenterPage(): JSX.Element {
   const activeProject = useAppStore((state) => state.activeProject);
   const setPage = useAppStore((state) => state.setPage);
@@ -194,7 +206,7 @@ export function ComplianceCenterPage(): JSX.Element {
         if (disposed) return;
         setProfiles(loadedProfiles);
         setHistory(loadedHistory);
-        setSelectedIds(loadedProfiles.map((profile) => profile.id));
+        setSelectedIds(initialFrameworks(loadedProfiles, loadedHistory));
       })
       .catch((cause) => { if (!disposed) setError(errorMessage(cause)); });
     return () => { disposed = true; viewRequest.current += 1; };
@@ -317,6 +329,12 @@ export function ComplianceCenterPage(): JSX.Element {
             <>
               <header className="border-b border-border p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-[10px] font-semibold uppercase tracking-wide text-accent">{selectedView.assessment.domain}</p><h2 className="mt-1 text-[14px] font-semibold text-text-primary">{selectedView.assessment.profileName} · {selectedView.assessment.profileVersion}</h2><p className="mt-1 break-all font-mono text-[10px] text-text-muted">{selectedView.assessment.targetLabel}</p></div><a href={selectedView.assessment.sourceUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline"><BookOpen size={12} aria-hidden="true" />Official source</a></div><div className="mt-4"><SummaryCards assessment={selectedView.assessment} /></div></header>
               <div className="border-b border-warning-border bg-warning-subtle px-4 py-2 text-[10px] leading-relaxed text-text-secondary">{selectedView.assessment.disclaimer}</div>
+              {selectedView.assessment.collectionLimits.length > 0 && (
+                <details className="border-b border-border px-4 py-2 text-[11px] text-text-muted">
+                  <summary className="cursor-pointer">What this assessment could not cover ({selectedView.assessment.collectionLimits.length})</summary>
+                  <ul className="mt-2 list-disc space-y-1 pl-4">{selectedView.assessment.collectionLimits.map((limit) => <li key={limit}>{limit}</li>)}</ul>
+                </details>
+              )}
               <div className="[content-visibility:auto]">
                 {selectedView.assessment.controls.map((control) => <ControlReviewCard key={`${selectedView.assessment.id}:${control.controlId}`} assessmentId={selectedView.assessment.id} control={control} latestReview={latestReviews.get(control.controlId)} defaultAuthor={assessor || selectedView.assessment.metadata.assessor} onSaved={recordReview} />)}
               </div>

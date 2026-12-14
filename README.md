@@ -62,7 +62,7 @@ Rust engine, so a finding in CI and a finding on a workstation are the same find
 | **Composition policy** | License classification, release health and advisory rules from a committed [component policy](docs/composition-analysis.md), with attribution notices and a cross-project portfolio view |
 | **Containers and binaries** | Saved images or registry pulls, firmware, archives and compiled binaries, including distro package databases, Go build info and embedded Maven coordinates. No external tool required |
 | **YARA and Nuclei** | Your own [YARA rules](docs/yara.md) on the embedded YARA-X engine, and [Nuclei templates](docs/template-scanning.md) against local paths or live targets you are authorized to test |
-| **Reports and standards** | SARIF 2.1.0, CycloneDX 1.6, SPDX 2.3, OpenVEX, JUnit, GitLab reports, and [compliance-readiness](docs/compliance-and-reporting.md) evidence for ISO/SAE 21434, ISO 26262, UNECE R155/R156, ISO/IEC 27001, SOC 2, OWASP Top 10 and privacy frameworks |
+| **Reports and standards** | SARIF 2.1.0, CycloneDX 1.6, SPDX 2.3, OpenVEX, JUnit, GitLab reports, and [compliance-readiness](docs/compliance-and-reporting.md) evidence for the EU Cyber Resilience Act, OWASP Top 10 (2025 and 2021), PCI DSS, NIST SSDF, ISO/IEC 27001, SOC 2, ISO/SAE 21434, ISO 26262, UNECE R155/R156 and privacy frameworks |
 
 Every capability and screen is described in **[Features](docs/features.md)**.
 
