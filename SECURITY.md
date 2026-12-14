@@ -117,9 +117,11 @@ The measures below are enforced in CI, not aspirational:
   builds each fuzz target (`src-tauri/fuzz`).
 - The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
 
-Tag-triggered macOS desktop bundles fail closed unless Developer ID signing and
-notarization inputs are complete; Windows desktop bundles fail closed unless the
-Authenticode certificate and password are present. Linux bundles and standalone
+The macOS and Windows desktop installers are signed when every credential for
+the platform is present: Developer ID signing and notarization for macOS, an
+Authenticode certificate and its password for Windows. Until those exist they
+ship unsigned, and the release notes say so. Setting only some of the credentials
+fails the build. Linux bundles and standalone
 CLI files do not claim native platform signatures. A release needs no
 configured secret to be verifiable: SLSA build-provenance attestations cover
 every artifact, and `SHA256SUMS.txt` and each `oxaudit-cli-*` binary carry

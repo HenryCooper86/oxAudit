@@ -273,23 +273,25 @@ draft release for human review, then uploads the signature sidecars.
 ### Signing posture
 
 [`tools/require-release-signing.mjs`](../tools/require-release-signing.mjs)
-requires native credentials per platform: **none for Linux**, six `APPLE_*`
-secrets for macOS, two `WINDOWS_CERTIFICATE*` secrets for Windows. The gate
-runs only for publishable tag builds (not dry runs), and the CLI-only
-`bundle-cli` job has no signing gate at all. **CLI and Linux releases
-therefore publish without any macOS/Windows credentials — every published
-release so far has.** The
-fail-closed gates matter only when `DESKTOP_BUNDLES=true` enables the
-macOS/Windows desktop bundle jobs. No repository variables existed at the
-2026-10-10 review, on 2026-10-20, or on 2026-10-29, so those jobs stay skipped
-(owner decision 2026-09-26: CLI + Linux-first, no Apple/Windows developer
-accounts). Earlier doc wording claiming every publishable tag requires
-macOS/Windows credentials was wrong; this section is the correction. Before
-enabling desktop bundles, configure the six `APPLE_*` and two
-`WINDOWS_CERTIFICATE*` secrets and validate
-notarization/Authenticode signing. Review the generated notes as well:
-their desktop-availability paragraph is accurate only while those bundles
-are absent.
+decides per platform: **none needed for Linux**, six `APPLE_*` secrets for
+macOS, two `WINDOWS_CERTIFICATE*` secrets for Windows.
+
+| Credentials for the platform | Installer |
+| --- | --- |
+| All present | Signed, and notarized on macOS |
+| None | Unsigned while the workflow's `UNSIGNED_DESKTOP` is `--allow-unsigned`; otherwise the build fails |
+| Some | The build fails |
+
+Owner decision 2026-12-14: ship the macOS and Windows installers unsigned until
+the developer accounts exist. This replaces the decision of 2026-09-26 not to
+ship them, and the `DESKTOP_BUNDLES` repository variable is gone. An unsigned
+macOS app still carries an ad-hoc signature; without one macOS calls a
+downloaded app damaged and offers no way to open it. The release notes state
+which case a release is and how to open an unsigned installer.
+
+When the Apple account exists, add the six secrets, run a dry run, and confirm
+the app is notarized. Once both platforms are signed, set `UNSIGNED_DESKTOP` to
+an empty string so that losing a secret fails the release.
 
 The committed `minisign.pub` is the offline verification key, and CI reads
 `MINISIGN_PRIVATE_KEY` from repository secrets. Keep the private key out of
@@ -334,9 +336,8 @@ part of the next release's container check.
    including the application SBOM's name, version and dependencies (the
    v0.2.5 failure). A dry run skips container publishing; verify that
    reference after the real tag run.
-3. Confirm the intended desktop signing posture and secret configuration.
-   Keep `DESKTOP_BUNDLES` off until signed native bundles and accurate notes
-   have been validated.
+3. Confirm the intended desktop signing posture and secret configuration
+   ([signing posture](#signing-posture)).
 4. Tag the reviewed commit with the new `v<version>` tag and push that tag.
    Wait for all required build, signing, attestation, and container jobs.
 5. Review the resulting draft by release ID: CLI/Linux/SBOM inventory,

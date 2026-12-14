@@ -38,20 +38,22 @@ test("release SBOM generators use exact versions", () => {
   assert.doesNotMatch(releaseWorkflow, /cyclonedx-npm@latest/);
 });
 
-test("tag bundles run the fail-closed signing preflight", () => {
+test("desktop installers are signed, or unsigned by a recorded decision the notes repeat", () => {
+  const desktop = releaseWorkflow.split("\n  bundle-desktop:\n")[1]?.split("\n  bundle-cli:\n")[0] ?? "";
   assert.match(
-    releaseWorkflow,
-    /Require native signing for publishable bundles/,
+    desktop,
+    /node tools\/require-release-signing\.mjs "\$\{\{ runner\.os \}\}" \$UNSIGNED_DESKTOP/,
   );
-  assert.match(
-    releaseWorkflow,
-    /Require native signing for publishable bundles\n\s+if: startsWith\(github\.ref, 'refs\/tags\/v'\) && !inputs\.dry_run/,
-  );
-  assert.match(
-    releaseWorkflow,
-    /node tools\/require-release-signing\.mjs "\$\{\{ runner\.os \}\}"/,
-  );
-  assert.doesNotMatch(releaseWorkflow, /Producing an UNSIGNED/);
+  assert.match(releaseWorkflow, /^ {2}UNSIGNED_DESKTOP: /m);
+  // The signing secrets reach the decision and the signed build, never the
+  // unsigned one.
+  const unsigned = desktop.split("- name: Build the unsigned bundle")[1]?.split("- name:")[0] ?? "";
+  assert.match(unsigned, /steps\.signing\.outputs\.signed != 'true'/);
+  assert.doesNotMatch(unsigned, /secrets\./);
+  assert.match(desktop, /steps\.signing\.outputs\.signed == 'true'/);
+  // An unsigned installer is never published without saying so.
+  assert.match(releaseWorkflow, /The macOS app is not signed by an Apple developer account/);
+  assert.match(releaseWorkflow, /The Windows installers are not signed/);
 });
 
 test("a release needs no configured secret, and minisign signs only when its key exists", () => {
@@ -88,14 +90,13 @@ test("a release needs no configured secret, and minisign signs only when its key
 test("a refused container push does not block the release, and everything else does", () => {
   const publish = releaseWorkflow.split("\n  publish:\n")[1] ?? "";
   const condition = publish.split("runs-on:")[0];
-  for (const need of ["bundle-linux", "bundle-cli", "sbom"]) {
+  for (const need of ["bundle-linux", "bundle-cli", "bundle-desktop", "sbom"]) {
     assert.match(
       condition,
       new RegExp(`needs\\.${need}\\.result == 'success'`),
       need,
     );
   }
-  assert.match(condition, /needs\.bundle-desktop\.result != 'failure'/);
   assert.doesNotMatch(condition, /needs\.container/);
   assert.doesNotMatch(condition, /!failure\(\)/);
   assert.match(condition, /!cancelled\(\)/);

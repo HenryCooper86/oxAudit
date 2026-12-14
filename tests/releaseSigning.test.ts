@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   missingSigningEnvironment,
   requiredSigningEnvironment,
+  signingDecision,
 } from "../tools/require-release-signing.mjs";
 
 test("Linux releases do not require native signing secrets", () => {
@@ -45,4 +46,22 @@ test("blank signing values are treated as missing", () => {
     }),
     ["WINDOWS_CERTIFICATE"],
   );
+});
+
+test("an installer ships unsigned only when that was chosen and nothing is half configured", () => {
+  const none = { environment: {} };
+  assert.equal(signingDecision("macOS", none).state, "refused");
+  assert.equal(signingDecision("macOS", { ...none, allowUnsigned: true }).state, "unsigned");
+
+  // One credential of the set is a mistake, whatever is allowed.
+  const partial = { environment: { WINDOWS_CERTIFICATE: "configured" }, allowUnsigned: true };
+  assert.deepEqual(signingDecision("Windows", partial), {
+    state: "refused",
+    missing: ["WINDOWS_CERTIFICATE_PASSWORD"],
+  });
+
+  const complete = Object.fromEntries(
+    requiredSigningEnvironment("macOS").map((name) => [name, "configured"]),
+  );
+  assert.equal(signingDecision("macOS", { environment: complete, allowUnsigned: true }).state, "signed");
 });

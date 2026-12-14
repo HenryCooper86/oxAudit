@@ -23,6 +23,10 @@ lists what each release ships.
 
 ### Added
 
+- macOS and Windows desktop installers on the release page: a universal `.dmg`,
+  a setup program and an `.msi`. They are not signed yet, so both systems warn
+  about an unknown publisher; the release notes say how to open them. Earlier
+  releases had to be built from source on both.
 - 23 source rules for JavaScript/TypeScript and Python, bringing the total to 105:
   reflected XSS, open redirects, template injection, file paths taken from the
   request, SQL assembled in a template literal or a variable, MongoDB `$where` and

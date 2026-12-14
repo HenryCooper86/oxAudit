@@ -7,9 +7,9 @@ name: Release
 # ---------------------------------------------------------------------------
 # BEFORE THE FIRST RELEASE
 #
-# Configure the native signing secrets listed under `bundle`. Tag-triggered,
-# publishable macOS and Windows builds fail before bundling when any required
-# value is absent. Manual dry runs may remain unsigned for CI validation.
+# The macOS and Windows installers are signed when every native signing secret
+# listed under `bundle-desktop` exists, and unsigned when none does. Setting
+# only some of them fails the build. The release notes state which case it is.
 #
 # Every action is pinned to a full commit SHA, as SECURITY.md promises. A tag
 # is a moving reference: whoever controls the action repository can repoint it
@@ -42,6 +42,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Owner decision 2026-12-14: ship the macOS and Windows installers unsigned
+  # until the developer accounts exist. Once the secrets are in place, change
+  # this to an empty string so that losing one fails the release instead of
+  # quietly shipping an unsigned installer.
+  UNSIGNED_DESKTOP: --allow-unsigned
 
 jobs:
   # A release whose tests never ran is not a release.
@@ -254,16 +259,11 @@ jobs:
   # A supply-chain tool that cannot describe its own supply chain is asking for
   # trust it has not earned. Every release ships an SBOM of oxAudit itself.
 
-  # Desktop bundles (macOS notarized, Windows Authenticode) join the
-  # release only when the repository variable DESKTOP_BUNDLES=true.
-  # Owner decision 2026-09-26: no Apple/Windows developer accounts
-  # exist, so releases are CLI + Linux-first; this job stays skipped
-  # and the fail-closed native-signing gate inside it stays armed
-  # for when the accounts do exist. A skipped job satisfies `needs`.
+  # The macOS and Windows desktop installers. See UNSIGNED_DESKTOP above for
+  # when they are signed.
   bundle-desktop:
     name: Bundle desktop (${{ matrix.platform }})
     needs: verify
-    if: vars.DESKTOP_BUNDLES == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -301,8 +301,8 @@ jobs:
 
       - run: npm ci
 
-      - name: Require native signing for publishable bundles
-        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+      - name: Decide whether this installer is signed
+        id: signing
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -313,9 +313,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: node tools/require-release-signing.mjs "${{ runner.os }}"
+        run: node tools/require-release-signing.mjs "${{ runner.os }}" $UNSIGNED_DESKTOP
 
-      - name: Build the bundle
+      - name: Build the signed bundle
+        if: steps.signing.outputs.signed == 'true'
         shell: bash
         env:
           # macOS Developer ID signing and notarization.
@@ -328,6 +329,16 @@ jobs:
           # Windows Authenticode.
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: npm run tauri build -- ${{ matrix.tauri_args }}
+
+      # "-" is an ad-hoc signature. It names no publisher, but without one
+      # macOS calls a downloaded app damaged and offers no way to open it.
+      # The variable means nothing on Windows.
+      - name: Build the unsigned bundle
+        if: steps.signing.outputs.signed != 'true'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
         run: npm run tauri build -- ${{ matrix.tauri_args }}
 
       - name: Build the command line
@@ -383,6 +394,7 @@ jobs:
             exit 1
           fi
           test -x "$app/Contents/MacOS/oxaudit" || { echo "::error::the GUI binary is missing from the bundle"; exit 1; }
+          codesign --verify --deep --strict "$app"
           echo "Bundle launches $executable"
 
       - name: Stage artifacts
@@ -390,14 +402,13 @@ jobs:
         run: |
           mkdir -p staging
           find src-tauri/target -type f \
-            \( -name '*.dmg' -o -name '*.msi' -o -name '*.AppImage' \
-               -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' \) \
-            -not -path '*/deps/*' -exec cp {} staging/ \; || true
-          case "${{ runner.os }}" in
-            macOS)   cp /tmp/oxaudit-cli "staging/oxaudit-cli-${{ matrix.platform }}" ;;
-            Windows) cp src-tauri/target/release/oxaudit-cli.exe "staging/oxaudit-cli-${{ matrix.platform }}.exe" ;;
-            *)       cp src-tauri/target/release/oxaudit-cli "staging/oxaudit-cli-${{ matrix.platform }}" ;;
-          esac
+            \( -name 'oxAudit*.dmg' -o -name '*.msi' -o -name '*-setup.exe' \) \
+            -not -path '*/deps/*' -exec cp {} staging/ \;
+          # A build that produced no installer is a failed build.
+          test -n "$(ls staging)" || { echo "::error::no desktop installer was produced"; exit 1; }
+          # Read by the publish job for the release notes, not shipped.
+          echo "${{ steps.signing.outputs.signed }}" > "staging/SIGNED-${{ runner.os }}.txt"
+          # `bundle-cli` ships the command line, so it is not staged twice.
           ls -la staging
 
       - name: Checksum every artifact
@@ -417,11 +428,9 @@ jobs:
           path: staging/*
           if-no-files-found: error
 
-  # CLI-only builds for the platforms whose desktop bundles are currently
-  # off (owner decision 2026-09-26: no Apple/Windows developer accounts).
-  # The CLI needs no native signing, but it links the same library as the
-  # desktop app — on Linux that means the same gtk/webkit build packages —
-  # so it ships for every platform even while bundle-desktop is skipped.
+  # CLI-only builds. The CLI needs no native signing, but it links the same
+  # library as the desktop app — on Linux that means the same gtk/webkit
+  # build packages.
   bundle-cli:
     name: CLI (${{ matrix.platform }})
     needs: verify
@@ -679,9 +688,8 @@ jobs:
   publish:
     name: Publish
     needs: [bundle-linux, bundle-cli, bundle-desktop, sbom, container-publish]
-    # Each need is judged by name instead of with the default success(). A
-    # SKIPPED need (bundle-desktop while desktop bundles are off) must not
-    # skip the release, and neither may the container image: it is built in
+    # Each need is judged by name instead of with the default success(). The
+    # container image must not block the release: it is built in
     # a registry this workflow does not control, and a refused push there
     # says nothing about the binaries. The release then ships without an
     # image and its notes say so. Verification, the binaries and the SBOMs
@@ -691,7 +699,7 @@ jobs:
       && needs.bundle-linux.result == 'success'
       && needs.bundle-cli.result == 'success'
       && needs.sbom.result == 'success'
-      && needs.bundle-desktop.result != 'failure'
+      && needs.bundle-desktop.result == 'success'
       && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -721,6 +729,8 @@ jobs:
           # digests are internal — the pinned index reference ships as
           # oxaudit-container.txt instead.
           rm -f release/SHA256SUMS-*.txt release/digest.txt
+          mkdir -p signing
+          mv release/SIGNED-*.txt signing/
           cd release
           sha256sum * > SHA256SUMS.txt
           ls -la
@@ -763,10 +773,7 @@ jobs:
 
           MINISIGN_SECTION
 
-          Desktop bundles are not part of this release: macOS notarization
-          and Windows Authenticode credentials do not exist yet, and
-          unsigned desktop bundles are not shipped. Linux desktop artifacts
-          and every `oxaudit-cli` binary are here.
+          DESKTOP_SECTION
 
           `oxaudit-rust.cdx.json` and `oxaudit-npm.cdx.json` are CycloneDX SBOMs
           of oxAudit itself.
@@ -834,6 +841,30 @@ jobs:
           MINISIGN
           fi
           sed -i -e '/^MINISIGN_SECTION$/{r minisign.md' -e 'd}' notes.md
+          # The same for the desktop installers: an unsigned one says so, with
+          # what the system will show and how to open it.
+          : > desktop.md
+          if [ "$(cat signing/SIGNED-macOS.txt)" = "true" ]; then
+            echo 'The macOS app is signed with an Apple Developer ID and notarized.' >> desktop.md
+          else
+            cat >> desktop.md <<'DESKTOP'
+          **The macOS app is not signed by an Apple developer account.** macOS
+          blocks it the first time. Open it once, then go to System Settings,
+          Privacy & Security, and choose **Open Anyway**. Check the download
+          against `SHA256SUMS.txt` first.
+          DESKTOP
+          fi
+          echo >> desktop.md
+          if [ "$(cat signing/SIGNED-Windows.txt)" = "true" ]; then
+            echo 'The Windows installers carry an Authenticode signature.' >> desktop.md
+          else
+            cat >> desktop.md <<'DESKTOP'
+          **The Windows installers are not signed.** SmartScreen warns about an
+          unknown publisher: choose **More info**, then **Run anyway**. Check
+          the download against `SHA256SUMS.txt` first.
+          DESKTOP
+          fi
+          sed -i -e '/^DESKTOP_SECTION$/{r desktop.md' -e 'd}' notes.md
           sed -i "s|OWNER/REPO|${GITHUB_REPOSITORY}|g" notes.md
           # Draft, so a human checks the artifact list and native desktop-signing
           # posture before anyone can download the release.

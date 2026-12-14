@@ -1,5 +1,18 @@
 #!/usr/bin/env node
-
+/**
+ * Decides whether a desktop bundle is signed, and refuses the cases nobody
+ * chose:
+ *
+ *   every credential present  -> signed
+ *   none, unsigned allowed    -> unsigned (the release notes say so)
+ *   none, unsigned refused    -> fails
+ *   some present              -> fails: a half-configured certificate is a
+ *                                mistake, never a reason to ship unsigned
+ *
+ * `--allow-unsigned` is passed by the release workflow. Under GitHub Actions
+ * the answer is written to the step output `signed`.
+ */
+import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -42,30 +55,46 @@ export function missingSigningEnvironment(platform, environment = process.env) {
   });
 }
 
+/** "signed", "unsigned", or "refused" with the credentials that are missing. */
+export function signingDecision(platform, { allowUnsigned = false, environment = process.env } = {}) {
+  const required = requiredSigningEnvironment(platform);
+  const missing = missingSigningEnvironment(platform, environment);
+  if (missing.length === 0) return { state: "signed", missing };
+  if (missing.length === required.length && allowUnsigned) return { state: "unsigned", missing };
+  return { state: "refused", missing };
+}
+
 function main() {
-  const platform = process.argv[2];
-  if (!platform) {
-    console.error("usage: node tools/require-release-signing.mjs <Linux|macOS|Windows>");
+  const [platform, ...flags] = process.argv.slice(2);
+  if (!platform || flags.some((flag) => flag !== "--allow-unsigned")) {
+    console.error("usage: node tools/require-release-signing.mjs <Linux|macOS|Windows> [--allow-unsigned]");
     process.exitCode = 2;
     return;
   }
 
-  let missing;
+  let decision;
   try {
-    missing = missingSigningEnvironment(platform);
+    decision = signingDecision(platform, { allowUnsigned: flags.includes("--allow-unsigned") });
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 2;
     return;
   }
 
-  if (missing.length > 0) {
-    console.error(`release signing is incomplete; missing: ${missing.join(", ")}`);
+  if (decision.state === "refused") {
+    console.error(`release signing is incomplete; missing: ${decision.missing.join(", ")}`);
     process.exitCode = 1;
     return;
   }
 
-  console.log(`release signing preflight passed for ${platform}`);
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `signed=${decision.state === "signed"}\n`);
+  }
+  console.log(
+    decision.state === "signed"
+      ? `release signing preflight passed for ${platform}`
+      : `no signing credentials for ${platform}; the installer will be unsigned`,
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

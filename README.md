@@ -80,8 +80,10 @@ Every capability and screen is described in **[Features](docs/features.md)**.
   ```
 
   On Windows, download `oxaudit-cli-windows-x86_64.exe` from the release page.
-- **Build from source** for the macOS and Windows desktop app, or for anything newer than the latest
-  release. You need Node 22.22.2 and the Rust toolchain pinned in `rust-toolchain.toml`:
+- **macOS and Windows desktop app.** From v0.4.0 the release page has installers. They are not signed
+  yet, so the system warns about an unknown publisher:
+  [how to open them](docs/getting-started.md#opening-an-unsigned-installer).
+- **Build from source** for anything newer than the latest release. You need Node 22.22.2 and the Rust toolchain pinned in `rust-toolchain.toml`:
 
   ```bash
   npm ci
