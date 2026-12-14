@@ -50,13 +50,13 @@ cargo run --release --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli -- \
   external-benchmark --path benchmarks/external/owasp-benchmark
 ```
 
-**Where it stands now** (2026-12-09, covered categories, pinned commits):
+**Where it stands now** (2026-12-14, covered categories, pinned commits):
 
 | Suite | Precision | Recall | False positive rate | Youden index |
 |---|---|---|---|---|
-| Java, committed baseline (2026-10-09) | 66.1% | 95.1% | 52.0% | 0.431 |
-| Java, current `main` | **92.1%** | **95.8%** | **8.8%** | **0.871** |
-| Python, first baseline | 56.9% | 33.1% | 14.5% | 0.186 |
+| Java, first measurement kept as a baseline (2026-10-09) | 66.1% | 95.1% | 52.0% | 0.431 |
+| Java, committed baseline (2026-12-14) | **92.1%** | **95.8%** | **8.8%** | **0.871** |
+| Python, first baseline (2026-12-09) | 56.9% | 33.1% | 14.5% | 0.186 |
 
 Java false positives fell from 689 to 116 with recall unchanged or better in
 every category. Two pieces of work did that: proving more values constant

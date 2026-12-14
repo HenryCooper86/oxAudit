@@ -4,19 +4,20 @@
     "benchmarkCommit": "550021e915c06cbcf994d97bc258128b78d890db",
     "evaluator": "owasp-java-cwe-v1",
     "expectationsSha256": "1809f6a690c6cf7dd6685df6ebe2eef8fe3ca93d19a7ca0ce45987ca4f5d78e1",
-    "toolCommit": "b0146a99c0b379a93765e55077567354f5393e8e",
-    "toolWorkingTreeDirty": true,
-    "cliSha256": "f88b646f12a69a38957259cd8ba15ed853f5206e2d36794486dc96df0acd7ab0",
-    "measuredAt": "2026-10-09T15:01:46.659Z"
+    "toolCommit": "f9524fe45af7d39727154e320917a07ed66e3f34",
+    "toolWorkingTreeDirty": false,
+    "cliSha256": "403a75adf4e61c5622ee4c0deab6e25fcbd809bc083044383f436c8766f255a9",
+    "measuredAt": "2026-12-14T03:33:40.314Z"
   },
   "report": {
     "suite": "OWASP Benchmark 1.2",
+    "language": "Java",
     "cases": 2740,
     "coveredTotals": {
-      "truePositives": 1346,
-      "falsePositives": 689,
-      "trueNegatives": 636,
-      "falseNegatives": 69
+      "truePositives": 1356,
+      "falsePositives": 116,
+      "trueNegatives": 1209,
+      "falseNegatives": 59
     },
     "uncoveredTotals": {
       "truePositives": 0,
@@ -30,8 +31,8 @@
         "cwe": 78,
         "covered": true,
         "truePositives": 126,
-        "falsePositives": 125,
-        "trueNegatives": 0,
+        "falsePositives": 74,
+        "trueNegatives": 51,
         "falseNegatives": 0
       },
       {
@@ -57,18 +58,18 @@
         "cwe": 90,
         "covered": true,
         "truePositives": 27,
-        "falsePositives": 31,
-        "trueNegatives": 1,
+        "falsePositives": 4,
+        "trueNegatives": 28,
         "falseNegatives": 0
       },
       {
         "category": "pathtraver",
         "cwe": 22,
         "covered": true,
-        "truePositives": 123,
-        "falsePositives": 112,
-        "trueNegatives": 23,
-        "falseNegatives": 10
+        "truePositives": 133,
+        "falsePositives": 12,
+        "trueNegatives": 123,
+        "falseNegatives": 0
       },
       {
         "category": "securecookie",
@@ -84,8 +85,8 @@
         "cwe": 89,
         "covered": true,
         "truePositives": 272,
-        "falsePositives": 212,
-        "trueNegatives": 20,
+        "falsePositives": 11,
+        "trueNegatives": 221,
         "falseNegatives": 0
       },
       {
@@ -93,8 +94,8 @@
         "cwe": 501,
         "covered": true,
         "truePositives": 33,
-        "falsePositives": 14,
-        "trueNegatives": 29,
+        "falsePositives": 2,
+        "trueNegatives": 41,
         "falseNegatives": 50
       },
       {
@@ -111,8 +112,8 @@
         "cwe": 643,
         "covered": true,
         "truePositives": 15,
-        "falsePositives": 16,
-        "trueNegatives": 4,
+        "falsePositives": 1,
+        "trueNegatives": 19,
         "falseNegatives": 0
       },
       {
@@ -120,12 +121,12 @@
         "cwe": 79,
         "covered": true,
         "truePositives": 237,
-        "falsePositives": 179,
-        "trueNegatives": 30,
+        "falsePositives": 12,
+        "trueNegatives": 197,
         "falseNegatives": 9
       }
     ],
-    "runtimeMs": 14174
+    "runtimeMs": 8496
   },
   "thresholds": {
     "maxPrecisionDrop": 0.005,
@@ -134,9 +135,9 @@
     "maxYoudenDrop": 0.01
   },
   "baselineNotes": {
-    "build": "fresh final macOS arm64 debug CLI with default grammars and server feature; binary checksum is authoritative",
+    "build": "release macOS arm64 CLI with default features, from a clean working tree; the binary checksum is authoritative",
     "purpose": "pinned per-category detection baseline; timing is not a cross-host performance budget",
-    "source": "record-quality-benchmark.mjs actual final CLI run; existing baseline gates passed and every category retained its exact TP/FN counts before refresh",
-    "improvement": "35 fewer false positives across the same 2740 pinned cases; complete before/after receipts retained in benchmarks/results/alert-quality-2026-10-09.json"
+    "source": "record-quality-benchmark.mjs run on 2026-12-14",
+    "improvement": "replaces 1,346 / 689 / 636 / 69 from 2026-10-09 after Java value proofs, cross-file calls and the branch-overwrite fix"
   }
 }

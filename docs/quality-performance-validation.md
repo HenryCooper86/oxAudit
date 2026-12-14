@@ -67,9 +67,9 @@ interprocedural taint analyzer, and the internal corpus's perfect score does not
 describe OWASP performance.
 
 A local measurement on 2026-12-09, after the Java value-proof work described in
-the changelog, passed against this baseline. Covered totals were 1,356 true
+the changelog, passed against the 2026-10-09 baseline. Covered totals were 1,356 true
 positives, 267 false positives, 1,058 true negatives and 59 false negatives,
-compared with 1,346 / 689 / 636 / 69 in the committed baseline. Path traversal had
+compared with 1,346 / 689 / 636 / 69 in that baseline. Path traversal had
 regressed from 112 to 132 false positives on `main` before this work, because
 unresolved values are now reported as unknown rather than cleared. Resolving those
 values removed the regression. By category, false positives were:
@@ -98,8 +98,11 @@ Most remaining command-injection false positives are not about other files:
 - 15 build the command with `new ProcessBuilder()` and a later `pb.command(...)`.
 - 15 run the path `getInsecureOSCommandString` resolves from the class path.
 
-The committed baseline is unchanged; raising it needs a reviewed measurement from
-a clean working tree.
+The committed Java baseline was raised to these numbers on 2026-12-14, measured
+from a clean working tree: 1,356 / 116 / 1,209 / 59. Until then the gate still
+compared with 2026-10-09 (1,346 / 689 / 636 / 69), so most of the gain could
+have been lost without failing. The workflow now also runs on pull requests that
+change detection.
 
 ### Python suite
 
