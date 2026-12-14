@@ -12,10 +12,10 @@
     "creationMethod": "authored"
   },
   "counts": {
-    "fixtures": 243,
-    "positives": 112,
-    "negatives": 131,
-    "rules": 87
+    "fixtures": 299,
+    "positives": 140,
+    "negatives": 159,
+    "rules": 112
   },
   "targets": [
     {
@@ -2768,6 +2768,187 @@
       "expectedAbsent": []
     },
     {
+      "id": "js-jwt-none.negative.one-algorithm",
+      "inputPath": "source/js-jwt-none__negative__one-algorithm.js",
+      "inputSha256": "bea3117438de3059e88aa6471aeb943aaf7e4d0bc582efd009972d3286bb69af",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-jwt-none",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-jwt-none"
+        }
+      ]
+    },
+    {
+      "id": "js-jwt-none.positive.none-listed",
+      "inputPath": "source/js-jwt-none__positive__none-listed.js",
+      "inputSha256": "97b042fb09a8ca58b38fc1d191de1274328a8faa15d49da488cc96a6608c7873",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-jwt-none",
+      "expected": [
+        {
+          "ruleId": "js-jwt-none",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-nosql-operator.negative.converted-fields",
+      "inputPath": "source/js-nosql-operator__negative__converted-fields.js",
+      "inputSha256": "2a11f47e0860866b3809a76ba503520ea9806bc6813dc48eba1c3d8f89b206ac",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-nosql-operator",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-nosql-operator"
+        }
+      ]
+    },
+    {
+      "id": "js-nosql-operator.positive.whole-body",
+      "inputPath": "source/js-nosql-operator__positive__whole-body.js",
+      "inputSha256": "7ad1343a8d6d5f0a63f0851f123d5b58677acc990a69a9d69229b9715f64dbe9",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-nosql-operator",
+      "expected": [
+        {
+          "ruleId": "js-nosql-operator",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-nosql-where.negative.operators",
+      "inputPath": "source/js-nosql-where__negative__operators.js",
+      "inputSha256": "b80c7f00930342723d4942f28856efbfc00156f53759a9e800f30a78d21593b9",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-nosql-where",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-nosql-where"
+        }
+      ]
+    },
+    {
+      "id": "js-nosql-where.positive.joined-id",
+      "inputPath": "source/js-nosql-where__positive__joined-id.js",
+      "inputSha256": "b3fc949ad40b0e6415c858adda52200cec02f473e6b29795cdf0c0c8a3d6f1bd",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-nosql-where",
+      "expected": [
+        {
+          "ruleId": "js-nosql-where",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-open-redirect.negative.allow-list",
+      "inputPath": "source/js-open-redirect__negative__allow-list.js",
+      "inputSha256": "4d9c4d8dd37dc769f1daeb4266ff9b51faf510668e43ff2584b921f098caf02a",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-open-redirect",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-open-redirect"
+        }
+      ]
+    },
+    {
+      "id": "js-open-redirect.negative.fixed-host",
+      "inputPath": "source/js-open-redirect__negative__fixed-host.js",
+      "inputSha256": "de4ac10152bd882adb65cb470b0077946eb7a33b7902fba3c460647d94384616",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-open-redirect",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-open-redirect"
+        }
+      ]
+    },
+    {
+      "id": "js-open-redirect.positive.return-url",
+      "inputPath": "source/js-open-redirect__positive__return-url.js",
+      "inputSha256": "6a2016b753c9b83fb7bf264244009715d32fdee5a562db1c4b03551c1f797ad6",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-open-redirect",
+      "expected": [
+        {
+          "ruleId": "js-open-redirect",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-path-request.negative.checked",
+      "inputPath": "source/js-path-request__negative__checked.js",
+      "inputSha256": "d37957818b3abee3bb7ca91bb13bf6b0b0bde919b40ff81aa8962890239fd5ed",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-path-request",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-path-request"
+        }
+      ]
+    },
+    {
+      "id": "js-path-request.positive.built-earlier",
+      "inputPath": "source/js-path-request__positive__built-earlier.js",
+      "inputSha256": "5b44b0cebc66528a06943a9f04fe68fab740721393d7cdc28a6fdf4413bd5deb",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-path-request",
+      "expected": [
+        {
+          "ruleId": "js-path-request",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
       "id": "js-path-traversal.negative.fixed-path",
       "inputPath": "source/js-path-traversal__negative__fixed-path.js",
       "inputSha256": "db85e84683281a9d583f1d946ae50b1f571ff03006adfc60adf64d2d0fd8c68b",
@@ -2795,6 +2976,171 @@
       "expected": [
         {
           "ruleId": "js-path-traversal",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-random-session.negative.delay",
+      "inputPath": "source/js-random-session__negative__delay.js",
+      "inputSha256": "9c91fcca891098a8689b60c38b1b160770207b8158d6b8f6f2fcb2d6809b4663",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-random-session",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-random-session"
+        }
+      ]
+    },
+    {
+      "id": "js-random-session.positive.cookie",
+      "inputPath": "source/js-random-session__positive__cookie.js",
+      "inputSha256": "94b4005cae1327908479570de3ad9dc3b8c36e1625b0ab5871c4ab07b3c9e002",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-random-session",
+      "expected": [
+        {
+          "ruleId": "js-random-session",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-reflected-xss.negative.escaped-and-json",
+      "inputPath": "source/js-reflected-xss__negative__escaped-and-json.js",
+      "inputSha256": "3b404e67b7511624513623a223bdac2a3a00bbce19805c36a1b3cff029d2df25",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-reflected-xss",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-reflected-xss"
+        }
+      ]
+    },
+    {
+      "id": "js-reflected-xss.negative.plain-text",
+      "inputPath": "source/js-reflected-xss__negative__plain-text.js",
+      "inputSha256": "d34ec6974a442ffab3578ffabc8dfc32562a8eacd880235c6192f7bffd1dd530",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-reflected-xss",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-reflected-xss"
+        }
+      ]
+    },
+    {
+      "id": "js-reflected-xss.positive.greeting",
+      "inputPath": "source/js-reflected-xss__positive__greeting.js",
+      "inputSha256": "d4035074b66793ef44b26e5751e4154f43b50bb4cb24e3165582544ee1436896",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-reflected-xss",
+      "expected": [
+        {
+          "ruleId": "js-reflected-xss",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-sql-built.negative.bound-values",
+      "inputPath": "source/js-sql-built__negative__bound-values.js",
+      "inputSha256": "517405093b951952d99d5500c148631f8ae499b17ff6669fd0a51c6373cea427",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-sql-built",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-sql-built"
+        }
+      ]
+    },
+    {
+      "id": "js-sql-built.positive.query-in-variable",
+      "inputPath": "source/js-sql-built__positive__query-in-variable.js",
+      "inputSha256": "0faea136b173384bc7eb4089b486fe706e7b0844fbb26065d7de5b63427414c5",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-sql-built",
+      "expected": [
+        {
+          "ruleId": "js-sql-built",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-sql-built.positive.template-literal",
+      "inputPath": "source/js-sql-built__positive__template-literal.js",
+      "inputSha256": "9c2a5ba399d408ee1336b90d129a4818c90ccce19b6f804da555e6bbbef90e2b",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-sql-built",
+      "expected": [
+        {
+          "ruleId": "js-sql-built",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-sql-concat.negative.other-run",
+      "inputPath": "source/js-sql-concat__negative__other-run.js",
+      "inputSha256": "0b0c9bb854803d45fe318c826e90043880a69b89ea93b2fe26fc888982c91878",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-sql-concat",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-sql-concat"
+        }
+      ]
+    },
+    {
+      "id": "js-sql-concat.positive.concatenated-query",
+      "inputPath": "source/js-sql-concat__positive__concatenated-query.js",
+      "inputSha256": "2593455e434906bb471d35effa36a5802e30c009e09ea0ea2a40b08c08458d7c",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-sql-concat",
+      "expected": [
+        {
+          "ruleId": "js-sql-concat",
           "minimum": 1
         }
       ],
@@ -2861,6 +3207,72 @@
       "expected": [
         {
           "ruleId": "js-ssrf",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-template-injection.negative.values-as-data",
+      "inputPath": "source/js-template-injection__negative__values-as-data.js",
+      "inputSha256": "e2550fab19bb62073bcce9ce4091eb9dc21abe0b6450bb66a2de8b4457adf5b0",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-template-injection",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-template-injection"
+        }
+      ]
+    },
+    {
+      "id": "js-template-injection.positive.compiled-body",
+      "inputPath": "source/js-template-injection__positive__compiled-body.js",
+      "inputSha256": "6d946c7f3d0e9342706a30ffc3b9db8da8cf5bf9a0a3c485a097b45e89fc7d44",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-template-injection",
+      "expected": [
+        {
+          "ruleId": "js-template-injection",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "js-tls-verify-disabled.negative.private-ca",
+      "inputPath": "source/js-tls-verify-disabled__negative__private-ca.js",
+      "inputSha256": "5e85f0fc66d8c822d47d735887b99b7b21d80de1153717a565e6f8e98433d3fa",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-tls-verify-disabled",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "js-tls-verify-disabled"
+        }
+      ]
+    },
+    {
+      "id": "js-tls-verify-disabled.positive.agent",
+      "inputPath": "source/js-tls-verify-disabled__positive__agent.js",
+      "inputSha256": "7527c48178d1fac2cc1309f6544f41d5eb69f04488d1c6960e3009a0dae4cae7",
+      "language": "javascript",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "js-tls-verify-disabled",
+      "expected": [
+        {
+          "ruleId": "js-tls-verify-disabled",
           "minimum": 1
         }
       ],
@@ -3214,6 +3626,39 @@
       "expectedAbsent": []
     },
     {
+      "id": "py-debug-server.negative.asyncio-debug",
+      "inputPath": "source/py-debug-server__negative__asyncio-debug.py",
+      "inputSha256": "df8e696409b00c30ecfdb2bb05738b5ed2ed323c74ab8cff0a481b2145965ed8",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-debug-server",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-debug-server"
+        }
+      ]
+    },
+    {
+      "id": "py-debug-server.positive.run-debug",
+      "inputPath": "source/py-debug-server__positive__run-debug.py",
+      "inputSha256": "06b5053837b9cb4027138544efc7380304e9e1e873a6bb2ad7cd77175d791648",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-debug-server",
+      "expected": [
+        {
+          "ruleId": "py-debug-server",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
       "id": "py-eval.negative.dataframe-method",
       "inputPath": "source/py-eval__negative__dataframe-method.py",
       "inputSha256": "7e7031619f4c6a01c26ec018df737b49347e8deea8bcd27837953042352adbe0",
@@ -3329,6 +3774,171 @@
       "expectedAbsent": []
     },
     {
+      "id": "py-jwt-unverified.negative.verified",
+      "inputPath": "source/py-jwt-unverified__negative__verified.py",
+      "inputSha256": "2b35ab657b6b47deae3fdd04218825a21faa58e935e453889588d2bb3f61c0ed",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-jwt-unverified",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-jwt-unverified"
+        }
+      ]
+    },
+    {
+      "id": "py-jwt-unverified.positive.signature-off",
+      "inputPath": "source/py-jwt-unverified__positive__signature-off.py",
+      "inputSha256": "251d9821ba5979a393e6d55a234913f755508f7140bb729d0841a823dcc7f874",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-jwt-unverified",
+      "expected": [
+        {
+          "ruleId": "py-jwt-unverified",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-ldap3-filter.negative.escaped",
+      "inputPath": "source/py-ldap3-filter__negative__escaped.py",
+      "inputSha256": "8e1d77aabb194b247ed167631c6a53d47b4f9693a321434045fb8024db7be4fa",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-ldap3-filter",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-ldap3-filter"
+        }
+      ]
+    },
+    {
+      "id": "py-ldap3-filter.positive.uid-filter",
+      "inputPath": "source/py-ldap3-filter__positive__uid-filter.py",
+      "inputSha256": "4597fef2923c7c9e874e29dfa5adebb4381ff5fcd4d366d57cdb5c5e511f2e15",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-ldap3-filter",
+      "expected": [
+        {
+          "ruleId": "py-ldap3-filter",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-lxml-entities.negative.entities-off",
+      "inputPath": "source/py-lxml-entities__negative__entities-off.py",
+      "inputSha256": "bead5ad926835b4d172d7ec76d47896a8ee1a1a682660ec5f32abce1d2d7c5d8",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-lxml-entities",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-lxml-entities"
+        }
+      ]
+    },
+    {
+      "id": "py-lxml-entities.positive.entities-on",
+      "inputPath": "source/py-lxml-entities__positive__entities-on.py",
+      "inputSha256": "5d755995066d525ef1684d955f90de335e49268c96c3a674ad38aeeb1ac0a08c",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-lxml-entities",
+      "expected": [
+        {
+          "ruleId": "py-lxml-entities",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-open-redirect.negative.fixed-or-checked",
+      "inputPath": "source/py-open-redirect__negative__fixed-or-checked.py",
+      "inputSha256": "5caedd23a57ac355ffef33d8e0795d27834981b2800612ae327851c49f00f5c8",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-open-redirect",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-open-redirect"
+        }
+      ]
+    },
+    {
+      "id": "py-open-redirect.positive.next-url",
+      "inputPath": "source/py-open-redirect__positive__next-url.py",
+      "inputSha256": "d382bddb0110ab0b2593af1da9a894b014dd076e26bae5e51812bf6f64e0cf46",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-open-redirect",
+      "expected": [
+        {
+          "ruleId": "py-open-redirect",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-path-request.negative.checked-or-reduced",
+      "inputPath": "source/py-path-request__negative__checked-or-reduced.py",
+      "inputSha256": "d5e3fcf866831360b8afd29b582be64f56aafa8c96e499122c4338ab5a8f45d5",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-path-request",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-path-request"
+        }
+      ]
+    },
+    {
+      "id": "py-path-request.positive.joined-earlier",
+      "inputPath": "source/py-path-request__positive__joined-earlier.py",
+      "inputSha256": "c60c1eecd407b5e01ea19ffc8df99f485f3ae5d008d3b0aad096c7b906410439",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-path-request",
+      "expected": [
+        {
+          "ruleId": "py-path-request",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
       "id": "py-path-traversal.negative.caller-supplied-path",
       "inputPath": "source/py-path-traversal__negative__caller-supplied-path.py",
       "inputSha256": "a5eacc1753b4cd6f6bfd33ee1b6697d9e15699fcbb20b7da346fc6838e7b4958",
@@ -3372,6 +3982,155 @@
       "expected": [
         {
           "ruleId": "py-path-traversal",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-random-session.negative.system-random",
+      "inputPath": "source/py-random-session__negative__system-random.py",
+      "inputSha256": "e1d1809ccaac3eb2edbb55d5efe00b7fba245827486f0446718616772ad2142f",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-random-session",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-random-session"
+        }
+      ]
+    },
+    {
+      "id": "py-random-session.positive.visitor-cookie",
+      "inputPath": "source/py-random-session__positive__visitor-cookie.py",
+      "inputSha256": "599d117b0229b3ffd364508cd59b59fe2d0fc388d0ab9bf4a5975fb079ff5064",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-random-session",
+      "expected": [
+        {
+          "ruleId": "py-random-session",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-reflected-xss.negative.escaped-and-json",
+      "inputPath": "source/py-reflected-xss__negative__escaped-and-json.py",
+      "inputSha256": "8173b4cc7b40037d861b0610e982994c375a85d4f52386ff9b32529dcebd3b6f",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-reflected-xss",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-reflected-xss"
+        }
+      ]
+    },
+    {
+      "id": "py-reflected-xss.positive.flask-view",
+      "inputPath": "source/py-reflected-xss__positive__flask-view.py",
+      "inputSha256": "68ae87f8e1903bef23462b36f52ca3441eaead6acb208533ed0aa7d534f21695",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-reflected-xss",
+      "expected": [
+        {
+          "ruleId": "py-reflected-xss",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-shell-arguments.negative.direct-program",
+      "inputPath": "source/py-shell-arguments__negative__direct-program.py",
+      "inputSha256": "55d597fa310ddf339ea237c35eb89ebe5254319ef8260eaad5d710974c152028",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-shell-arguments",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-shell-arguments"
+        }
+      ]
+    },
+    {
+      "id": "py-shell-arguments.positive.collected-list",
+      "inputPath": "source/py-shell-arguments__positive__collected-list.py",
+      "inputSha256": "30bb245a0bd82f97a1e582d605f4bd02750790cb8b9ca79242f0622e53864111",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-shell-arguments",
+      "expected": [
+        {
+          "ruleId": "py-shell-arguments",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-sql-built.negative.bound-values",
+      "inputPath": "source/py-sql-built__negative__bound-values.py",
+      "inputSha256": "f1ce13755229ec3643e936a4809364c2c4294309315b50c508ca1c22d3e573cd",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-sql-built",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-sql-built"
+        }
+      ]
+    },
+    {
+      "id": "py-sql-built.positive.query-in-variable",
+      "inputPath": "source/py-sql-built__positive__query-in-variable.py",
+      "inputSha256": "1fab3022c208c56342723114f117d017892f4ac141a4cde32694f006a1e7b966",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-sql-built",
+      "expected": [
+        {
+          "ruleId": "py-sql-built",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-sql-built.positive.text-wrapper",
+      "inputPath": "source/py-sql-built__positive__text-wrapper.py",
+      "inputSha256": "0e40d51138593aa0d0cc0e12059ee3f0050de93ded50baf17298b7b797892247",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-sql-built",
+      "expected": [
+        {
+          "ruleId": "py-sql-built",
           "minimum": 1
         }
       ],
@@ -3476,6 +4235,23 @@
       ]
     },
     {
+      "id": "py-subprocess-shell.positive.command-built-in-steps",
+      "inputPath": "source/py-subprocess-shell__positive__command-built-in-steps.py",
+      "inputSha256": "fe1b88cc064ad2d0bdf8038bd84dba8228dd19056ce7921aec0d8af44ef16963",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-subprocess-shell",
+      "expected": [
+        {
+          "ruleId": "py-subprocess-shell",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
       "id": "py-subprocess-shell.positive.html-escape-is-not-shell-escape",
       "inputPath": "source/py-subprocess-shell__positive__html-escape-is-not-shell-escape.py",
       "inputSha256": "5becf06afad121ed9688594c7c6c8da35828f5e1f810d7876443b66e6ccbb226",
@@ -3527,6 +4303,72 @@
       "expectedAbsent": []
     },
     {
+      "id": "py-template-injection.negative.value-as-variable",
+      "inputPath": "source/py-template-injection__negative__value-as-variable.py",
+      "inputSha256": "2dec729af3df9b32715a2274527192b9262654dfddeefbb467a2832c3e69d66a",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-template-injection",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-template-injection"
+        }
+      ]
+    },
+    {
+      "id": "py-template-injection.positive.greeting",
+      "inputPath": "source/py-template-injection__positive__greeting.py",
+      "inputSha256": "46c6e2f1498dadef22ec968799f15d12e7d9bfefd47a96ee6d70cd69e11e2af1",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-template-injection",
+      "expected": [
+        {
+          "ruleId": "py-template-injection",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-trust-boundary.negative.fixed-key",
+      "inputPath": "source/py-trust-boundary__negative__fixed-key.py",
+      "inputSha256": "b017ec1d9919d41b69b6aa80251bb5d70f2ce8f6b287a92235b356fca581b4c8",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-trust-boundary",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-trust-boundary"
+        }
+      ]
+    },
+    {
+      "id": "py-trust-boundary.positive.request-key",
+      "inputPath": "source/py-trust-boundary__positive__request-key.py",
+      "inputSha256": "01e5857e5d28c13ff3e38ba119b3a57ec69eaa572be060d8daaf6e1c4d66f3b6",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-trust-boundary",
+      "expected": [
+        {
+          "ruleId": "py-trust-boundary",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
       "id": "py-weak-hash.negative.in-comment",
       "inputPath": "source/py-weak-hash__negative__in-comment.py",
       "inputSha256": "b6b29988697b1d39e86997778ca1d2bfa7cd670562a8c30cfa362b85d68344a4",
@@ -3541,6 +4383,72 @@
           "ruleId": "py-weak-hash"
         }
       ]
+    },
+    {
+      "id": "py-xpath-compile.negative.variable",
+      "inputPath": "source/py-xpath-compile__negative__variable.py",
+      "inputSha256": "940671dd8d7b8bfde9701e9d4f400cf447dc50115028de061829842931c695fe",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-xpath-compile",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-xpath-compile"
+        }
+      ]
+    },
+    {
+      "id": "py-xpath-compile.positive.quoted-name",
+      "inputPath": "source/py-xpath-compile__positive__quoted-name.py",
+      "inputSha256": "e27cb5c1dab260f2c65d50106df3d4b1f37b09ebbce68439bdde8c2736238e42",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-xpath-compile",
+      "expected": [
+        {
+          "ruleId": "py-xpath-compile",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
+    },
+    {
+      "id": "py-xpath-injection.negative.bound-variable",
+      "inputPath": "source/py-xpath-injection__negative__bound-variable.py",
+      "inputSha256": "488604919226d852bd444a7a973b0f85bf41911cb84fb95b3db88c2a54543988",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-xpath-injection",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-xpath-injection"
+        }
+      ]
+    },
+    {
+      "id": "py-xpath-injection.positive.quoted-name",
+      "inputPath": "source/py-xpath-injection__positive__quoted-name.py",
+      "inputSha256": "ca979b175ff47e2b4911837cf85eccdfd3614143b4a1cf101816d1fe9aa4a246",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-xpath-injection",
+      "expected": [
+        {
+          "ruleId": "py-xpath-injection",
+          "minimum": 1
+        }
+      ],
+      "expectedAbsent": []
     },
     {
       "id": "py-xxe.negative.defused-parser",
@@ -3559,9 +4467,25 @@
       ]
     },
     {
+      "id": "py-xxe.negative.stdlib-defaults",
+      "inputPath": "source/py-xxe__negative__stdlib-defaults.py",
+      "inputSha256": "14c80aaa3f4fcd0a1b6d142da320f87e13167fffbc56eb04bd0191158b3ddba8",
+      "language": "python",
+      "scannerFamilies": [
+        "source-pattern"
+      ],
+      "ruleId": "py-xxe",
+      "expected": [],
+      "expectedAbsent": [
+        {
+          "ruleId": "py-xxe"
+        }
+      ]
+    },
+    {
       "id": "py-xxe.positive.stdlib-parser",
       "inputPath": "source/py-xxe__positive__stdlib-parser.py",
-      "inputSha256": "30acc42de3524346dccc463c62e7a4dc8a1f94663b9f65b43bce746a0910ce45",
+      "inputSha256": "9869b9a0bd210329ee2d180fa9ab9f0a9b5cee88dc11d2e2a59b1ec93f4af3b2",
       "language": "python",
       "scannerFamilies": [
         "source-pattern"

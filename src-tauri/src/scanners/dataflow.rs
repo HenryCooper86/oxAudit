@@ -92,7 +92,8 @@ const CALL_IS_THE_DEFECT: &[&str] = &[
     // `cookie.setSecure(false)` is the defect *because* its argument is the
     // constant false. Reading that as "nobody can choose this value" would
     // suppress every instance of it.
-    "CWE-614",
+    "CWE-614", // `debug=True` and `verify_signature: False` likewise.
+    "CWE-489", "CWE-347",
 ];
 
 /// Is this weakness about the call itself rather than its input?
@@ -163,6 +164,12 @@ const SANITIZERS: &[Sanitizer] = &[
         receivers: None,
         neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
     },
+    // A count is a number whatever was counted: `"?, " * len(ids)`.
+    Sanitizer {
+        name: "len",
+        receivers: None,
+        neutralizes: &["CWE-95", "CWE-94", "CWE-78", "CWE-89"],
+    },
     // Accepts literals only; cannot evaluate code.
     Sanitizer {
         name: "literal_eval",
@@ -175,6 +182,22 @@ const SANITIZERS: &[Sanitizer] = &[
         receivers: Some(&["shlex", "pipes", "shellescape"]),
         neutralizes: &["CWE-78"],
     },
+    // Percent-encoding leaves no separator, quote or angle bracket behind.
+    Sanitizer {
+        name: "quote",
+        receivers: Some(&["parse", "urllib"]),
+        neutralizes: &["CWE-79", "CWE-22", "CWE-601"],
+    },
+    Sanitizer {
+        name: "quote_plus",
+        receivers: Some(&["parse", "urllib"]),
+        neutralizes: &["CWE-79", "CWE-22", "CWE-601"],
+    },
+    Sanitizer {
+        name: "encodeURIComponent",
+        receivers: None,
+        neutralizes: &["CWE-79", "CWE-22", "CWE-601"],
+    },
     Sanitizer {
         name: "escapeshellarg",
         receivers: None,
@@ -185,6 +208,62 @@ const SANITIZERS: &[Sanitizer] = &[
         name: "escapeHtml",
         receivers: None,
         neutralizes: &["CWE-79"],
+    },
+    Sanitizer {
+        name: "escape",
+        receivers: Some(&[
+            "html",
+            "markupsafe",
+            "flask",
+            "cgi",
+            "validator",
+            "_",
+            "he",
+            "Markup",
+        ]),
+        neutralizes: &["CWE-79"],
+    },
+    Sanitizer {
+        name: "conditional_escape",
+        receivers: None,
+        neutralizes: &["CWE-79"],
+    },
+    Sanitizer {
+        name: "escapeHTML",
+        receivers: None,
+        neutralizes: &["CWE-79"],
+    },
+    Sanitizer {
+        name: "sanitizeHtml",
+        receivers: None,
+        neutralizes: &["CWE-79"],
+    },
+    Sanitizer {
+        name: "clean",
+        receivers: Some(&["bleach", "nh3"]),
+        neutralizes: &["CWE-79"],
+    },
+    // Driver escaping for a value inside quotes, which is how these are used.
+    Sanitizer {
+        name: "escape",
+        receivers: Some(&["mysql", "connection", "pool", "SqlString", "sqlstring"]),
+        neutralizes: &["CWE-89"],
+    },
+    Sanitizer {
+        name: "escape_filter_chars",
+        receivers: None,
+        neutralizes: &["CWE-90"],
+    },
+    Sanitizer {
+        name: "escape_dn_chars",
+        receivers: None,
+        neutralizes: &["CWE-90"],
+    },
+    // Both return one path component with every directory removed.
+    Sanitizer {
+        name: "secure_filename",
+        receivers: None,
+        neutralizes: &["CWE-22"],
     },
     Sanitizer {
         name: "sanitize",
@@ -241,15 +320,26 @@ const SANITIZERS: &[Sanitizer] = &[
 
 /// Does this call neutralize `sink_cwe`, or something else?
 fn sanitizes(name: &str, receiver: Option<&str>, sink_cwe: Option<&str>) -> Taint {
-    let Some(entry) = SANITIZERS.iter().find(|entry| entry.name == name) else {
+    // One name can belong to several libraries: `shlex.quote` and
+    // `urllib.parse.quote` protect different sinks, so the receiver decides.
+    // A bare call could be any of them and takes the first that covers the sink.
+    let mut entries = SANITIZERS.iter().filter(|entry| {
+        entry.name == name
+            && match (entry.receivers, receiver) {
+                (Some(allowed), Some(recv)) => {
+                    let leaf = recv.rsplit('.').next().unwrap_or(recv);
+                    allowed.iter().any(|ok| ok.eq_ignore_ascii_case(leaf))
+                }
+                _ => true,
+            }
+    });
+    let Some(first) = entries.next() else {
         return Taint::Unknown;
     };
-    if let (Some(allowed), Some(recv)) = (entry.receivers, receiver) {
-        let leaf = recv.rsplit('.').next().unwrap_or(recv);
-        if !allowed.iter().any(|ok| ok.eq_ignore_ascii_case(leaf)) {
-            return Taint::Unknown;
-        }
-    }
+    let entry = std::iter::once(first)
+        .chain(entries)
+        .find(|entry| sink_cwe.is_some_and(|cwe| entry.neutralizes.contains(&cwe)))
+        .unwrap_or(first);
     match sink_cwe {
         Some(cwe) if entry.neutralizes.contains(&cwe) => Taint::Sanitized { by: entry.name },
         // A recognised transform that does not cover this weakness. Worth
@@ -296,6 +386,23 @@ const TAINTED_ROOTS: &[&str] = &[
     "_FILES",
     "_SERVER",
 ];
+
+/// Roots that are also everyday variable names.
+///
+/// `query = "SELECT 1"` is a constant whatever it is called. These count as
+/// input only when the function does not say what they hold.
+const AMBIGUOUS_ROOTS: &[&str] = &["ctx", "context", "event", "params", "query", "body"];
+
+/// Is `name` input by convention, with nothing in this function to contradict
+/// the convention?
+fn is_tainted_root(name: &str, function: Option<Node<'_>>, source: &str, before: usize) -> bool {
+    TAINTED_ROOTS.contains(&name)
+        && !(AMBIGUOUS_ROOTS.contains(&name)
+            && function.is_some_and(|function| {
+                !is_parameter(function, source, name)
+                    && !bindings_of(function, source, name, None, before).is_empty()
+            }))
+}
 
 /// Calls that return attacker-controlled data.
 const TAINTED_CALLS: &[&str] = &[
@@ -709,6 +816,15 @@ pub struct Scope<'a> {
     bound: Option<Bound<'a>>,
     /// Calls already being followed on this path.
     calls: usize,
+    /// Follow only the attacker's own text.
+    ///
+    /// Most rules ask "could this be dangerous?" and keep what they cannot
+    /// decide. A rule about a call every application makes, such as
+    /// `res.send(page)`, has to ask the opposite: is this provably the text a
+    /// request carried? `render(template, name)` contains the request's value
+    /// and is not the request's value, so a call only passes its input on
+    /// when it is known to keep the text.
+    strict: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -728,7 +844,132 @@ impl<'a> Scope<'a> {
             ..Self::default()
         }
     }
+
+    /// Classify for a rule that reports proven request text only.
+    pub fn strict() -> Self {
+        Self {
+            strict: true,
+            ..Self::default()
+        }
+    }
 }
+
+/// What a request object holds that its sender wrote.
+///
+/// `req.user`, `request.session` and `req.method` are on the same object and
+/// are the server's, so a strict reading needs the member, not just the root.
+const REQUEST_INPUT_MEMBERS: &[&str] = &[
+    "query",
+    "body",
+    "params",
+    "param",
+    "cookies",
+    "signedCookies",
+    "headers",
+    "header",
+    "args",
+    "form",
+    "values",
+    "json",
+    "get_json",
+    "data",
+    "get_data",
+    "files",
+    "GET",
+    "POST",
+    "COOKIES",
+    "query_params",
+    "query_string",
+    "path_params",
+    "view_args",
+    "rawBody",
+    "get",
+];
+
+/// Roots a strict reading accepts. `query` or `body` alone could be anything.
+const REQUEST_ROOTS: &[&str] = &["req", "request", "flask_request", "ctx"];
+
+/// Is this member chain request text: `req.query.name`, `request.args`?
+fn is_request_input(chain: Node<'_>, source: &str) -> bool {
+    let mut text = text(chain, source)
+        .split(['.', '[', '('])
+        .map(|part| part.trim_matches(['?', ' ', '\n', '!']));
+    text.next()
+        .is_some_and(|root| REQUEST_ROOTS.contains(&root))
+        && text.next().is_some_and(|member| {
+            // Koa and Express both nest the raw request once more.
+            REQUEST_INPUT_MEMBERS.contains(&member)
+                || (member == "request"
+                    && text
+                        .next()
+                        .is_some_and(|member| REQUEST_INPUT_MEMBERS.contains(&member)))
+        })
+}
+
+/// Methods whose result is text taken from the receiver.
+const TEXT_METHODS: &[&str] = &[
+    "strip",
+    "lstrip",
+    "rstrip",
+    "split",
+    "splitlines",
+    "lower",
+    "upper",
+    "title",
+    "capitalize",
+    "replace",
+    "format",
+    "join",
+    "decode",
+    "encode",
+    "get",
+    "pop",
+    "concat",
+    "trim",
+    "trimStart",
+    "trimEnd",
+    "slice",
+    "substring",
+    "substr",
+    "toString",
+    "toLowerCase",
+    "toUpperCase",
+    "repeat",
+    "padStart",
+    "padEnd",
+    "at",
+    "charAt",
+    "removeprefix",
+    "removesuffix",
+];
+
+/// Calls whose result is text taken from an argument.
+const TEXT_FROM_ARGUMENTS: &[&str] = &[
+    "format",
+    "join",
+    "replace",
+    "concat",
+    "str",
+    "String",
+    "unquote",
+    "unquote_plus",
+    "b64decode",
+    "urlsafe_b64decode",
+    "decodeURIComponent",
+    "decodeURI",
+    "unescape",
+    "Markup",
+    "mark_safe",
+    // A path made from a name still holds the name.
+    "Path",
+    "PurePath",
+    "normpath",
+    "abspath",
+    "realpath",
+    "expanduser",
+    "normalize",
+    "resolve",
+];
 
 /// Calls followed into one another before the classifier stops following.
 #[cfg(feature = "grammar-java")]
@@ -773,10 +1014,40 @@ fn classify_with_depth(
         // Whether the interpolated value is itself attacker-controlled is a
         // separate question this does not try to answer, so it stays Unknown
         // and the finding stands.
-        return if is_interpolated(node) {
-            Taint::Unknown
-        } else {
-            Taint::Constant
+        // What is substituted into it decides, where the grammar shows that.
+        return match interpolated_values(node) {
+            Some(values) if values.is_empty() => Taint::Constant,
+            Some(values) => combine_all(values.into_iter().map(|value| {
+                classify_with_depth(value, source, function, sink_cwe, depth + 1, scope)
+            })),
+            None if is_interpolated(node) => Taint::Unknown,
+            None => Taint::Constant,
+        };
+    }
+
+    // `a if ready else b`, `ready ? a : b`: either branch may be the value.
+    if matches!(kind, "conditional_expression" | "ternary_expression") && is_dynamic(node) {
+        let branches = match (
+            node.child_by_field_name("consequence"),
+            node.child_by_field_name("alternative"),
+        ) {
+            (Some(yes), Some(no)) => Some((yes, no)),
+            // Python labels nothing: value, condition, other value.
+            _ => node.named_child(0).zip(node.named_child(2)),
+        };
+        return match branches {
+            Some((yes, no)) => combine(
+                classify_with_depth(yes, source, function, sink_cwe, depth + 1, scope),
+                classify_with_depth(no, source, function, sink_cwe, depth + 1, scope),
+            ),
+            None => Taint::Unknown,
+        };
+    }
+
+    if matches!(kind, "await" | "await_expression") {
+        return match node.named_child(0) {
+            Some(value) => classify_with_depth(value, source, function, sink_cwe, depth + 1, scope),
+            None => Taint::Unknown,
         };
     }
 
@@ -812,7 +1083,10 @@ fn classify_with_depth(
     }
 
     // A binary expression is constant only if both sides are.
-    if matches!(kind, "binary_expression" | "binary_operator") {
+    if matches!(
+        kind,
+        "binary_expression" | "binary_operator" | "boolean_operator"
+    ) {
         let left = node.child_by_field_name("left");
         let right = node.child_by_field_name("right");
         return match (left, right) {
@@ -829,8 +1103,14 @@ fn classify_with_depth(
     // `req.body.expression` — the root decides.
     if is_member_kind(kind) || matches!(kind, "subscript" | "subscript_expression" | "array_access")
     {
-        if let Some(root) = leftmost_identifier(node, source) {
-            if TAINTED_ROOTS.contains(&root) {
+        if scope.strict {
+            if is_request_input(node, source) {
+                return Taint::Tainted {
+                    origin: Origin::External,
+                };
+            }
+        } else if let Some(root) = leftmost_identifier(node, source) {
+            if is_tainted_root(root, function, source, node.start_byte()) {
                 return Taint::Tainted {
                     origin: Origin::External,
                 };
@@ -847,9 +1127,29 @@ fn classify_with_depth(
         // finding but never hide one.
         let base = member_object(node).or_else(|| node.child_by_field_name("array"));
         if let Some(base) = base {
-            if let tainted @ Taint::Tainted { .. } =
-                classify_with_depth(base, source, function, sink_cwe, depth + 1, scope)
-            {
+            // `m["a"]` is what was stored under `"a"`, not under `"b"`.
+            let key = is_dynamic(node)
+                .then(|| literal_key(node, source))
+                .flatten();
+            let local = function.filter(|function| {
+                key.is_some()
+                    && is_identifier_kind(base.kind())
+                    && !is_parameter(*function, source, text(base, source))
+            });
+            let assessed = match local {
+                Some(function) => resolve_binding(
+                    function,
+                    source,
+                    text(base, source),
+                    key,
+                    node.start_byte(),
+                    sink_cwe,
+                    depth,
+                    scope,
+                ),
+                None => classify_with_depth(base, source, function, sink_cwe, depth + 1, scope),
+            };
+            if let tainted @ Taint::Tainted { .. } = assessed {
                 return tainted;
             }
         }
@@ -859,7 +1159,7 @@ fn classify_with_depth(
         // by whoever launched the program as a compile-time constant, and
         // cleared `fetch(process.env.TARGET_URL)` and
         // `child_process.exec(process.env.CMD)`.
-        if is_environment_read(node, source) {
+        if !scope.strict && is_environment_read(node, source) {
             return Taint::Tainted {
                 origin: Origin::External,
             };
@@ -882,13 +1182,23 @@ fn classify_with_depth(
         return Taint::Unknown;
     }
 
+    if is_call_kind(kind) && is_dynamic(node) && builds_placeholders(node, source) {
+        return Taint::Constant;
+    }
+
     if is_call_kind(kind) {
         // `request.args.get(...)` — the call is rooted at a request object, so
         // whatever it returns came from outside. Checked before the name list
         // because no list of method names covers every framework accessor.
         if let Some(callee) = node.child_by_field_name("function") {
-            if let Some(root) = leftmost_identifier(callee, source) {
-                if TAINTED_ROOTS.contains(&root) {
+            if scope.strict {
+                if is_request_input(callee, source) {
+                    return Taint::Tainted {
+                        origin: Origin::External,
+                    };
+                }
+            } else if let Some(root) = leftmost_identifier(callee, source) {
+                if is_tainted_root(root, function, source, node.start_byte()) {
                     return Taint::Tainted {
                         origin: Origin::External,
                     };
@@ -903,9 +1213,37 @@ fn classify_with_depth(
                 .map(|obj| text(obj, source));
             // Checked before the source list: a value read from input and then
             // coerced to a number is no longer dangerous for this sink.
+            //
+            // Anyone can write a function called `clean`. Bare, it is only
+            // taken for the library's where importing it bare is the idiom:
+            // `from markupsafe import escape`.
+            let anyones = receiver.is_none()
+                && match name {
+                    "clean" => true,
+                    "escape" => !is_dynamic(node),
+                    _ => false,
+                };
             match sanitizes(name, receiver, sink_cwe) {
                 Taint::Unknown => {}
+                _ if anyones => {}
                 assessed => return assessed,
+            }
+            if scope.strict {
+                // Only text the call is known to keep.
+                let receiver = call_receiver(node).filter(|_| TEXT_METHODS.contains(&name));
+                let arguments = if TEXT_FROM_ARGUMENTS.contains(&name) {
+                    own_arguments(node)
+                } else {
+                    Vec::new()
+                };
+                let kept: Vec<_> = receiver.into_iter().chain(arguments).collect();
+                return if kept.is_empty() {
+                    Taint::Unknown
+                } else {
+                    combine_all(kept.into_iter().map(|value| {
+                        classify_with_depth(value, source, function, sink_cwe, depth + 1, scope)
+                    }))
+                };
             }
             if TAINTED_CALLS.contains(&name) {
                 return Taint::Tainted {
@@ -946,6 +1284,9 @@ fn classify_with_depth(
         // unresolvable one falls through to Unknown below, exactly as before,
         // which makes this strictly additive: it can reveal a finding, never
         // hide one.
+        if scope.strict {
+            return Taint::Unknown;
+        }
         let operands = call_receiver(node).into_iter().chain(own_arguments(node));
         for operand in operands {
             if let tainted @ Taint::Tainted { .. } =
@@ -1012,7 +1353,7 @@ fn classify_with_depth(
         // how a request object always arrives. Reading that as
         // `Origin::Parameter` cost every CWE-22 finding in Java, because that
         // class requires a proven external origin.
-        if TAINTED_ROOTS.contains(&name) {
+        if !scope.strict && is_tainted_root(name, function, source, node.start_byte()) {
             return Taint::Tainted {
                 origin: Origin::External,
             };
@@ -1021,6 +1362,16 @@ fn classify_with_depth(
             return Taint::Unknown;
         };
         if formal_parameter {
+            // A web framework fills a route handler's parameters from the URL.
+            match route_parameter(function, source, name) {
+                RouteParameter::Text => {
+                    return Taint::Tainted {
+                        origin: Origin::External,
+                    }
+                }
+                RouteParameter::Number => return sanitizes("int", None, sink_cwe),
+                RouteParameter::No => {}
+            }
             return Taint::Tainted {
                 origin: Origin::Parameter,
             };
@@ -1029,6 +1380,7 @@ fn classify_with_depth(
             function,
             source,
             name,
+            None,
             node.start_byte(),
             sink_cwe,
             depth,
@@ -1037,6 +1389,196 @@ fn classify_with_depth(
     }
 
     Taint::Unknown
+}
+
+/// Is this file JavaScript, TypeScript or Python?
+///
+/// The readings behind this are about those languages' own syntax and
+/// containers. The Java results are measured separately and stay as they are.
+pub(super) fn is_dynamic(node: Node<'_>) -> bool {
+    let language = node.language();
+    #[allow(unused_mut)]
+    let mut dynamic = false;
+    #[cfg(feature = "grammar-python")]
+    {
+        dynamic |= *language == tree_sitter_python::LANGUAGE.into();
+    }
+    #[cfg(feature = "grammar-javascript")]
+    {
+        dynamic |= *language == tree_sitter_javascript::LANGUAGE.into();
+    }
+    #[cfg(feature = "grammar-typescript")]
+    {
+        dynamic |= *language == tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+            || *language == tree_sitter_typescript::LANGUAGE_TSX.into();
+    }
+    let _ = language;
+    dynamic
+}
+
+/// The expressions substituted into a JavaScript template or Python f-string.
+///
+/// `None` for a string whose grammar this does not read. Adjacent Python
+/// literals are one string, and `"SELECT " f"{name}"` hides the substitution
+/// one level down.
+fn interpolated_values<'tree>(node: Node<'tree>) -> Option<Vec<Node<'tree>>> {
+    if !is_dynamic(node) {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut parts = vec![node];
+    while let Some(part) = parts.pop() {
+        let mut cursor = part.walk();
+        for child in part.named_children(&mut cursor) {
+            match child.kind() {
+                "string" if part.kind() == "concatenated_string" => parts.push(child),
+                "interpolation" | "template_substitution" => {
+                    values.extend(
+                        child
+                            .child_by_field_name("expression")
+                            .or_else(|| child.named_child(0)),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(values)
+}
+
+/// `ids.map(() => "?").join(", ")`: one placeholder per value, and none of the
+/// values. It is how a driver wants an `IN (...)` list written.
+fn builds_placeholders(call: Node<'_>, source: &str) -> bool {
+    let mapped = if called_name(call, source) == Some("join") {
+        match call_receiver(call) {
+            Some(receiver) if is_call_kind(receiver.kind()) => receiver,
+            _ => return false,
+        }
+    } else {
+        call
+    };
+    called_name(mapped, source) == Some("map")
+        && own_arguments(mapped).first().is_some_and(|callback| {
+            callback.kind() == "arrow_function"
+                && callback
+                    .child_by_field_name("body")
+                    .is_some_and(|body| is_literal_kind(body.kind()) && !is_interpolated(body))
+        })
+}
+
+/// Is anything substituted into this JavaScript or Python string?
+pub(super) fn has_substitution(node: Node<'_>) -> bool {
+    interpolated_values(node).is_some_and(|values| !values.is_empty())
+}
+
+/// The expression a string starts with: `base` in `` `${base}/path` ``.
+pub(super) fn leading_substitution(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    let first = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "string_start")?;
+    matches!(first.kind(), "interpolation" | "template_substitution")
+        .then(|| {
+            first
+                .child_by_field_name("expression")
+                .or_else(|| first.named_child(0))
+        })
+        .flatten()
+}
+
+/// The literal a subscript or member names: `m["a"]`, `m.a`, `items[0]`.
+fn literal_key<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if let Some(member) = node
+        .child_by_field_name("property")
+        .or_else(|| node.child_by_field_name("attribute"))
+    {
+        return Some(text(member, source));
+    }
+    let key = node
+        .child_by_field_name("index")
+        .or_else(|| node.child_by_field_name("subscript"))?;
+    (is_literal_kind(key.kind()) && !is_interpolated(key))
+        .then(|| text(key, source).trim_matches(['"', '\'']))
+}
+
+enum RouteParameter {
+    /// Filled from the URL or the request, as text.
+    Text,
+    /// Filled from the URL after the framework parsed a number out of it.
+    Number,
+    No,
+}
+
+/// Does a web framework fill this parameter from a request?
+///
+/// Flask and FastAPI bind a handler's parameters by a decorator on the
+/// function, NestJS by a decorator on the parameter itself.
+fn route_parameter(function: Node<'_>, source: &str, name: &str) -> RouteParameter {
+    const ROUTES: &[&str] = &[
+        ".route(",
+        ".get(",
+        ".post(",
+        ".put(",
+        ".patch(",
+        ".delete(",
+        ".websocket(",
+    ];
+    const NEST: &[&str] = &["@Param(", "@Query(", "@Body(", "@Headers("];
+    if !is_dynamic(function) {
+        return RouteParameter::No;
+    }
+    let Some(parameters) = function.child_by_field_name("parameters") else {
+        return RouteParameter::No;
+    };
+    let mut cursor = parameters.walk();
+    let Some(declared) = parameters
+        .named_children(&mut cursor)
+        .find(|parameter| {
+            let target = parameter
+                .child_by_field_name("pattern")
+                .or_else(|| parameter.child_by_field_name("name"))
+                .or_else(|| is_identifier_kind(parameter.kind()).then_some(*parameter))
+                .or_else(|| parameter.named_child(0));
+            target.is_some_and(|target| text(target, source) == name)
+        })
+        .map(|parameter| text(parameter, source))
+    else {
+        return RouteParameter::No;
+    };
+    if NEST.iter().any(|decorator| declared.starts_with(decorator)) {
+        return RouteParameter::Text;
+    }
+    let Some(decorated) = function
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+    else {
+        return RouteParameter::No;
+    };
+    let mut cursor = decorated.walk();
+    let Some(route) = decorated
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "decorator")
+        .map(|decorator| text(decorator, source))
+        .find(|decorator| ROUTES.iter().any(|route| decorator.contains(route)))
+    else {
+        return RouteParameter::No;
+    };
+    // `db: Session = Depends(get_db)` is the application's, not the caller's.
+    if matches!(name, "self" | "cls") || declared.contains("Depends(") {
+        return RouteParameter::No;
+    }
+    let number = ["int", "float", "uuid"]
+        .iter()
+        .any(|kind| route.contains(&format!("<{kind}:{name}>")))
+        || declared.split_once(':').is_some_and(|(_, annotation)| {
+            let annotation = annotation.split('=').next().unwrap_or("").trim();
+            matches!(annotation, "int" | "float" | "bool" | "UUID" | "uuid.UUID")
+        });
+    if number {
+        RouteParameter::Number
+    } else {
+        RouteParameter::Text
+    }
 }
 
 /// Java types whose constructor builds a value from its arguments alone.
@@ -1208,6 +1750,7 @@ fn java_followed(
             arguments: bound,
         }),
         calls: scope.calls + 1,
+        strict: scope.strict,
     };
     let body = method.child_by_field_name("body")?;
     let mut values = Vec::new();
@@ -1431,7 +1974,10 @@ fn is_parameter(function: Node<'_>, source: &str, name: &str) -> bool {
                 }
             }
         }
-        if is_identifier_kind(node.kind()) && text(node, source) == name {
+        if (is_identifier_kind(node.kind())
+            || node.kind() == "shorthand_property_identifier_pattern")
+            && text(node, source) == name
+        {
             any_identifier = true;
         }
     });
@@ -1516,38 +2062,22 @@ fn resolve_string_with_depth(
         // Exactly one reaching definition, or the value is not knowable: a
         // name assigned on two branches has two values and this answers with
         // neither.
-        let mut definitions = Vec::new();
-        collect_definitions(function, source, name, node.start_byte(), &mut definitions);
+        let before = node.start_byte();
+        let mut definitions = bindings_of(function, source, name, None, before);
         if definitions.is_empty() {
             let mut root = function;
             while let Some(parent) = root.parent() {
                 root = parent;
             }
-            collect_definitions(root, source, name, node.start_byte(), &mut definitions);
+            definitions = bindings_of(root, source, name, None, before);
         }
         let [only] = definitions.as_slice() else {
             return None;
         };
-        return resolve_string_with_depth(*only, source, Some(function), config, depth + 1);
+        return resolve_string_with_depth(only.value, source, Some(function), config, depth + 1);
     }
 
     None
-}
-
-fn collect_definitions<'tree>(
-    scope: Node<'tree>,
-    source: &str,
-    name: &str,
-    before: usize,
-    found: &mut Vec<Node<'tree>>,
-) {
-    walk(scope, &mut |node| {
-        if let Some(value) = bound_value(node, source, name) {
-            if value.start_byte() <= before {
-                found.push(value);
-            }
-        }
-    });
 }
 
 /// A string literal's contents, or `None` when it is not one.
@@ -1573,10 +2103,14 @@ fn unquote(literal: &str) -> Option<String> {
 fn bound_value<'tree>(node: Node<'tree>, source: &str, name: &str) -> Option<Node<'tree>> {
     match node.kind() {
         // JavaScript, Java
-        "variable_declarator" => node
-            .child_by_field_name("name")
-            .filter(|target| text(*target, source) == name)
-            .and(node.child_by_field_name("value")),
+        "variable_declarator" => {
+            let target = node.child_by_field_name("name")?;
+            let value = node.child_by_field_name("value")?;
+            if text(target, source) == name {
+                return Some(value);
+            }
+            destructured(target, value, source, name)
+        }
         // C / C++ (`int x = expr;`)
         "init_declarator" => node
             .child_by_field_name("declarator")
@@ -1603,10 +2137,18 @@ fn bound_value<'tree>(node: Node<'tree>, source: &str, name: &str) -> Option<Nod
             .filter(|target| text(*target, source) == name)
             .and(node.child_by_field_name("value")),
         // Python, Go (`=` and `:=`), PHP (`$x = expr`)
-        "assignment" | "assignment_expression" | "short_var_declaration" => node
-            .child_by_field_name("left")
-            .filter(|target| text(*target, source) == name)
-            .and(node.child_by_field_name("right")),
+        // `x += y` keeps what `x` held. Java and C# spell it as an
+        // `assignment_expression`, and `added_values` reads it.
+        "assignment" | "assignment_expression" | "short_var_declaration"
+            if !is_compound_assignment(node, source) =>
+        {
+            let target = node.child_by_field_name("left")?;
+            let value = node.child_by_field_name("right")?;
+            if text(target, source) == name {
+                return Some(value);
+            }
+            destructured(target, value, source, name)
+        }
         // A loop variable is bound to an element of what it iterates.
         // `for (Cookie c : request.getCookies())` makes `c` as attacker-chosen
         // as the array it was drawn from. Java's C-style `for_statement` labels
@@ -1627,11 +2169,177 @@ fn bound_value<'tree>(node: Node<'tree>, source: &str, name: &str) -> Option<Nod
     }
 }
 
+/// `const { id } = req.params`, `a, b = first, second`.
+fn destructured<'tree>(
+    target: Node<'tree>,
+    value: Node<'tree>,
+    source: &str,
+    name: &str,
+) -> Option<Node<'tree>> {
+    if !matches!(
+        target.kind(),
+        "object_pattern" | "array_pattern" | "pattern_list" | "tuple_pattern" | "list_pattern"
+    ) {
+        return None;
+    }
+    let names = |node: Node<'tree>| {
+        let mut found = false;
+        walk(node, &mut |child| {
+            found |= matches!(
+                child.kind(),
+                "identifier" | "shorthand_property_identifier_pattern"
+            ) && text(child, source) == name;
+        });
+        found
+    };
+    let mut cursor = target.walk();
+    let position = target.named_children(&mut cursor).position(names)?;
+    // Two lists of the same length pair up; anything else taints together.
+    let paired = matches!(value.kind(), "expression_list" | "tuple" | "list" | "array")
+        && target.kind() != "object_pattern"
+        && value.named_child_count() == target.named_child_count();
+    if paired {
+        value.named_child(position as _)
+    } else {
+        Some(value)
+    }
+}
+
+/// Is this assignment `+=` or one of its relatives, rather than `=`?
+fn is_compound_assignment(node: Node<'_>, source: &str) -> bool {
+    node.child_by_field_name("operator")
+        .is_some_and(|operator| !matches!(text(operator, source), "=" | ":="))
+}
+
+/// Methods that put their arguments into the container they are called on.
+const ADDING_METHODS: &[&str] = &[
+    "append",
+    "appendleft",
+    "extend",
+    "insert",
+    "add",
+    "push",
+    "unshift",
+    "set",
+    "setdefault",
+    "update",
+    "put",
+];
+
+/// A value this node adds to what `name` already holds, and the key it is
+/// stored under when that is a literal.
+///
+/// `cmd += user` and `argv.append(user)` leave the earlier contents in place.
+/// Reading only plain assignments made `cmd = "ls "; cmd += user` a constant,
+/// and cleared the command injection.
+fn added_values<'tree, 'a>(
+    node: Node<'tree>,
+    source: &'a str,
+    name: &str,
+) -> Vec<(Option<&'a str>, Node<'tree>)> {
+    let value = |field: &str| node.child_by_field_name(field);
+    match node.kind() {
+        "augmented_assignment" | "augmented_assignment_expression" | "assignment_expression"
+            if value("left").is_some_and(|target| text(target, source) == name)
+                && (node.kind() != "assignment_expression"
+                    || is_compound_assignment(node, source)) =>
+        {
+            value("right")
+                .map(|value| (None, value))
+                .into_iter()
+                .collect()
+        }
+        "assignment" | "assignment_expression" if is_dynamic(node) => {
+            let Some((target, stored)) = value("left").zip(value("right")) else {
+                return Vec::new();
+            };
+            let holds = matches!(
+                target.kind(),
+                "subscript" | "subscript_expression" | "member_expression" | "attribute"
+            ) && member_object(target)
+                .is_some_and(|object| text(object, source) == name);
+            if holds {
+                vec![(literal_key(target, source), stored)]
+            } else {
+                Vec::new()
+            }
+        }
+        "call" | "call_expression" if is_dynamic(node) => {
+            let adds = called_name(node, source)
+                .is_some_and(|method| ADDING_METHODS.contains(&method))
+                && call_receiver(node).is_some_and(|receiver| text(receiver, source) == name);
+            if adds {
+                own_arguments(node)
+                    .into_iter()
+                    .map(|value| (None, value))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// One statement that decides what a name holds.
+#[derive(Clone, Copy)]
+pub(super) struct Binding<'tree> {
+    /// The assignment or call.
+    node: Node<'tree>,
+    /// What it stores.
+    pub(super) value: Node<'tree>,
+    /// Whether the earlier contents are gone afterwards.
+    replaces: bool,
+}
+
+/// Everything under `region` that gives `name` a value before `before`, in
+/// source order. With a `key`, values stored under another literal key are
+/// left out.
+pub(super) fn bindings_of<'tree>(
+    region: Node<'tree>,
+    source: &str,
+    name: &str,
+    key: Option<&str>,
+    before: usize,
+) -> Vec<Binding<'tree>> {
+    let mut bindings = Vec::new();
+    walk(region, &mut |node| {
+        // A definition after the use cannot be the one that reaches it, and
+        // neither can one whose own right-hand side holds the use: `b = run(b)`
+        // reads `b` before it writes it.
+        if let Some(value) = bound_value(node, source, name) {
+            if value.end_byte() <= before {
+                bindings.push(Binding {
+                    node,
+                    value,
+                    replaces: true,
+                });
+            }
+        }
+        for (stored, value) in added_values(node, source, name) {
+            let same_key = key.is_some() && stored == key;
+            let other_key = key.is_some() && stored.is_some() && stored != key;
+            if value.end_byte() <= before && !other_key {
+                bindings.push(Binding {
+                    node,
+                    value,
+                    replaces: same_key,
+                });
+            }
+        }
+    });
+    // `walk` uses a LIFO stack (visiting siblings in reverse order), so sort
+    // definitions into source order before applying overwrites.
+    bindings.sort_by_key(|binding| binding.value.start_byte());
+    bindings
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_binding(
     function: Node<'_>,
     source: &str,
     name: &str,
+    key: Option<&str>,
     before: usize,
     sink_cwe: Option<&str>,
     depth: usize,
@@ -1642,6 +2350,8 @@ fn resolve_binding(
         function: Node<'a>,
         source: &'a str,
         name: &'a str,
+        /// The literal key being read from `name`, if it is a container.
+        key: Option<&'a str>,
         /// A definition after the use cannot be the one that reaches it.
         before: usize,
         sink_cwe: Option<&'a str>,
@@ -1654,40 +2364,34 @@ fn resolve_binding(
             function,
             source,
             name,
+            key,
             before,
             sink_cwe,
             depth,
             scope,
         } = *query;
-        let mut bindings: Vec<(usize, Node<'_>, Node<'_>)> = Vec::new();
-        walk(region, &mut |node| {
-            if let Some(value) = bound_value(node, source, name) {
-                // A definition after the use cannot be the one that reaches it,
-                // and neither can one whose own right-hand side holds the use:
-                // `b = run(b)` reads `b` before it writes it.
-                if value.end_byte() <= before {
-                    bindings.push((value.start_byte(), node, value));
-                }
-            }
-        });
-        // `walk` uses a LIFO stack (visiting siblings in reverse order), so
-        // sort definitions into source order before applying overwrites.
-        bindings.sort_by_key(|(start, _, _)| *start);
-        for (_, node, value) in bindings {
-            let taint =
-                classify_with_depth(value, source, Some(function), sink_cwe, depth + 1, scope);
+        for binding in bindings_of(region, source, name, key, before) {
+            let taint = classify_with_depth(
+                binding.value,
+                source,
+                Some(function),
+                sink_cwe,
+                depth + 1,
+                scope,
+            );
             // A reassignment every path runs replaces the earlier binding, so
             // a tainted variable overwritten with a constant is not reported.
-            let unconditional = is_unconditional_in_function(node, function);
-            if unconditional {
+            if binding.replaces && is_unconditional_in_function(binding.node, function) {
                 *result = Some(taint);
             } else {
                 // Any tainted reaching definition wins across branches:
-                // over-approximating toward reporting is safe.
+                // over-approximating toward reporting is safe. Something added
+                // to a value nothing here defines leaves the rest unknown.
                 *result = Some(match *result {
                     Some(existing @ Taint::Tainted { .. }) => existing,
                     Some(previous) => combine(previous, taint),
-                    None => taint,
+                    None if binding.replaces => taint,
+                    None => combine(Taint::Unknown, taint),
                 });
             }
         }
@@ -1737,6 +2441,7 @@ fn resolve_binding(
         function,
         source,
         name,
+        key,
         before,
         sink_cwe,
         depth,
@@ -1887,6 +2592,93 @@ mod tests {
                 taint_of(source, language, "sink(")
             );
         }
+    }
+
+    /// Adding to a value keeps what was added. Each of these was read as a
+    /// constant, or lost track of the request, and hid a real defect.
+    #[test]
+    fn a_value_added_in_place_is_followed() {
+        for (language, source) in [
+            ("python", "def f():\n    c = 'ls '\n    c += request.args['p']\n    sink(c)\n"),
+            ("python", "def f():\n    c = ['sh', '-c']\n    c.append(request.args['p'])\n    sink(c)\n"),
+            ("python", "def f():\n    c = {'a': 'x'}\n    c['b'] = request.args['p']\n    sink(c['b'])\n"),
+            ("python", "def f():\n    sink('x ' f\"{request.args['p']}\")\n"),
+            ("python", "def f(ok):\n    sink(request.args['p'] if ok else 'x')\n"),
+            ("javascript", "function f(req) { let c = 'ls '; c += req.query.p; sink(c); }"),
+            ("javascript", "function f(req) { const c = ['-c']; c.push(req.query.p); sink(c); }"),
+            ("javascript", "function f(req) { const { p } = req.query; sink(`ls ${p}`); }"),
+            ("java", "class T { void f(HttpServletRequest request) { String c = request.getParameter(\"p\"); c += \" x\"; sink(c); } }"),
+        ] {
+            assert_eq!(
+                taint_of(source, language, "sink("),
+                Taint::Tainted {
+                    origin: Origin::External
+                },
+                "{language}: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_stored_under_another_key_is_not_this_one() {
+        let source = "def f():\n    c = {}\n    c['a'] = 'x'\n    c['b'] = request.args['p']\n    sink(c['a'])\n";
+        assert_eq!(taint_of(source, "python", "sink("), Taint::Unknown);
+    }
+
+    /// `query` and `params` are everyday names. What the function assigns them
+    /// decides, and the convention applies only when it does not say.
+    #[test]
+    fn an_everyday_name_is_input_only_when_nothing_defines_it() {
+        for (source, language) in [
+            (
+                "def f():\n    query = 'SELECT 1'\n    sink(query)\n",
+                "python",
+            ),
+            (
+                "function f() { const params = 'x'; sink(params); }",
+                "javascript",
+            ),
+        ] {
+            assert_eq!(taint_of(source, language, "sink("), Taint::Constant);
+        }
+        assert_eq!(
+            taint_of("function f() { sink(params.id); }", "javascript", "sink("),
+            Taint::Tainted {
+                origin: Origin::External
+            }
+        );
+    }
+
+    #[test]
+    fn a_route_handler_is_called_with_text_from_the_url() {
+        let external = Taint::Tainted {
+            origin: Origin::External,
+        };
+        let view = "@app.route('/u/<name>')\ndef f(name):\n    sink(name)\n";
+        assert_eq!(taint_of(view, "python", "sink("), external);
+        let number = "@app.route('/u/<int:n>')\ndef f(n):\n    sink(n)\n";
+        assert!(matches!(
+            taint_for_cwe(number, "python", "sink(", Some("CWE-89")),
+            Taint::Sanitized { .. }
+        ));
+        let supplied = "@app.get('/u')\ndef f(db = Depends(get_db)):\n    sink(db)\n";
+        assert_ne!(taint_of(supplied, "python", "sink("), external);
+        let plain = "def f(name):\n    sink(name)\n";
+        assert_ne!(taint_of(plain, "python", "sink("), external);
+    }
+
+    #[test]
+    fn a_generic_name_is_a_sanitizer_only_on_its_library() {
+        let source = "def f():\n    sink(clean(request.args['p']))\n";
+        assert!(matches!(
+            taint_for_cwe(source, "python", "sink(", Some("CWE-79")),
+            Taint::Tainted { .. }
+        ));
+        let library = "def f():\n    sink(bleach.clean(request.args['p']))\n";
+        assert!(matches!(
+            taint_for_cwe(library, "python", "sink(", Some("CWE-79")),
+            Taint::Sanitized { .. }
+        ));
     }
 
     #[test]

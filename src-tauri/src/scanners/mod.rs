@@ -6,6 +6,7 @@ mod java_values;
 pub mod patterns;
 pub mod rulepacks;
 pub mod secrets;
+mod sink_gates;
 pub mod syntax;
 pub mod testscope;
 
@@ -228,6 +229,19 @@ struct SinkAssessment {
     analysis: crate::models::AnalysisTier,
 }
 
+/// The rest of the statement a match starts, up to its line end or semicolon.
+fn statement_text(content: &str, offset: usize) -> &str {
+    let rest = &content[offset..];
+    &rest[..rest.find([';', '\n']).unwrap_or(rest.len())]
+}
+
+/// Does this text name a request object?
+fn reads_request(text: &str) -> bool {
+    ["req.", "request.", "ctx."]
+        .iter()
+        .any(|root| text.contains(root))
+}
+
 fn assess_sink(
     parsed: &syntax::FileSyntax,
     content: &str,
@@ -309,6 +323,48 @@ fn assess_sink(
                 analysis: crate::models::AnalysisTier::Text,
             };
         }
+    }
+
+    // Python's own parsers leave external entities alone (SAX since 3.7.1), so
+    // calling one is not the defect. Switching the feature on is.
+    if rule_id == "py-xxe" && !parsed.enables_external_entities(content, hit.offset) {
+        return SinkAssessment {
+            reportable: false,
+            gates: Vec::new(),
+            analysis: crate::models::AnalysisTier::Syntax,
+        };
+    }
+
+    // `exec` and `run` are the names of many things. This rule is about SQL.
+    if rule_id == "js-sql-concat"
+        && (hit.match_text.starts_with("exec(") || hit.match_text.starts_with("run("))
+        && !sink_gates::looks_like_sql(statement_text(content, hit.offset))
+    {
+        return SinkAssessment {
+            reportable: false,
+            gates: Vec::new(),
+            analysis: crate::models::AnalysisTier::Text,
+        };
+    }
+
+    if let Some(gate) = sink_gates::gate(rule_id) {
+        return match parsed.gate_at(content, hit.offset, gate, sink_cwe) {
+            Some(proved) => SinkAssessment {
+                reportable: proved.is_some(),
+                gates: proved
+                    .filter(|taint| *taint != dataflow::Taint::Unknown)
+                    .map(|taint| dataflow::gate_notes(taint, sink_cwe))
+                    .unwrap_or_default(),
+                analysis: crate::models::AnalysisTier::Syntax,
+            },
+            // No grammar, so nothing can be proven. Keep a match whose own
+            // line reads the request, and say the origin was not resolved.
+            None => SinkAssessment {
+                reportable: reads_request(statement_text(content, hit.offset)),
+                gates: dataflow::gate_notes(dataflow::Taint::Unknown, sink_cwe),
+                analysis: crate::models::AnalysisTier::Unknown,
+            },
+        };
     }
 
     // Calls into the target's other Java files are followed through its index.
@@ -1708,9 +1764,17 @@ mod tests {
         // suppressed the finding it was written to prove.
         let rules = rules_firing(
             "parse.py",
-            "# TODO: switch to defusedxml\nimport xml.etree.ElementTree as ET\nET.parse(path)\n",
+            "# TODO: switch to defusedxml\nimport xml.sax\nparser = xml.sax.make_parser()\nparser.setFeature(feature_external_ges, True)\nparser.parse(path)\n",
         );
         assert!(rules.iter().any(|rule| rule == "py-xxe"), "{rules:?}");
+    }
+
+    #[test]
+    fn python_parsers_are_reported_only_with_external_entities_on() {
+        let plain = "import xml.etree.ElementTree as ET\nET.parse(path)\n";
+        assert!(!rules_firing("parse.py", plain).contains(&"py-xxe".to_string()));
+        let described = "# set feature_external_ges, True if needed\nimport xml.etree.ElementTree as ET\nET.parse(path)\n";
+        assert!(!rules_firing("parse.py", described).contains(&"py-xxe".to_string()));
     }
 
     #[test]
@@ -1728,7 +1792,7 @@ mod tests {
         // for every other guarded rule a string is prose.
         let rules = rules_firing(
             "parse.py",
-            "\"\"\"Untrusted XML goes through defusedxml before release.\"\"\"\nimport xml.etree.ElementTree as ET\nET.parse(path)\n",
+            "\"\"\"Untrusted XML goes through defusedxml before release.\"\"\"\nimport xml.sax\nparser = xml.sax.make_parser()\nparser.setFeature(feature_external_ges, True)\nparser.parse(path)\n",
         );
         assert!(rules.iter().any(|rule| rule == "py-xxe"), "{rules:?}");
     }

@@ -48,3 +48,10 @@ literal after `remove(0)` against the index that points at the input. Scanner
 tests in `java_values.rs` and `scanners/mod.rs` add switch fallthrough, unknown
 selectors, escaping collections, overloaded, overridable and recursive helpers,
 helpers that return from a loop, and an encoder undone by `replace`.
+
+On 2026-12-14, 56 more Python and JavaScript fixtures brought the corpus to 299
+(140 expected-positive and 159 expected-negative), with 149 true positives, zero
+false positives and zero false negatives. Every rule added that day has a case
+that must fire and one that must not: an escaped value beside a raw one, a
+redirect to a fixed host beside one the request chooses, a bound parameter beside
+assembled SQL.

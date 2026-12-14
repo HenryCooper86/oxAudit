@@ -55,7 +55,7 @@ Rust engine, so a finding in CI and a finding on a workstation are the same find
 
 | | |
 |---|---|
-| **Source code** | 82 dangerous-code rules across JavaScript/TypeScript, Python, Java, Go, C/C++, C#, Kotlin, Swift, PHP, Ruby and Rust, each mapped to a CWE with remediation guidance. Where a grammar is compiled in, a parse confirms the match sits in code rather than a comment |
+| **Source code** | 105 dangerous-code rules across JavaScript/TypeScript, Python, Java, Go, C/C++, C#, Kotlin, Swift, PHP, Ruby and Rust, each mapped to a CWE with remediation guidance. Where a grammar is compiled in, a parse confirms the match sits in code rather than a comment |
 | **Infrastructure as code** | 14 misconfiguration rules for Dockerfiles, Terraform, Kubernetes manifests and GitHub Actions workflows |
 | **Secrets** | 40+ provider-specific rules with entropy filtering, a pre-commit gate over staged content, and [Git history scanning](docs/git-history-scanning.md) for credentials committed long ago |
 | **Dependencies** | 20+ lockfile and manifest formats checked against OSV, or a [local advisory database](docs/advisory-database.md) with no network at all. Dependency paths, fixed-version proofs and upgrade decisions |
@@ -165,15 +165,15 @@ packs, exports, verification, compliance, reports and CVE research:
 
 Measured, not asserted. The [OWASP Benchmark](https://owasp.org/www-project-benchmark/) is ground
 truth nobody here wrote: thousands of generated test cases, each labelled vulnerable or safe by the
-project that generated them. Results over covered categories at pinned commits, 2026-12-09:
+project that generated them. Results over covered categories at pinned commits, 2026-12-14:
 
 | Suite | Precision | Recall | False positive rate | Youden index |
 |---|---|---|---|---|
 | Java, current `main` | **92.1%** | **95.8%** | **8.8%** | **0.871** |
-| Python, first baseline | 56.9% | 33.1% | 14.5% | 0.186 |
+| Python, current `main` | 68.4% | 85.8% | 23.0% | 0.628 |
 
-Python has not yet had the analysis work Java has, and its baseline says so. The committed regression
-corpus (243 authored fixtures) is held at 100% precision and recall by CI, which proves the rules still
+Python does not yet follow calls between files the way Java does, so it flags more safe code. The
+committed regression corpus (299 authored fixtures) is held at 100% precision and recall by CI, which proves the rules still
 do what was intended, not that they are good. [Detection quality](docs/detection-quality.md) has the
 method, the history and the known limitations.
 

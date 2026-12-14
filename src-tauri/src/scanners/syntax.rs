@@ -178,7 +178,9 @@ impl FileSyntax {
         let Some(argument) = arguments.get(index) else {
             return Taint::Unknown;
         };
-        let function = dataflow::enclosing_function(root, offset);
+        // A script's top level is read like a function body.
+        let function = dataflow::enclosing_function(root, offset)
+            .or_else(|| dataflow::is_dynamic(root).then_some(root));
         dataflow::classify_expression(*argument, content, function, sink_cwe, scope)
     }
 
@@ -254,7 +256,9 @@ impl FileSyntax {
             return None;
         }
         let argument = *dataflow::own_arguments(call).get(index)?;
-        let function = dataflow::enclosing_function(root, offset);
+        // A script's top level is read like a function body.
+        let function = dataflow::enclosing_function(root, offset)
+            .or_else(|| dataflow::is_dynamic(root).then_some(root));
         dataflow::resolve_string_value(argument, content, function, config)
     }
 
@@ -331,6 +335,40 @@ impl FileSyntax {
         super::testscope::test_regions(tree.root_node(), content, language)
     }
 
+    /// Does the function around `offset`, or the file when the match is in no
+    /// function, switch on external entities as code?
+    pub fn enables_external_entities(&self, content: &str, offset: usize) -> bool {
+        static ENABLES: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+            regex::Regex::new(r"feature_external_ges\s*,\s*(?:True|1)\b")
+                .expect("the entity feature pattern compiles")
+        });
+        let (start, end) = self
+            .enclosing_function_range(offset)
+            .unwrap_or((0, content.len()));
+        ENABLES
+            .find_iter(&content[start..end])
+            .any(|found| self.spans.context_at(start + found.start()) == Context::Code)
+    }
+
+    /// Whether a gated rule's condition holds at `offset`, and what it proved.
+    /// The outer `None` means there is no syntax tree to ask.
+    pub fn gate_at(
+        &self,
+        content: &str,
+        offset: usize,
+        gate: super::sink_gates::Gate,
+        cwe: Option<&str>,
+    ) -> Option<Option<super::dataflow::Taint>> {
+        let tree = self.tree.as_ref()?;
+        Some(super::sink_gates::holds(
+            gate,
+            tree.root_node(),
+            content,
+            offset,
+            cwe,
+        ))
+    }
+
     /// Can an attacker choose the value reaching the sink at `offset`?
     ///
     /// `sink_cwe` is the weakness class the matched rule describes. It is what
@@ -368,7 +406,9 @@ impl FileSyntax {
             // and both were being suppressed.
             return Taint::Unknown;
         }
-        let function = dataflow::enclosing_function(root, offset);
+        // A script's top level is read like a function body.
+        let function = dataflow::enclosing_function(root, offset)
+            .or_else(|| dataflow::is_dynamic(root).then_some(root));
         // One tainted argument taints the call: a fluent chain is a single
         // expression as far as an attacker is concerned.
         dataflow::combine_all(arguments.into_iter().map(|argument| {

@@ -1,6 +1,9 @@
-import xml.etree.ElementTree as ET
+import xml.sax
+import xml.sax.handler
 
 
-def load(path):
-    # The stdlib parser resolves external entities; defusedxml exists for this.
-    return ET.parse(path)
+def load(path, handler):
+    parser = xml.sax.make_parser()
+    parser.setFeature(xml.sax.handler.feature_external_ges, True)
+    parser.setContentHandler(handler)
+    parser.parse(path)

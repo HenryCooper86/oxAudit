@@ -544,14 +544,13 @@ mod tests {
         // A weakness oxAudit carries no rule for still reads as uncovered, so
         // the lookup is discriminating rather than answering yes to anything.
         assert!(!covered("java", 1004), "oxAudit has no HttpOnly rule");
-        // Coverage is per language: a Java rule does not cover a Python case.
-        assert!(covered("java", 501));
+        // Coverage is per language: a Python rule does not cover a Java case.
+        assert!(covered("python", 601));
         assert!(
-            !covered("python", 501),
-            "oxAudit has no Python trust-boundary rule"
+            !covered("java", 601),
+            "oxAudit has no Java open-redirect rule"
         );
-        // Python now covers LDAP (CWE-90), XPath (CWE-643), and insecure cookie (CWE-614).
-        for cwe in [90, 614, 643] {
+        for cwe in [79, 90, 501, 601, 614, 643] {
             assert!(
                 covered("python", cwe),
                 "CWE-{cwe} should have a Python rule"
@@ -594,9 +593,9 @@ mod tests {
             ),
             (
                 "BenchmarkTest00003",
-                "trustbound",
+                "httponly",
                 true,
-                501,
+                1004,
                 "def f():\n    return 1\n",
             ),
         ]);

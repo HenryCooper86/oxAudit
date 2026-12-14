@@ -23,6 +23,14 @@ lists what each release ships.
 
 ### Added
 
+- 23 source rules for JavaScript/TypeScript and Python, bringing the total to 105:
+  reflected XSS, open redirects, template injection, file paths taken from the
+  request, SQL assembled in a template literal or a variable, MongoDB `$where` and
+  whole-request filters, JWTs accepted unsigned, disabled TLS checks in Node,
+  predictable session values, shells started through an argument list, Flask's
+  debugger, session keys chosen by the request, `lxml` entity resolution,
+  compiled XPath and `ldap3` filters. The rules for calls every application makes (`res.send`,
+  `redirect`, `open`, `execute`) report only what the analysis proves.
 - Four compliance profiles: OWASP Top 10:2025, the EU Cyber Resilience Act,
   PCI DSS 4.0.1 (software and vulnerability requirements) and the NIST Secure
   Software Development Framework 1.1. OWASP Top 10:2021 stays available.
@@ -209,6 +217,17 @@ lists what each release ships.
 
 ### Fixed
 
+- Values built up in steps keep their taint in every language. `cmd = "ping ";
+  cmd += host` was read as a constant, so the command injection was cleared. In
+  JavaScript and Python this also covers list and dictionary contents, template
+  literals, f-strings, destructuring and route parameters. On the OWASP Benchmark
+  for Python, 388 of 452 real issues are now found instead of 188, with 179 false
+  alarms instead of 159. Java results are unchanged.
+- A variable named `query`, `params` or `body` is no longer treated as request
+  data when the function assigns it something else.
+- `py-xxe` no longer flags every `ElementTree.parse()`. Python's standard parsers
+  do not resolve external entities unless the code turns that on.
+- `exec("ping " + host)` in JavaScript is no longer also reported as SQL injection.
 - `--db scans.db` works. A file name without a directory failed with "Scan results
   could not be saved". When the directory is refused because other accounts can
   read it, the message now says so and names a path that works.

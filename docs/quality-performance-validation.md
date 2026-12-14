@@ -129,26 +129,33 @@ node tools/compare-quality-benchmark.mjs \
   --output /tmp/oxaudit-quality-python-comparison
 ```
 
-The first measurement is the committed
-[Python baseline](../benchmarks/baselines/owasp-python-f1291485.json). It
-shows Python precision well below Java's. Covered categories hold 816 cases:
-precision 56.9%, recall 33.1%, false positive rate 14.5%, Youden index 0.186.
-Six categories (LDAP, open redirect, secure cookie, trust boundary, XPath and
-XSS: 414 cases, 153 of them vulnerable) have no Python rule at all.
+The committed [Python baseline](../benchmarks/baselines/owasp-python-f1291485.json)
+was raised on 2026-12-14 from a clean working tree. All fourteen categories now
+have a rule: precision 68.4%, recall 85.8%, false positive rate 23.0%, Youden
+index 0.628 over 1,230 cases. The first baseline, on 2026-12-09, covered eight
+categories (816 cases) at 56.9%, 33.1%, 14.5% and 0.186.
 
 | Category | TP | FP | TN | FN | What the result says |
 | --- | --- | --- | --- | --- | --- |
-| cmdi | 0 | 0 | 7 | 13 | Rules exist but miss every case |
+| cmdi | 13 | 7 | 0 | 0 | Was 0 of 13 found |
 | codeinj | 20 | 33 | 0 | 0 | Every `eval`/`exec` is flagged, safe or not |
 | deserialization | 18 | 12 | 24 | 0 | |
-| hash | 37 | 0 | 80 | 34 | Half the weak hashes are missed |
-| pathtraver | 16 | 10 | 93 | 49 | |
-| sqli | 0 | 0 | 11 | 5 | Rules exist but miss every case |
-| weakrand | 0 | 0 | 227 | 99 | Rule exists but misses every case |
-| xxe | 8 | 20 | 0 | 0 | Every parser is flagged, safe or not |
+| hash | 71 | 0 | 80 | 0 | |
+| ldapi | 16 | 11 | 2 | 0 | New rule for `ldap3` |
+| pathtraver | 39 | 23 | 80 | 26 | Was 16 of 65 found |
+| redirect | 11 | 6 | 15 | 2 | New rule |
+| securecookie | 24 | 0 | 15 | 0 | |
+| sqli | 5 | 0 | 11 | 0 | Was 0 of 5 found |
+| trustbound | 5 | 4 | 15 | 13 | Only the key is judged, not the value |
+| weakrand | 99 | 0 | 227 | 0 | Was 0 of 99 found |
+| xpathi | 39 | 65 | 70 | 12 | |
+| xss | 20 | 11 | 47 | 11 | New rule |
+| xxe | 8 | 7 | 13 | 0 | 20 false positives before |
 
-Python analysis has none of the Java value proofs or cross-file following, so
-this baseline is the starting point for that work rather than a target.
+Most remaining false positives are values the case replaces with a constant
+behind a condition that is always true (`if 7 * 18 + num > 200`). Java proves
+those and Python does not yet. Such conditions are rare outside generated code,
+so they were left alone rather than tuned for.
 
 Workflow artifacts retain raw JSON, provenance, command receipts, the per-category
 comparisons and local performance JSON for 90 days, including a comparison that

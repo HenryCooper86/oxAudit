@@ -8,9 +8,9 @@ rule. See the [corpus documentation](corpus.md) for provenance and limits.
 |---|---|---|
 | Corpus precision | 46.2% | **100% on the committed authored scenarios** |
 | Corpus recall | 85.7% | **100% on the committed authored scenarios** |
-| Corpus size | 26 fixtures | **243 fixtures** |
+| Corpus size | 26 fixtures | **299 fixtures** |
 
-The corpus is 243 fixtures: 112 positives and 131 negatives. It includes observed
+The corpus is 299 fixtures: 140 positives and 159 negatives. It includes observed
 false-positive shapes from oxAudit's own source or dependency trees — type
 declarations, prose in Markdown, comments, environment lookups, function
 parameters, JSON schemas, UI labels, hardened XML parsers, non-security uses of
@@ -56,15 +56,15 @@ cargo run --release --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli -- \
 |---|---|---|---|---|
 | Java, first measurement kept as a baseline (2026-10-09) | 66.1% | 95.1% | 52.0% | 0.431 |
 | Java, committed baseline (2026-12-14) | **92.1%** | **95.8%** | **8.8%** | **0.871** |
-| Python, first baseline (2026-12-09) | 56.9% | 33.1% | 14.5% | 0.186 |
+| Python, first baseline (2026-12-09, 8 of 14 categories) | 56.9% | 33.1% | 14.5% | 0.186 |
+| Python, committed baseline (2026-12-14, all 14 categories) | **68.4%** | **85.8%** | **23.0%** | **0.628** |
 
 Java false positives fell from 689 to 116 with recall unchanged or better in
 every category. Two pieces of work did that: proving more values constant
 inside a method, and then following calls into the application's other files
-(see *Following calls across files* below). Python has neither yet, and its
-baseline says so plainly: command injection, SQL injection and weak randomness
-are never found, every `eval` and XML parser is flagged, and six of its
-fourteen categories have no Python rule. The
+(see *Following calls across files* below). Python has neither yet, so most of
+its false positives are values the program provably replaces with a constant.
+What it gained is described in *Python and JavaScript sinks* below. The
 [validation record](quality-performance-validation.md) has the per-category
 figures for both suites.
 
@@ -572,6 +572,40 @@ Three limits, stated because they bound what the result means:
 Adding the constant-argument cases to the corpus dropped precision from 100% to
 71.4% without changing a single rule. Dataflow returns it to 100% with recall
 unchanged.
+
+## Python and JavaScript sinks
+
+Two kinds of mistake kept Python recall at 33% and hid the same defects in
+JavaScript.
+
+**The analysis lost the attacker's value.** `cmd = "ping "; cmd += host` was read
+as the constant `"ping "`, because only plain assignments counted, and a command
+injection was cleared as safe. The same happened to `argv.append(host)`, to
+`"SELECT " f"{name}"`, and to `const { id } = req.params`. All of these are now
+followed. In the other direction, any variable *named* `query`, `params` or
+`body` counted as request data, so `query = "SELECT 1"` was reported. Now what
+the function assigns decides, and the name counts only when nothing does.
+
+**Some calls are too common to report on sight.** `res.send(...)`,
+`redirect(...)`, `cursor.execute(sql)` and `open(path)` appear in every
+application, so there was no rule for them. The rules added for these report only
+what the analysis *proves*: that text from the request reaches the page, the
+redirect target or the path, or that a statement containing SQL was assembled
+from a value that is not constant. Their undecided cases stay silent, the
+opposite of every other rule here. `scanners/sink_gates.rs` holds the conditions.
+
+The benchmark did not decide these rules alone. On 2026-12-14 they were run over
+Django, Flask, FastAPI, Express, Ghost, Superset, Redash, NodeGoat and Juice
+Shop. The request rules reported nothing in the first seven, and found NodeGoat's
+open redirect. The SQL and NoSQL rules found Juice Shop's login, search, order
+tracking and review injections, which the earlier rules missed. Most of what they
+report in Superset, Ghost and Redash is a table or column name passed in by a
+caller: assembled SQL that needs a look, not proof of a vulnerability.
+
+`py-xxe` was wrong in the other direction. It said Python's standard parsers
+resolve external entities. They do not by default, and it flagged every
+`ElementTree.parse()`. It now needs the code to switch the feature on, and
+`py-lxml-entities` covers `lxml` parsers that do the same.
 
 ## Confidence tiers
 
