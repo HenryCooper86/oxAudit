@@ -4,36 +4,36 @@
     "benchmarkCommit": "f1291485808b66e20ddb6b01b10dc71b3df8c8ba",
     "evaluator": "owasp-python-cwe-v1",
     "expectationsSha256": "6396f37c97cfd0c018db3d8750095ce6c678a083f83620cfb3e88fe27a46bb0c",
-    "toolCommit": "c133255b9245f0d24c090f89ac3f2f76f035a6fa",
+    "toolCommit": "b791c60cccd68fc7824f5309a7631aa504c54d50",
     "toolWorkingTreeDirty": false,
-    "cliSha256": "0be03dd5bfb1433e4a7af74199d3234853cc83f7206c2ea6c4f12763b3d43c00",
-    "measuredAt": "2026-12-09T00:06:24.128Z"
+    "cliSha256": "439371206579d9b2c79686cb6dbe141bed7966cf634363223e166ce05225b344",
+    "measuredAt": "2026-12-14T05:26:56.715Z"
   },
   "report": {
     "suite": "OWASP Benchmark for Python 0.1",
     "language": "Python",
     "cases": 1230,
     "coveredTotals": {
-      "truePositives": 99,
-      "falsePositives": 75,
-      "trueNegatives": 442,
-      "falseNegatives": 200
+      "truePositives": 388,
+      "falsePositives": 179,
+      "trueNegatives": 599,
+      "falseNegatives": 64
     },
     "uncoveredTotals": {
       "truePositives": 0,
       "falsePositives": 0,
-      "trueNegatives": 261,
-      "falseNegatives": 153
+      "trueNegatives": 0,
+      "falseNegatives": 0
     },
     "categories": [
       {
         "category": "cmdi",
         "cwe": 78,
         "covered": true,
-        "truePositives": 0,
-        "falsePositives": 0,
-        "trueNegatives": 7,
-        "falseNegatives": 13
+        "truePositives": 13,
+        "falsePositives": 7,
+        "trueNegatives": 0,
+        "falseNegatives": 0
       },
       {
         "category": "codeinj",
@@ -57,103 +57,103 @@
         "category": "hash",
         "cwe": 328,
         "covered": true,
-        "truePositives": 37,
+        "truePositives": 71,
         "falsePositives": 0,
         "trueNegatives": 80,
-        "falseNegatives": 34
+        "falseNegatives": 0
       },
       {
         "category": "ldapi",
         "cwe": 90,
-        "covered": false,
-        "truePositives": 0,
-        "falsePositives": 0,
-        "trueNegatives": 13,
-        "falseNegatives": 16
+        "covered": true,
+        "truePositives": 16,
+        "falsePositives": 11,
+        "trueNegatives": 2,
+        "falseNegatives": 0
       },
       {
         "category": "pathtraver",
         "cwe": 22,
         "covered": true,
-        "truePositives": 16,
-        "falsePositives": 10,
-        "trueNegatives": 93,
-        "falseNegatives": 49
+        "truePositives": 39,
+        "falsePositives": 23,
+        "trueNegatives": 80,
+        "falseNegatives": 26
       },
       {
         "category": "redirect",
         "cwe": 601,
-        "covered": false,
-        "truePositives": 0,
-        "falsePositives": 0,
-        "trueNegatives": 21,
-        "falseNegatives": 13
+        "covered": true,
+        "truePositives": 11,
+        "falsePositives": 6,
+        "trueNegatives": 15,
+        "falseNegatives": 2
       },
       {
         "category": "securecookie",
         "cwe": 614,
-        "covered": false,
-        "truePositives": 0,
+        "covered": true,
+        "truePositives": 24,
         "falsePositives": 0,
         "trueNegatives": 15,
-        "falseNegatives": 24
+        "falseNegatives": 0
       },
       {
         "category": "sqli",
         "cwe": 89,
         "covered": true,
-        "truePositives": 0,
+        "truePositives": 5,
         "falsePositives": 0,
         "trueNegatives": 11,
-        "falseNegatives": 5
+        "falseNegatives": 0
       },
       {
         "category": "trustbound",
         "cwe": 501,
-        "covered": false,
-        "truePositives": 0,
-        "falsePositives": 0,
-        "trueNegatives": 19,
-        "falseNegatives": 18
+        "covered": true,
+        "truePositives": 5,
+        "falsePositives": 4,
+        "trueNegatives": 15,
+        "falseNegatives": 13
       },
       {
         "category": "weakrand",
         "cwe": 330,
         "covered": true,
-        "truePositives": 0,
+        "truePositives": 99,
         "falsePositives": 0,
         "trueNegatives": 227,
-        "falseNegatives": 99
+        "falseNegatives": 0
       },
       {
         "category": "xpathi",
         "cwe": 643,
-        "covered": false,
-        "truePositives": 0,
-        "falsePositives": 0,
-        "trueNegatives": 135,
-        "falseNegatives": 51
+        "covered": true,
+        "truePositives": 39,
+        "falsePositives": 65,
+        "trueNegatives": 70,
+        "falseNegatives": 12
       },
       {
         "category": "xss",
         "cwe": 79,
-        "covered": false,
-        "truePositives": 0,
-        "falsePositives": 0,
-        "trueNegatives": 58,
-        "falseNegatives": 31
+        "covered": true,
+        "truePositives": 20,
+        "falsePositives": 11,
+        "trueNegatives": 47,
+        "falseNegatives": 11
       },
       {
         "category": "xxe",
         "cwe": 611,
         "covered": true,
         "truePositives": 8,
-        "falsePositives": 20,
-        "trueNegatives": 0,
+        "falsePositives": 7,
+        "trueNegatives": 13,
         "falseNegatives": 0
       }
     ],
-    "runtimeMs": 183
+    "runtimeMs": 632
   },
   "thresholds": {
     "maxPrecisionDrop": 0.005,
@@ -163,8 +163,9 @@
   },
   "baselineNotes": {
     "build": "macOS arm64 release CLI with default features, built from the clean tool commit; binary checksum is authoritative",
-    "purpose": "first pinned per-category detection baseline for the Python suite; timing is not a cross-host performance budget",
+    "purpose": "pinned per-category detection baseline for the Python suite; timing is not a cross-host performance budget",
     "source": "record-quality-benchmark.mjs --suite python run against the clean tree at the recorded tool commit",
-    "context": "Python analysis has no value proofs or cross-file following yet; this records where that work starts, not a target"
+    "context": "Python analysis has no value proofs or cross-file following yet, so most false positives are values the program replaces with a constant",
+    "improvement": "replaces 99 / 75 / 442 / 200 over eight categories from 2026-12-09; accepts a higher false positive rate in cmdi (0 to 7 of 7) and pathtraver (10 to 23 of 103) for recall of 13 of 13 and 39 of 65"
   }
 }

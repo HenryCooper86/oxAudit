@@ -152,6 +152,11 @@ categories (816 cases) at 56.9%, 33.1%, 14.5% and 0.186.
 | xss | 20 | 11 | 47 | 11 | New rule |
 | xxe | 8 | 7 | 13 | 0 | 20 false positives before |
 
+Raising this baseline accepted two regressions the gate reported against the
+first one. The false positive rate rose from 0% to 100% in `cmdi` (7 safe cases)
+and from 9.7% to 22.3% in `pathtraver`. The earlier figures were low because the
+rules found little: no command injection and a quarter of the path traversals.
+
 Most remaining false positives are values the case replaces with a constant
 behind a condition that is always true (`if 7 * 18 + num > 200`). Java proves
 those and Python does not yet. Such conditions are rare outside generated code,
