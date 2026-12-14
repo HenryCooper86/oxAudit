@@ -2524,12 +2524,12 @@ fn assessed_project() -> ComplianceFixture {
     std::fs::create_dir_all(project.path().join("docs")).unwrap();
     std::fs::write(
         project.path().join("docs/vendor-risk-assessment.md"),
-        "# Vendor risk assessment\n",
+        "# Vendor risk assessment\n\nEvery new supplier is scored before a contract is signed.\n",
     )
     .unwrap();
     std::fs::write(
         project.path().join("docs/vendor-monitoring.md"),
-        "# Vendor monitoring\n",
+        "# Vendor monitoring\n\nSuppliers are reviewed again each quarter by the security team.\n",
     )
     .unwrap();
     let storage = tempfile::tempdir().unwrap();
@@ -2694,6 +2694,109 @@ fn compliance_assessment_counts_stored_source_scans_as_evidence() {
     ]);
     assert_eq!(code(&assessed_other), 0, "{}", stderr(&assessed_other));
     assert!(!String::from_utf8_lossy(&assessed_other.stdout).contains(&source_run));
+}
+
+/// The scan is not the evidence; what it found is. A dismissal in the project
+/// policy is a recorded decision, so it reopens the control.
+#[test]
+fn compliance_controls_fail_on_open_findings_and_respect_the_project_policy() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("app.py"),
+        "import os\nfrom flask import request\n\ndef run():\n    os.system('ping ' + request.args.get('host'))\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project.path().join("docs")).unwrap();
+    std::fs::write(
+        project.path().join("docs/input-validation.md"),
+        "# Input validation\n\nAll request parameters are checked against an allowlist first.\n",
+    )
+    .unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let db = storage.path().join("private/findings.sqlite");
+    let db = db.to_string_lossy().into_owned();
+    let path = project.path().to_string_lossy().into_owned();
+    let scan = || run(&["scan", &path, "--db", &db, "--quiet"]);
+    let injection = || {
+        let assessed = run(&[
+            "compliance",
+            "assess",
+            &path,
+            "--db",
+            &db,
+            "--profile",
+            "owasp-top-10-2021",
+            "--organization",
+            "Example Corp",
+            "--assessor",
+            "Dana Reviewer",
+            "--json",
+        ]);
+        assert_eq!(code(&assessed), 0, "{}", stderr(&assessed));
+        let assessments: Vec<serde_json::Value> = serde_json::from_slice(&assessed.stdout).unwrap();
+        control(&assessments[0], "owasp-a03").clone()
+    };
+
+    let before = scan();
+    let text = stdout(&before);
+    assert!(text.contains("finding(s):"), "{text}");
+    let a03 = injection();
+    assert_eq!(a03["automatedStatus"], "gap", "{a03}");
+    assert_eq!(a03["evidence"][0]["kind"], "open finding");
+    assert!(a03["evidence"][0]["locator"]
+        .as_str()
+        .unwrap()
+        .contains("app.py:5"));
+
+    let rules: Vec<serde_json::Value> = {
+        let json = run(&["scan", &path, "--db", &db, "--quiet", "--format", "json"]);
+        let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| finding["ruleId"].clone())
+            .collect()
+    };
+    let entries: Vec<_> = rules
+        .iter()
+        .map(|rule| {
+            serde_json::json!({
+                "kind": "suppression", "ruleId": rule, "pathPattern": "app.py",
+                "state": "suppressed", "reason": "Internal diagnostics page"
+            })
+        })
+        .collect();
+    std::fs::create_dir_all(project.path().join(".oxaudit")).unwrap();
+    std::fs::write(
+        project.path().join(".oxaudit/policy.json"),
+        serde_json::json!({ "version": 1, "entries": entries }).to_string(),
+    )
+    .unwrap();
+
+    let after = stdout(&scan());
+    assert!(after.starts_with("No open findings in"), "{after}");
+    assert!(after.contains("dismissed by review or project policy (not gating)"));
+    assert!(!after.contains("finding(s):"), "{after}");
+    assert!(!after.contains("app.py"), "{after}");
+    let listed = stdout(&run(&[
+        "scan",
+        &path,
+        "--db",
+        &db,
+        "--quiet",
+        "--show-dismissed",
+    ]));
+    assert!(
+        listed.contains("dismissed (suppressed): Internal diagnostics page"),
+        "{listed}"
+    );
+    let a03 = injection();
+    assert_eq!(a03["automatedStatus"], "supported", "{a03}");
+    assert!(a03["rationale"]
+        .as_str()
+        .unwrap()
+        .contains("dismissed by a recorded decision"));
 }
 
 #[test]

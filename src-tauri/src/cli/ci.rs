@@ -168,7 +168,10 @@ pub(super) fn source_cases(
                     }
                 } else {
                     Outcome::Skipped {
-                        message: format!("{message} — reported, not gating"),
+                        message: match super::finding_dismissal(finding) {
+                            Some(dismissal) => format!("{message} — {dismissal}"),
+                            None => format!("{message} — reported, not gating"),
+                        },
                     }
                 },
             }

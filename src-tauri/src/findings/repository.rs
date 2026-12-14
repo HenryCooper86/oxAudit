@@ -1943,6 +1943,19 @@ impl FindingsRepository {
     /// The project's newest completed run, or `None` when no run has completed
     /// yet. Its findings are the previous-occurrence map used to keep twin
     /// ordinals stable across rescans.
+    /// Every known project's id and canonical path.
+    pub(in crate::findings) fn project_paths(&self) -> Result<Vec<(String, String)>, CommandError> {
+        let connection = self.connection.lock().map_err(persistence_error)?;
+        let mut statement = connection
+            .prepare("SELECT id, canonical_path FROM projects ORDER BY id")
+            .map_err(persistence_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(persistence_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(persistence_error)
+    }
+
     pub fn latest_completed_run(
         &self,
         project_id: &str,
@@ -2243,6 +2256,7 @@ impl FindingsRepository {
                         .iter()
                         .filter(|finding| finding.severity == "high")
                         .count(),
+                    dependency_counts: None,
                 })
             })
             .collect()

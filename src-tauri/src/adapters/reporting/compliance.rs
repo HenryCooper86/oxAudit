@@ -80,7 +80,7 @@ fn generate_json(report: &ReportDocument) -> Result<Vec<u8>, String> {
 
 fn generate_csv(report: &ReportDocument) -> String {
     let latest = latest_reviews(report);
-    let mut output = String::from("control_id,reference,title,automated_status,reviewed_status,assurance,evidence_count,evidence_locators,reviewer,review_note,claim_boundary\r\n");
+    let mut output = String::from("control_id,reference,title,automated_status,reviewed_status,assurance,evidence_count,evidence_locators,reviewer,review_note,open_findings,claim_boundary\r\n");
     for control in &report.assessment.controls {
         let review = latest.get(control.control_id.as_str()).copied();
         let evidence = if report.metadata.include_evidence {
@@ -102,7 +102,7 @@ fn generate_csv(report: &ReportDocument) -> String {
                 .map(|item| enum_label(item.status))
                 .unwrap_or_default(),
             format!("{:?}", control.assurance),
-            control.evidence.len().to_string(),
+            control.supporting_evidence().to_string(),
             evidence,
             if report.metadata.include_reviews {
                 review.map(|item| item.author.clone()).unwrap_or_default()
@@ -114,6 +114,11 @@ fn generate_csv(report: &ReportDocument) -> String {
             } else {
                 String::new()
             },
+            // Blank, not zero, for a control that does not read findings.
+            control
+                .findings
+                .map(|findings| findings.open().to_string())
+                .unwrap_or_default(),
             CLAIM_BOUNDARY.into(),
         ];
         output.push_str(
@@ -131,7 +136,7 @@ fn generate_markdown(report: &ReportDocument) -> String {
     let summary = &report.assessment.summary;
     let latest = latest_reviews(report);
     let mut output = format!(
-        "# {}\n\n**Organization:** {}  \n**Framework:** {} ({})  \n**Assessment:** `{}`  \n**Target:** `{}`  \n**Assessor:** {}  \n**Classification:** {}  \n**Generated:** {}\n\n> **Readiness boundary:** Evidence coverage is not certification, legal advice, or a determination of conformity.\n\n## Executive summary\n\n{}\n\n## Scope and method\n\n{}\n\nThe bounded collector evaluates filenames, metadata, hashes for eligible evidence documents, and completed oxAudit runs. It does not interpret copyrighted standard text or silently infer human decisions.\n\n## Evidence readiness summary\n\n| Coverage | Supported | Partial | Gap | Manual review | Not applicable |\n|---:|---:|---:|---:|---:|---:|\n| {}% | {} | {} | {} | {} | {} |\n\n## Control matrix\n\n| Reference | Control | Automated evidence | Latest review | Evidence |\n|---|---|---|---|---:|\n",
+        "# {}\n\n**Organization:** {}  \n**Framework:** {} ({})  \n**Assessment:** `{}`  \n**Target:** `{}`  \n**Assessor:** {}  \n**Classification:** {}  \n**Generated:** {}\n\n> **Readiness boundary:** Evidence coverage is not certification, legal advice, or a determination of conformity.\n\n## Executive summary\n\n{}\n\n## Scope and method\n\n{}\n\nThe bounded collector evaluates filenames, metadata, hashes for eligible evidence documents, completed oxAudit runs, and the open findings of the latest ones. It does not interpret copyrighted standard text or silently infer human decisions.\n\n## Evidence readiness summary\n\n| Coverage | Supported | Partial | Gap | Manual review | Not applicable |\n|---:|---:|---:|---:|---:|---:|\n| {}% | {} | {} | {} | {} | {} |\n\n## Control matrix\n\n| Reference | Control | Automated evidence | Latest review | Evidence | Open findings |\n|---|---|---|---|---:|---:|\n",
         md(&report.metadata.title), md(&report.metadata.organization), md(&report.assessment.profile_name), md(&report.assessment.profile_version), md(&report.assessment.id), md(&report.assessment.target_label), md(&report.metadata.assessor), md(&report.metadata.classification), display_time(report.generated_at_ms), md(&report.metadata.executive_summary), md(&report.assessment.metadata.scope), summary.evidence_coverage_percent, summary.supported, summary.partial, summary.gap, summary.manual_review, summary.not_applicable
     );
     for control in &report.assessment.controls {
@@ -147,12 +152,15 @@ fn generate_markdown(report: &ReportDocument) -> String {
                 .into()
             });
         output.push_str(&format!(
-            "| {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} |\n",
             md(&control.reference),
             md(&control.title),
             enum_label(control.automated_status),
             reviewed,
-            control.evidence.len()
+            control.supporting_evidence(),
+            control
+                .findings
+                .map_or_else(|| "-".into(), |findings| findings.open().to_string())
         ));
     }
     output.push_str("\n## Detailed observations\n");
@@ -170,6 +178,10 @@ fn generate_markdown(report: &ReportDocument) -> String {
                 output.push_str("- Evidence: none matched\n");
             } else {
                 for evidence in &control.evidence {
+                    if evidence.is_open_finding() {
+                        output.push_str(&format!("- Open finding: {}\n", md(&evidence.locator)));
+                        continue;
+                    }
                     output.push_str(&format!(
                         "- Evidence: `{}` ({}){}\n",
                         md(&evidence.locator),
@@ -357,6 +369,14 @@ fn generate_pdf(report: &ReportDocument) -> Result<Vec<u8>, String> {
         push_paragraphs(&mut lines, &control.rationale, PdfStyle::Muted);
         if report.metadata.include_evidence {
             for evidence in &control.evidence {
+                if evidence.is_open_finding() {
+                    push_paragraphs(
+                        &mut lines,
+                        &format!("Open finding: {}", evidence.locator),
+                        PdfStyle::Body,
+                    );
+                    continue;
+                }
                 push_paragraphs(
                     &mut lines,
                     &format!("Evidence: {} ({})", evidence.locator, evidence.kind),
@@ -705,6 +725,7 @@ mod tests {
                 root_label: "/project".into(),
                 files: vec![],
                 completed_runs: vec![],
+                findings: vec![],
                 collection_limits: vec!["bounded".into()],
             },
             AssessmentMetadata {

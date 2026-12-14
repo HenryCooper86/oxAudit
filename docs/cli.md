@@ -153,6 +153,7 @@ repository and defaults to the current directory.
 | --- | --- | --- |
 | `--staged` | off | Scan the staged Git index — what a commit would record — for secrets instead of the working tree. In memory only, so `--format` is limited to `text` and `json`, and `--fail-on` defaults to `high`. The rule-pack flags are refused (exit 2), an explicit `--max-file-size` raises the blob cap, and a scan that could not evaluate the whole stage exits 3. Intended for pre-commit hooks; see [`hook`](#hook) |
 | `--format <FORMAT>` | `text` | Output format |
+| `--show-dismissed` | off | Text output only: also list findings dismissed by a review or by project policy, each with its state, expiry and reason. Without it they are counted on one line and left out of the totals. JSON and SARIF always carry them |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
 | `--sarif-uri-prefix <PREFIX>` | scan root inside `GITHUB_WORKSPACE` under GitHub Actions, else none | Prefix SARIF result paths so code scanning resolves them from the repository root when `PATH` is a subdirectory. `""` turns it off. Every relative path is prefixed once; absolute URIs are left alone. Do not prefix the report again afterwards |
 | `--fail-on <SEVERITY>` | `none` (`high` with `--staged`) | Exit 1 when a finding at this severity or higher is reported |

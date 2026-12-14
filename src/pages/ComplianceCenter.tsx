@@ -14,7 +14,7 @@ import { Button, Input, Select, Textarea } from "../components/ui";
 import { InlineState } from "../components/workbench/InlineState";
 import { PanelCollapseButton } from "../components/workbench/PanelCollapseButton";
 import { ToolPage } from "../components/workbench/ToolPage";
-import { READINESS_OPTIONS, readinessClass, readinessLabel } from "../features/compliance/model";
+import { OPEN_FINDING_KIND, READINESS_OPTIONS, readinessClass, readinessLabel } from "../features/compliance/model";
 import { api } from "../lib/api";
 import { useAppStore, useToastStore } from "../lib/stores";
 import { usePanelCollapsed } from "../lib/usePanelCollapsed";
@@ -76,6 +76,10 @@ function ControlReviewCard({
   const [author, setAuthor] = useState(latestReview?.author ?? defaultAuthor);
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  const openFindings = control.evidence.filter((item) => item.kind === OPEN_FINDING_KIND);
+  const supporting = control.evidence.filter((item) => item.kind !== OPEN_FINDING_KIND);
+  const counts = control.findings;
+  const openTotal = counts ? counts.critical + counts.high + counts.medium + counts.low : 0;
 
   const saveReview = async () => {
     setSaving(true);
@@ -106,11 +110,23 @@ function ControlReviewCard({
       </summary>
       <div className="border-t border-border bg-surface-primary px-4 py-4 pl-11">
         <p className="text-[12px] leading-relaxed text-text-secondary">{control.rationale}</p>
-        <div className="mt-3">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-muted">Matched evidence ({control.evidence.length})</p>
-          {control.evidence.length ? (
+        {openFindings.length ? (
+          <div className="mt-3">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-muted">
+              Open findings against this control{openTotal > openFindings.length ? ` (worst ${openFindings.length} of ${openTotal})` : ` (${openFindings.length})`}
+            </p>
             <ul className="mt-1.5 space-y-1.5">
-              {control.evidence.map((evidence) => (
+              {openFindings.map((finding) => (
+                <li key={finding.locator} className="break-all rounded-md border border-error-border bg-error-subtle px-2.5 py-2 text-[11px] text-text-secondary">{finding.locator}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        <div className="mt-3">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-muted">Matched evidence ({supporting.length})</p>
+          {supporting.length ? (
+            <ul className="mt-1.5 space-y-1.5">
+              {supporting.map((evidence) => (
                 <li key={`${evidence.kind}:${evidence.locator}`} className="break-all rounded-md border border-border bg-surface-secondary px-2.5 py-2 font-mono text-[10px] text-text-secondary">
                   <span className="mr-2 font-sans font-semibold uppercase text-accent">{evidence.kind}</span>{evidence.locator}
                   {evidence.contentSha256 ? <span className="mt-1 block text-text-muted">SHA-256 {evidence.contentSha256}</span> : null}

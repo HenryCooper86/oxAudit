@@ -7,7 +7,7 @@ import { ToolPage } from "../components/workbench/ToolPage";
 import { api } from "../lib/api";
 import { fmtDateTime } from "../lib/format";
 import { useToastStore } from "../lib/stores";
-import type { RecentProject, ScanScheduleStatus } from "../lib/types";
+import type { OpenCounts, RecentProject, ScanScheduleStatus } from "../lib/types";
 import { errorMessage } from "../lib/commandError";
 
 const INTERVALS: Array<{ hours: number; label: string }> = [
@@ -25,6 +25,15 @@ const INTERVALS: Array<{ hours: number; label: string }> = [
  * a time, and a scan that collides with one you started waits out the
  * next scheduler tick rather than fighting it.
  */
+/** A dependency tree with no readable scan is unknown, never zero. */
+function dependencyLine(counts: OpenCounts | null | undefined): string {
+  if (!counts) return "Dependencies: no current results";
+  const total = counts.critical + counts.high + counts.medium + counts.low + counts.info + counts.unknown;
+  if (total === 0) return "Dependencies: no open advisories";
+  const worst = counts.critical + counts.high > 0 ? ` (${counts.critical} critical / ${counts.high} high)` : "";
+  return `Dependencies: ${total} open ${total === 1 ? "advisory" : "advisories"}${worst}`;
+}
+
 export function PortfolioPage(): JSX.Element {
   const push = useToastStore((state) => state.push);
   const [projects, setProjects] = useState<RecentProject[] | null>(null);
@@ -230,6 +239,7 @@ export function PortfolioPage(): JSX.Element {
                         "Never scanned"
                       )}
                     </p>
+                    <p className="mt-0.5 text-[11px] text-text-secondary">{dependencyLine(project.dependencyCounts)}</p>
                     {schedule?.enabled && (
                       <p className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-text-muted">
                         <CalendarClock size={11} aria-hidden="true" />

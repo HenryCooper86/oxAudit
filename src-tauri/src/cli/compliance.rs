@@ -674,6 +674,10 @@ fn render_view(view: &ComplianceAssessmentView) -> String {
             control.rationale
         ));
         for evidence in &control.evidence {
+            if evidence.is_open_finding() {
+                text.push_str(&format!("    open finding {}\n", evidence.locator));
+                continue;
+            }
             text.push_str(&format!(
                 "    evidence {} {}",
                 evidence.kind, evidence.locator
@@ -866,6 +870,7 @@ mod tests {
                 root_label: "/project".into(),
                 files: vec![],
                 completed_runs: vec![],
+                findings: vec![],
                 collection_limits: vec!["bounded collection".into()],
             },
             oxaudit_compliance::AssessmentMetadata {

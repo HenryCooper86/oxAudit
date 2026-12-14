@@ -292,6 +292,10 @@ pub struct RecentProject {
     pub open_findings: usize,
     pub critical: usize,
     pub high: usize,
+    /// Open advisories from the latest completed dependency scan. `None` when
+    /// there is no readable one: not evaluated, which is not zero.
+    #[serde(default)]
+    pub dependency_counts: Option<super::project::OpenCounts>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -450,6 +450,11 @@ struct ScanArgs {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 
+    /// In text output, also list findings dismissed by a review or by
+    /// project policy, each with its reason. Other formats always carry them.
+    #[arg(long)]
+    show_dismissed: bool,
+
     /// Write the report here instead of stdout.
     #[arg(long, short)]
     output: Option<PathBuf>,
@@ -1616,7 +1621,7 @@ fn run_scan(args: &ScanArgs, quiet: bool) -> CliResult {
     });
 
     let rendered = match args.format {
-        OutputFormat::Text => render_findings_text(&detail),
+        OutputFormat::Text => render_findings_text(&detail, args.show_dismissed),
         OutputFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&serde_json::json!({
             "summary": summary,
             "findings": detail.findings,
@@ -3232,12 +3237,41 @@ fn build_http_client() -> Result<reqwest::Client, CliError> {
 
 // ------------------------------------------------------------------ renderers
 
-fn render_findings_text(detail: &crate::findings::domain::ScanRunDetail) -> Vec<u8> {
+fn render_findings_text(
+    detail: &crate::findings::domain::ScanRunDetail,
+    show_dismissed: bool,
+) -> Vec<u8> {
     render_scan_text_with_status(
         &detail.summary,
         &detail.findings,
         detail.status == crate::findings::domain::RunStatus::Incomplete,
+        show_dismissed,
     )
+}
+
+/// Findings that still need a decision, and findings somebody already
+/// dismissed. Every count a person reads as work to do uses the first.
+fn split_dismissed(
+    findings: &[crate::models::Finding],
+) -> (Vec<&crate::models::Finding>, Vec<&crate::models::Finding>) {
+    findings
+        .iter()
+        .partition(|finding| gates_the_build(finding))
+}
+
+/// `dismissed (suppressed, until <expiry>): <reason>`.
+fn finding_dismissal(finding: &crate::models::Finding) -> Option<String> {
+    let review = finding
+        .review
+        .as_ref()
+        .filter(|_| !gates_the_build(finding))?;
+    Some(dismissed_line(
+        &crate::findings::advisory_policy::AdvisoryReview {
+            state: review.state,
+            reason: review.reason.clone(),
+            expires_at: review.expires_at.clone(),
+        },
+    ))
 }
 
 /// The shared text rendering: summary header, findings grouped by file,
@@ -3248,48 +3282,82 @@ fn render_scan_text_with_status(
     summary: &crate::models::ScanSummary,
     findings: &[crate::models::Finding],
     incomplete: bool,
+    show_dismissed: bool,
 ) -> Vec<u8> {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    let (open, dismissed) = split_dismissed(findings);
 
-    if findings.is_empty() {
-        if incomplete {
-            let _ = writeln!(out, "No findings among the files that were evaluated.",);
+    if open.is_empty() {
+        // Dismissed findings exist, so "no findings" would be untrue.
+        let what = if dismissed.is_empty() {
+            "No findings"
         } else {
-            let _ = writeln!(out, "No findings in {} file(s).", summary.files_scanned);
+            "No open findings"
+        };
+        if incomplete {
+            let _ = writeln!(out, "{what} among the files that were evaluated.");
+        } else {
+            let _ = writeln!(out, "{what} in {} file(s).", summary.files_scanned);
         }
+    }
+    let listed: Vec<_> = if show_dismissed {
+        findings.iter().collect()
     } else {
-        for (file, mut findings) in findings_by_file(findings) {
-            findings.sort_by_key(|finding| (finding.line, finding.column));
-            let _ = writeln!(out, "\n{file}");
-            for finding in findings {
-                let _ = writeln!(
-                    out,
-                    "  {}:{}  {:<8} {}  [{}]{}",
-                    finding.line,
-                    finding.column,
-                    finding.severity.to_uppercase(),
-                    finding.title,
-                    finding.rule_id,
-                    finding
-                        .cwe
-                        .as_deref()
-                        .map(|cwe| format!(" {cwe}"))
-                        .unwrap_or_default(),
-                );
+        open.clone()
+    };
+    for (file, mut findings) in findings_by_file(listed) {
+        findings.sort_by_key(|finding| (finding.line, finding.column));
+        let _ = writeln!(out, "\n{file}");
+        for finding in findings {
+            let _ = writeln!(
+                out,
+                "  {}:{}  {:<8} {}  [{}]{}",
+                finding.line,
+                finding.column,
+                finding.severity.to_uppercase(),
+                finding.title,
+                finding.rule_id,
+                finding
+                    .cwe
+                    .as_deref()
+                    .map(|cwe| format!(" {cwe}"))
+                    .unwrap_or_default(),
+            );
+            if let Some(dismissal) = finding_dismissal(finding) {
+                let _ = writeln!(out, "         {dismissal}");
             }
         }
+    }
 
+    if !open.is_empty() {
+        let count = |severity: &str| {
+            open.iter()
+                .filter(|finding| finding.severity == severity)
+                .count()
+        };
         let _ = writeln!(
             out,
             "\n{} finding(s): {} critical, {} high, {} medium, {} low, {} info",
-            summary.total_findings,
-            summary.critical,
-            summary.high,
-            summary.medium,
-            summary.low,
-            summary.info
+            open.len(),
+            count("critical"),
+            count("high"),
+            count("medium"),
+            count("low"),
+            count("info")
+        );
+    }
+    if !dismissed.is_empty() {
+        let hint = if show_dismissed {
+            ""
+        } else {
+            " --show-dismissed lists them with their reasons."
+        };
+        let _ = writeln!(
+            out,
+            "{} dismissed by review or project policy (not gating).{hint}",
+            dismissed.len()
         );
     }
 
@@ -3304,9 +3372,9 @@ fn render_scan_text_with_status(
 
 /// Group findings by their file, sorted by path — the grouping both the text
 /// report and the GitHub job summary use.
-fn findings_by_file(
-    findings: &[crate::models::Finding],
-) -> std::collections::BTreeMap<&str, Vec<&crate::models::Finding>> {
+fn findings_by_file<'a>(
+    findings: impl IntoIterator<Item = &'a crate::models::Finding>,
+) -> std::collections::BTreeMap<&'a str, Vec<&'a crate::models::Finding>> {
     let mut by_file: std::collections::BTreeMap<&str, Vec<&crate::models::Finding>> =
         std::collections::BTreeMap::new();
     for finding in findings {
@@ -3524,29 +3592,40 @@ fn render_summary_markdown(
         "{} file(s) scanned, {} skipped, in {} ms.\n",
         summary.files_scanned, summary.files_skipped, summary.duration_ms
     );
-    let _ = writeln!(out, "| Severity | Findings |");
+    let (open, dismissed) = split_dismissed(findings);
+    let count = |severity: &str| {
+        open.iter()
+            .filter(|finding| finding.severity == severity)
+            .count()
+    };
+    let _ = writeln!(out, "| Severity | Open findings |");
     let _ = writeln!(out, "| --- | ---: |");
     for (label, count) in [
-        ("Critical", summary.critical),
-        ("High", summary.high),
-        ("Medium", summary.medium),
-        ("Low", summary.low),
-        ("Info", summary.info),
+        ("Critical", count("critical")),
+        ("High", count("high")),
+        ("Medium", count("medium")),
+        ("Low", count("low")),
+        ("Info", count("info")),
     ] {
         let _ = writeln!(out, "| {label} | {count} |");
     }
-    let dismissed = findings
-        .iter()
-        .filter(|finding| !gates_the_build(finding))
-        .count();
-    if dismissed > 0 {
-        let _ = writeln!(out, "\n{dismissed} dismissed by policy (not annotated).");
+    if !dismissed.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{} dismissed by review or project policy (not annotated).",
+            dismissed.len()
+        );
     }
-    if findings.is_empty() {
-        let _ = writeln!(out, "\nNo findings.");
+    if open.is_empty() {
+        let what = if dismissed.is_empty() {
+            "No findings"
+        } else {
+            "No open findings"
+        };
+        let _ = writeln!(out, "\n{what}.");
     } else {
         let _ = writeln!(out, "\n### Findings");
-        for (file, mut findings) in findings_by_file(findings) {
+        for (file, mut findings) in findings_by_file(open) {
             findings.sort_by_key(|finding| (finding.line, finding.column));
             let _ = writeln!(out, "\n`{file}`");
             for finding in findings {
@@ -5104,7 +5183,7 @@ mod tests {
         };
         let markdown = render_summary_markdown(&summary, &findings);
         assert!(
-            markdown.contains("1 dismissed by policy (not annotated)"),
+            markdown.contains("1 dismissed by review or project policy (not annotated)"),
             "{markdown}"
         );
     }

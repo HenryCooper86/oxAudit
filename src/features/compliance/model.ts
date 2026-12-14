@@ -1,5 +1,8 @@
 import type { ComplianceReadinessStatus } from "../../lib/types";
 
+/** Evidence of this kind speaks against a control; mirrors the Rust engine. */
+export const OPEN_FINDING_KIND = "open finding";
+
 export const READINESS_OPTIONS: Array<{ value: ComplianceReadinessStatus; label: string }> = [
   { value: "supported", label: "Supported by review" },
   { value: "partial", label: "Partially supported" },

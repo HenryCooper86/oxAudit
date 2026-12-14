@@ -216,6 +216,7 @@ fn run_staged_within(args: &ScanArgs, quiet: bool, mut limits: Limits) -> CliRes
             &summary,
             &scanned.findings,
             scanned.truncated_note.is_some() || !scanned.oversized.is_empty(),
+            args.show_dismissed,
         ),
         OutputFormat::Json => oxaudit_parsers::stable_json::to_vec_pretty(&serde_json::json!({
             "summary": summary,

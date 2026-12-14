@@ -30,8 +30,17 @@
             "type": "object",
             "properties": {
               "fileGroups": { "type": "array", "maxItems": 12, "items": { "type": "array", "minItems": 1, "maxItems": 12, "items": { "type": "string", "maxLength": 160 } } },
-              "runKinds": { "type": "array", "uniqueItems": true, "items": { "enum": ["source", "secrets", "dependencies", "binary", "firmware", "import", "verification"] } },
-              "manual": { "type": "boolean" }
+              "runKinds": { "type": "array", "uniqueItems": true, "items": { "enum": ["source", "secrets", "dependencies", "binary", "firmware", "image", "history", "import", "verification"] } },
+              "manual": { "type": "boolean" },
+              "findings": {
+                "type": "object",
+                "description": "Open findings that count against the control. Needs runKinds, and at least one class or weakness.",
+                "properties": {
+                  "classes": { "type": "array", "uniqueItems": true, "items": { "enum": ["code", "secret", "component"] } },
+                  "cwes": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^CWE-[0-9]+$" } }
+                },
+                "additionalProperties": false
+              }
             },
             "additionalProperties": false
           }

@@ -1,6 +1,6 @@
 # Compliance readiness and professional reporting
 
-oxAudit's Compliance Center is an evidence-readiness workflow. It does not certify a product, reproduce copyrighted standards, provide legal advice, or determine conformity. Automated checks only answer a narrow question: "Does this project contain evidence with the expected shape, and are relevant completed oxAudit runs available?" Qualified reviewers own applicability, adequacy, residual risk, and approval decisions.
+oxAudit's Compliance Center is an evidence-readiness workflow. It does not certify a product, reproduce copyrighted standards, provide legal advice, or determine conformity. Automated checks only answer a narrow question: "Does this project contain evidence with the expected shape, are relevant completed oxAudit runs available, and do their open findings contradict the control?" Qualified reviewers own applicability, adequacy, residual risk, and approval decisions.
 
 ## Architecture
 
@@ -8,7 +8,7 @@ The implementation has five deliberately separate boundaries:
 
 1. `oxaudit-compliance` is a presentation- and storage-independent Rust crate. It validates declarative profiles, evaluates bounded evidence snapshots, and calculates reproducible coverage summaries.
 2. Built-in profiles are versioned data in `src-tauri/crates/oxaudit-compliance/profiles/builtin.json`. The public schema is `compliance/schema/compliance-profile.schema.json`.
-3. The desktop adapter collects filenames, metadata, eligible document hashes, and matching completed canonical runs. It never follows symlinks, skips dependency/build/vendor trees, caps traversal depth at 8, caps files at 10,000, hashes individual files only up to 2 MiB, and enforces a 32 MiB total hashing budget.
+3. The desktop adapter collects filenames, metadata, eligible document hashes, matching completed canonical runs, and the findings of the latest completed run of each kind. It never follows symlinks, skips dependency/build/vendor trees, caps traversal depth at 8, caps files at 10,000, hashes individual files only up to 2 MiB, and enforces a 32 MiB total hashing budget.
 4. SQLite stores immutable assessments, append-only reviewer decisions, and report receipts. Report receipts include format, destination, timestamp, metadata, and the final SHA-256 digest.
 5. Report Studio compiles JSON, CSV, Markdown, self-contained HTML, and paginated PDF from the same report document. User-controlled HTML is escaped, CSV is quoted, writes are atomic, and all formats carry the same claim boundary.
 
@@ -56,11 +56,32 @@ ISO and ISO/SAE profiles contain original high-level readiness objectives and of
 
 ## Status semantics
 
-- `supported`: all configured evidence groups matched. This is not a pass or conformity claim.
-- `partial`: some configured evidence groups matched.
-- `gap`: no configured evidence group matched.
+- `supported`: all configured evidence groups matched, and no open finding counts against the control. This is not a pass or conformity claim.
+- `partial`: some configured evidence groups matched, or all did while medium, low or unrated findings are open against the control.
+- `gap`: no configured evidence group matched, or a critical or high finding is open against the control.
 - `manualReview`: the decision cannot be automated.
 - `notApplicable`: a reviewer recorded that the control does not apply, with an audit note.
+
+### Findings and controls
+
+A completed scan shows that somebody looked. What it found decides whether the
+control holds, so controls backed by a scan also read its findings: OWASP A03
+Injection counts open findings with an injection weakness (CWE), and A06 counts
+open advisories against shipped components. The rationale states the counts, and
+the five worst findings are listed with the control.
+
+- Only the latest completed run of each kind counts. A family that was never
+  scanned is stated as missing, not treated as clean.
+- A finding dismissed by a review, `.oxaudit/policy.json` or the advisory policy
+  stops counting while the decision is in force. The rationale says how many
+  were dismissed.
+- Informational findings, and undecided matches in tests, fixtures,
+  documentation and vendored code, never count.
+- Document evidence is matched by name and never read. Files under 64 bytes are
+  ignored, because an empty `incident-response.md` is a placeholder.
+
+Assessments saved by earlier versions keep the status they were given. Run a new
+assessment to include findings.
 
 Automated status remains immutable. Human reviews are separate append-only events, so the application always preserves what the tool observed and what a person later decided.
 
@@ -70,8 +91,9 @@ Automated status remains immutable. Human reviews are separate append-only event
 2. Use original control objectives; do not copy restricted normative text.
 3. Link an official HTTPS source and include the copyright and readiness disclaimers.
 4. Keep each evidence rule bounded. File patterns support case-insensitive `*` wildcards and may not contain parent traversal.
-5. Add engine fixtures that prove expected matches, gaps, manual controls, and profile validation.
-6. Have a subject-matter expert and counsel review scope, terminology, licensing, and the claim boundary before release.
+5. Give every control that lists `runKinds` a `findings` check naming the finding classes (`code`, `secret`, `component`) or CWE numbers that contradict it. Without one, the scan counts as evidence whatever it found.
+6. Add engine fixtures that prove expected matches, gaps, manual controls, and profile validation.
+7. Have a subject-matter expert and counsel review scope, terminology, licensing, and the claim boundary before release.
 
 ## Report contents
 
@@ -79,6 +101,7 @@ Professional reports contain document identity and classification, executive sum
 
 CSV includes the evidence-readiness/non-certification qualification in a
 `claim_boundary` column on every control row, preserving ordinary CSV parsing.
+The `open_findings` column is blank for a control that does not read findings.
 Excluded reviewer decisions, names and notes are not emitted. JSON also honors
 the source-reference disclosure option.
 

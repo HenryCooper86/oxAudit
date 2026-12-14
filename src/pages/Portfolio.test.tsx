@@ -270,3 +270,18 @@ test("structured command errors are shown by message, never as [object Object]",
   await userEvent.click(screen.getByRole("button", { name: /scan now/i }));
   await waitFor(() => expect(toast).toHaveBeenCalledWith("error", "service-a: scan failed — Scanner is busy"));
 });
+
+test("dependency advisories are shown beside source findings, and a missing scan is never zero", async () => {
+  const none = { critical: 0, high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
+  listSourceProjects.mockResolvedValue([
+    project({ projectId: "risky", displayName: "risky", dependencyCounts: { ...none, critical: 1, high: 3, medium: 2 } }),
+    project({ projectId: "clean", displayName: "clean", dependencyCounts: none }),
+    project({ projectId: "unscanned", displayName: "unscanned", dependencyCounts: null }),
+  ]);
+  listScanSchedules.mockResolvedValue([]);
+  render(<PortfolioPage />);
+  const row = async (name: string) => within((await screen.findByText(name)).closest("li")!);
+  expect((await row("risky")).getByText("Dependencies: 6 open advisories (1 critical / 3 high)")).toBeInTheDocument();
+  expect((await row("clean")).getByText("Dependencies: no open advisories")).toBeInTheDocument();
+  expect((await row("unscanned")).getByText("Dependencies: no current results")).toBeInTheDocument();
+});

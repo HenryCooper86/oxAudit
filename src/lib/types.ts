@@ -420,6 +420,19 @@ export interface ComplianceCheckSpec {
   fileGroups: string[][];
   runKinds: CanonicalRunKind[];
   manual: boolean;
+  /** Open findings that count against the control. */
+  findings?: { classes: ComplianceFindingClass[]; cwes: string[] };
+}
+
+export type ComplianceFindingClass = "code" | "secret" | "component";
+
+export interface ComplianceControlFindings {
+  critical: number;
+  high: number;
+  /** Medium, and anything the source left unrated. */
+  medium: number;
+  low: number;
+  dismissed: number;
 }
 
 export interface ComplianceControlProfile {
@@ -461,6 +474,8 @@ export interface ComplianceControlAssessment {
   automatedStatus: ComplianceReadinessStatus;
   rationale: string;
   evidence: ComplianceEvidenceReference[];
+  /** Absent when the control does not read findings, and in older assessments. */
+  findings?: ComplianceControlFindings;
 }
 
 export interface ComplianceAssessmentSummary {
@@ -793,6 +808,15 @@ export interface ProjectContext {
   lastOptions: ScanOptions | null;
 }
 
+export interface OpenCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  info: number;
+  unknown: number;
+}
+
 export interface RecentProject {
   projectId: string;
   canonicalPath: string;
@@ -804,6 +828,8 @@ export interface RecentProject {
   openFindings: number;
   critical: number;
   high: number;
+  /** Open advisories from the latest completed dependency scan; null or absent means not evaluated. */
+  dependencyCounts?: OpenCounts | null;
 }
 
 export interface SeverityCounts {

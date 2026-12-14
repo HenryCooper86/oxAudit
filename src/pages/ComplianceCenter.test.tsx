@@ -111,3 +111,19 @@ test("a review saved for the selected assessment refreshes its visible decision"
   expect(screen.getByText(/Latest review by/)).toHaveTextContent("Reviewer B");
   expect(screen.getByText(/Latest review by/)).toHaveTextContent("Evidence reviewed for B");
 });
+
+test("findings that contradict a control are listed apart from its evidence", async () => {
+  const contradicted = assessment("A");
+  contradicted.controls[0] = { ...contradicted.controls[0], automatedStatus: "gap",
+    findings: { critical: 0, high: 7, medium: 0, low: 0, dismissed: 0 },
+    evidence: [
+      { kind: "open finding", label: "Shell command", locator: "Shell command - app.py:5", contentSha256: null },
+      { kind: "run", label: "Source scan", locator: "run-1", contentSha256: null },
+    ] };
+  vi.spyOn(api, "loadComplianceAssessment").mockResolvedValue(view(contradicted));
+  render(<ComplianceCenterPage />);
+  await userEvent.click(await screen.findByRole("button", { name: /Assessment A/ }));
+  expect(await screen.findByText("Open findings against this control (worst 1 of 7)")).toBeInTheDocument();
+  expect(screen.getByText("Shell command - app.py:5")).toBeInTheDocument();
+  expect(screen.getByText("Matched evidence (1)")).toBeInTheDocument();
+});

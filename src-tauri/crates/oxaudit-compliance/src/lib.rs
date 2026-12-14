@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use oxaudit_domain::RunKind;
+use oxaudit_domain::{RunKind, Severity};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -64,6 +64,30 @@ pub struct CheckSpec {
     pub run_kinds: Vec<RunKind>,
     #[serde(default)]
     pub manual: bool,
+    /// Open findings that count against this control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<FindingCheck>,
+}
+
+/// Which open findings contradict a control. A completed scan shows that
+/// somebody looked; what it found decides whether the control holds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FindingCheck {
+    /// Every finding of these classes counts.
+    #[serde(default)]
+    pub classes: Vec<FindingClass>,
+    /// Code findings with one of these weaknesses count.
+    #[serde(default)]
+    pub cwes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FindingClass {
+    Code,
+    Secret,
+    Component,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,7 +96,24 @@ pub struct EvidenceSnapshot {
     pub root_label: String,
     pub files: Vec<EvidenceFile>,
     pub completed_runs: Vec<RunEvidence>,
+    /// Findings from the latest completed run of each family, open and
+    /// dismissed. Matches in tests, fixtures and vendored code are left out.
+    #[serde(default)]
+    pub findings: Vec<FindingEvidence>,
     pub collection_limits: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FindingEvidence {
+    pub class: FindingClass,
+    /// `None` when the source did not rate it.
+    pub severity: Option<Severity>,
+    pub cwe: Option<String>,
+    pub title: String,
+    pub location: String,
+    /// Dismissed by a recorded review or project policy.
+    pub dismissed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,6 +173,27 @@ pub struct ControlAssessment {
     pub automated_status: ReadinessStatus,
     pub rationale: String,
     pub evidence: Vec<EvidenceReference>,
+    /// Findings counted against this control. `None` when the control does
+    /// not read findings, and in assessments saved before it could.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<ControlFindings>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlFindings {
+    pub critical: usize,
+    pub high: usize,
+    /// Medium, and anything the source left unrated.
+    pub medium: usize,
+    pub low: usize,
+    pub dismissed: usize,
+}
+
+impl ControlFindings {
+    pub fn open(&self) -> usize {
+        self.critical + self.high + self.medium + self.low
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,6 +274,35 @@ pub fn assess(
     })
 }
 
+/// Evidence of this kind speaks against a control; every other kind for it.
+pub const OPEN_FINDING_KIND: &str = "open finding";
+
+impl EvidenceReference {
+    pub fn is_open_finding(&self) -> bool {
+        self.kind == OPEN_FINDING_KIND
+    }
+}
+
+impl ControlAssessment {
+    /// How many files and runs support the control, leaving out the findings
+    /// that contradict it.
+    pub fn supporting_evidence(&self) -> usize {
+        self.evidence
+            .iter()
+            .filter(|item| !item.is_open_finding())
+            .count()
+    }
+
+    pub fn open_findings(&self) -> usize {
+        self.findings.map_or(0, |findings| findings.open())
+    }
+}
+
+/// Smaller files cannot hold the evidence their name promises: an empty
+/// `incident-response.md` is a placeholder, not a procedure.
+pub const MIN_EVIDENCE_FILE_BYTES: u64 = 64;
+const MAX_REFERENCES_PER_GROUP: usize = 5;
+
 fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) -> ControlAssessment {
     if control.check.manual
         && control.check.file_groups.is_empty()
@@ -222,14 +313,16 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
             ReadinessStatus::ManualReview,
             "A qualified reviewer must record this decision.",
             Vec::new(),
+            None,
         );
     }
 
     let mut evidence = Vec::new();
     let mut matched_units = 0usize;
     let mut required_units = control.check.file_groups.len();
+    let mut placeholders = 0usize;
     for group in &control.check.file_groups {
-        let matches = snapshot
+        let (matches, too_small): (Vec<_>, Vec<_>) = snapshot
             .files
             .iter()
             .filter(|file| {
@@ -237,11 +330,12 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
                     .iter()
                     .any(|pattern| wildcard_match(pattern, &file.relative_path))
             })
-            .collect::<Vec<_>>();
+            .partition(|file| file.size_bytes >= MIN_EVIDENCE_FILE_BYTES);
+        placeholders += too_small.len();
         if !matches.is_empty() {
             matched_units += 1;
         }
-        for file in matches.into_iter().take(5) {
+        for file in matches.into_iter().take(MAX_REFERENCES_PER_GROUP) {
             evidence.push(EvidenceReference {
                 kind: "file".into(),
                 label: file.relative_path.clone(),
@@ -250,6 +344,8 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
             });
         }
     }
+    let mut missing_runs = Vec::new();
+    let mut run_matched = false;
     if !control.check.run_kinds.is_empty() {
         required_units += 1;
         let runs = snapshot
@@ -259,8 +355,16 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
             .collect::<Vec<_>>();
         if !runs.is_empty() {
             matched_units += 1;
+            run_matched = true;
+            missing_runs = control
+                .check
+                .run_kinds
+                .iter()
+                .filter(|kind| !runs.iter().any(|run| run.kind == **kind))
+                .map(|kind| format!("{kind:?}").to_lowercase())
+                .collect();
         }
-        for run in runs.into_iter().take(5) {
+        for run in runs.into_iter().take(MAX_REFERENCES_PER_GROUP) {
             evidence.push(EvidenceReference {
                 kind: "run".into(),
                 label: format!("{:?} scan", run.kind),
@@ -272,7 +376,7 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
     evidence.sort_by(|left, right| left.locator.cmp(&right.locator));
     evidence.dedup_by(|left, right| left.kind == right.kind && left.locator == right.locator);
 
-    let (status, rationale) = if required_units == 0 {
+    let (mut status, mut rationale) = if required_units == 0 {
         (
             ReadinessStatus::ManualReview,
             "No automated evidence rule is defined; reviewer judgment is required.".into(),
@@ -300,7 +404,100 @@ fn evaluate_control(control: &ComplianceControl, snapshot: &EvidenceSnapshot) ->
             format!("No evidence matched the {required_units} expected evidence group(s)."),
         )
     };
-    control_result(control, status, &rationale, evidence)
+    if evidence.iter().any(|item| item.kind == "file") {
+        rationale.push_str(" Files are matched by name; their contents were not read.");
+    }
+    if placeholders > 0 {
+        rationale.push_str(&format!(
+            " {placeholders} matching file(s) under {MIN_EVIDENCE_FILE_BYTES} bytes were not counted."
+        ));
+    }
+    if !missing_runs.is_empty() {
+        rationale.push_str(&format!(
+            " No completed {} scan is recorded for this project.",
+            missing_runs.join(" or ")
+        ));
+    }
+
+    let mut findings = None;
+    if let Some(check) = control.check.findings.as_ref().filter(|_| run_matched) {
+        let (counts, references) = matching_findings(check, &snapshot.findings);
+        if counts.critical + counts.high > 0 {
+            status = ReadinessStatus::Gap;
+        } else if counts.open() > 0 && status == ReadinessStatus::Supported {
+            status = ReadinessStatus::Partial;
+        }
+        if counts.open() > 0 {
+            rationale = format!(
+                "{} open finding(s) count against this control: {} critical, {} high, {} medium or unrated, {} low. {rationale}",
+                counts.open(),
+                counts.critical,
+                counts.high,
+                counts.medium,
+                counts.low
+            );
+        }
+        if counts.dismissed > 0 {
+            rationale.push_str(&format!(
+                " {} matching finding(s) were dismissed by a recorded decision.",
+                counts.dismissed
+            ));
+        }
+        evidence.splice(0..0, references);
+        findings = Some(counts);
+    }
+    control_result(control, status, &rationale, evidence, findings)
+}
+
+/// Count what `check` selects and name the worst of it. Informational
+/// findings are notes, not defects, so they never count.
+fn matching_findings(
+    check: &FindingCheck,
+    findings: &[FindingEvidence],
+) -> (ControlFindings, Vec<EvidenceReference>) {
+    let mut counts = ControlFindings::default();
+    let mut open = Vec::new();
+    for finding in findings {
+        let selected = check.classes.contains(&finding.class)
+            || (finding.class == FindingClass::Code
+                && finding
+                    .cwe
+                    .as_ref()
+                    .is_some_and(|cwe| check.cwes.contains(cwe)));
+        if !selected || finding.severity == Some(Severity::Info) {
+            continue;
+        }
+        if finding.dismissed {
+            counts.dismissed += 1;
+            continue;
+        }
+        match finding.severity {
+            Some(Severity::Critical) => counts.critical += 1,
+            Some(Severity::High) => counts.high += 1,
+            Some(Severity::Low) => counts.low += 1,
+            _ => counts.medium += 1,
+        }
+        open.push(finding);
+    }
+    open.sort_by(|left, right| {
+        right
+            .severity
+            .unwrap_or(Severity::Medium)
+            .cmp(&left.severity.unwrap_or(Severity::Medium))
+            .then_with(|| left.location.cmp(&right.location))
+            .then_with(|| left.title.cmp(&right.title))
+    });
+    let references = open
+        .into_iter()
+        .take(MAX_REFERENCES_PER_GROUP)
+        .map(|finding| EvidenceReference {
+            kind: OPEN_FINDING_KIND.into(),
+            label: finding.title.clone(),
+            locator: format!("{} - {}", finding.title, finding.location),
+            content_sha256: None,
+        })
+        .collect();
+    (counts, references)
 }
 
 fn control_result(
@@ -308,6 +505,7 @@ fn control_result(
     status: ReadinessStatus,
     rationale: &str,
     evidence: Vec<EvidenceReference>,
+    findings: Option<ControlFindings>,
 ) -> ControlAssessment {
     ControlAssessment {
         control_id: control.id.clone(),
@@ -318,6 +516,7 @@ fn control_result(
         automated_status: status,
         rationale: rationale.into(),
         evidence,
+        findings,
     }
 }
 
@@ -391,6 +590,19 @@ fn validate_profile(profile: &ComplianceProfile) -> Result<(), ComplianceError> 
         {
             return Err(ComplianceError::InvalidProfile(profile.id.clone()));
         }
+        // A finding check reads what a scan found, so it needs a scan; and a
+        // check that selects nothing would silently never fire.
+        if control.check.findings.as_ref().is_some_and(|check| {
+            control.check.run_kinds.is_empty()
+                || (check.classes.is_empty() && check.cwes.is_empty())
+                || check.cwes.iter().any(|cwe| {
+                    cwe.strip_prefix("CWE-").is_none_or(|number| {
+                        number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+        }) {
+            return Err(ComplianceError::InvalidProfile(profile.id.clone()));
+        }
     }
     Ok(())
 }
@@ -441,10 +653,11 @@ mod tests {
             root_label: "/project".into(),
             files: vec![EvidenceFile {
                 relative_path: "docs/privacy/data-inventory.md".into(),
-                size_bytes: 10,
+                size_bytes: 900,
                 content_sha256: Some("abc".into()),
             }],
             completed_runs: vec![],
+            findings: vec![],
             collection_limits: vec![],
         };
         let result = assess(
@@ -475,5 +688,128 @@ mod tests {
             "Docs/Privacy/data-inventory.md"
         ));
         assert!(!wildcard_match("*hara*", "docs/privacy.md"));
+    }
+
+    fn injection_snapshot(findings: Vec<FindingEvidence>) -> EvidenceSnapshot {
+        EvidenceSnapshot {
+            root_label: "/project".into(),
+            files: vec![EvidenceFile {
+                relative_path: "docs/input-validation.md".into(),
+                size_bytes: 900,
+                content_sha256: None,
+            }],
+            completed_runs: vec![RunEvidence {
+                run_id: "run-1".into(),
+                kind: RunKind::Source,
+                target_label: "/project".into(),
+                completed_at_ms: 1,
+            }],
+            findings,
+            collection_limits: vec![],
+        }
+    }
+
+    fn finding(cwe: &str, severity: Severity) -> FindingEvidence {
+        FindingEvidence {
+            class: FindingClass::Code,
+            severity: Some(severity),
+            cwe: Some(cwe.into()),
+            title: "SQL with f-string".into(),
+            location: "src/app.py:10".into(),
+            dismissed: false,
+        }
+    }
+
+    fn injection_control(snapshot: &EvidenceSnapshot) -> ControlAssessment {
+        let profile = builtin_profile("owasp-top-10-2021").unwrap();
+        let control = profile
+            .controls
+            .iter()
+            .find(|control| control.id == "owasp-a03")
+            .unwrap();
+        evaluate_control(control, snapshot)
+    }
+
+    #[test]
+    fn a_control_is_not_supported_while_high_findings_contradict_it() {
+        let clean = injection_control(&injection_snapshot(vec![]));
+        assert_eq!(clean.automated_status, ReadinessStatus::Supported);
+        assert_eq!(clean.findings, Some(ControlFindings::default()));
+
+        let result = injection_control(&injection_snapshot(vec![
+            finding("CWE-89", Severity::High),
+            // Weaknesses of other categories do not count here.
+            finding("CWE-918", Severity::Critical),
+        ]));
+        assert_eq!(result.automated_status, ReadinessStatus::Gap);
+        assert_eq!(result.findings.unwrap().high, 1);
+        assert_eq!(result.findings.unwrap().critical, 0);
+        assert!(
+            result.rationale.starts_with("1 open finding(s)"),
+            "{}",
+            result.rationale
+        );
+        assert_eq!(result.evidence[0].kind, "open finding");
+        assert!(result.evidence[0].locator.contains("src/app.py:10"));
+    }
+
+    #[test]
+    fn lesser_unrated_informational_and_dismissed_findings_weigh_less() {
+        let medium =
+            injection_control(&injection_snapshot(vec![finding("CWE-79", Severity::Medium)]));
+        assert_eq!(medium.automated_status, ReadinessStatus::Partial);
+
+        let mut unrated = finding("CWE-79", Severity::Medium);
+        unrated.severity = None;
+        let unrated = injection_control(&injection_snapshot(vec![unrated]));
+        assert_eq!(unrated.automated_status, ReadinessStatus::Partial);
+
+        let info = injection_control(&injection_snapshot(vec![finding("CWE-79", Severity::Info)]));
+        assert_eq!(info.automated_status, ReadinessStatus::Supported);
+
+        let mut dismissed = finding("CWE-89", Severity::Critical);
+        dismissed.dismissed = true;
+        let dismissed = injection_control(&injection_snapshot(vec![dismissed]));
+        assert_eq!(dismissed.automated_status, ReadinessStatus::Supported);
+        assert!(
+            dismissed.rationale.contains("1 matching finding(s) were dismissed"),
+            "{}",
+            dismissed.rationale
+        );
+    }
+
+    #[test]
+    fn a_placeholder_file_is_not_evidence() {
+        let mut snapshot = injection_snapshot(vec![]);
+        snapshot.files[0].size_bytes = 2;
+        let result = injection_control(&snapshot);
+        assert_eq!(result.automated_status, ReadinessStatus::Partial);
+        assert!(result.rationale.contains("under 64 bytes"), "{}", result.rationale);
+    }
+
+    #[test]
+    fn an_assessment_saved_before_findings_counted_still_loads() {
+        let mut value =
+            serde_json::to_value(injection_control(&injection_snapshot(vec![]))).unwrap();
+        value.as_object_mut().unwrap().remove("findings");
+        let loaded: ControlAssessment = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.findings, None);
+    }
+
+    /// A scan is evidence for a control only together with what it found.
+    /// The exceptions use the scan as an inventory or as proof of a process.
+    #[test]
+    fn every_control_backed_by_a_scan_reads_its_findings() {
+        for profile in builtin_profiles().unwrap() {
+            for control in profile.controls {
+                let exempt = ["r156-inventory", "soc-cc8"].contains(&control.id.as_str());
+                assert_eq!(
+                    control.check.findings.is_none(),
+                    control.check.run_kinds.is_empty() || exempt,
+                    "{}",
+                    control.id
+                );
+            }
+        }
     }
 }

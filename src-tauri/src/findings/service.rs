@@ -465,6 +465,10 @@ impl FindingsService {
             self.repository.list_recent_projects_page(limit, offset)?
         };
         let now = Utc::now();
+        let dependency_runs = self
+            .repository
+            .canonical_latest_completed_runs_per_target("dependencies")
+            .unwrap_or_default();
         for project in &mut projects {
             // A missing project is distinct from an accessible project with no policy.
             // Retain its saved history, but do not present stale totals as current.
@@ -477,21 +481,22 @@ impl FindingsService {
                 if !accessible() {
                     return None;
                 }
-                let mut run = self.repository.load_run(run_id).ok()?;
-                // Comparison can append baseline-only findings; history totals
-                // describe observations actually saved in the completed run.
-                run.findings
-                    .retain(|finding| finding.observation_run_id == run_id);
-                let findings = super::review::read_only_project_policy_findings(
+                let run = self.repository.load_run(run_id).ok()?;
+                let findings = super::project::current_run_findings(
                     &self.repository,
                     &project.project_id,
-                    run.findings,
+                    run,
                     now,
                 )
                 .ok()?;
                 accessible().then_some(findings)
             });
             project.counts_available = Some(projected.is_some());
+            project.dependency_counts = accessible()
+                .then(|| {
+                    super::project::dependency_counts(&self.repository, &dependency_runs, root, now)
+                })
+                .flatten();
             if let Some(findings) = projected {
                 let open = findings
                     .iter()

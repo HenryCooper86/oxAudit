@@ -420,6 +420,7 @@ fn compliance_assessments_reviews_and_report_receipts_are_durable_and_append_onl
             root_label: "/project".into(),
             files: vec![],
             completed_runs: vec![],
+            findings: vec![],
             collection_limits: vec!["bounded".into()],
         },
         oxaudit_compliance::AssessmentMetadata {
@@ -517,6 +518,7 @@ fn latest_compliance_assessment_is_newest_overall_or_per_profile() {
                 root_label: "/project".into(),
                 files: vec![],
                 completed_runs: vec![],
+                findings: vec![],
                 collection_limits: vec![],
             },
             oxaudit_compliance::AssessmentMetadata {

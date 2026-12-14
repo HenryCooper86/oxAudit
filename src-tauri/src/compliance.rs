@@ -7,15 +7,16 @@ use std::{
 
 use oxaudit_compliance::{
     AssessmentMetadata, ComplianceAssessment, ComplianceProfile, EvidenceFile, EvidenceSnapshot,
-    ReadinessStatus, RunEvidence,
+    FindingEvidence, ReadinessStatus, RunEvidence,
 };
-use oxaudit_domain::RunState;
+use oxaudit_domain::{RunState, Severity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::State;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::findings::project::{project_findings, FindingClass, Standing};
 use crate::findings::service::FindingsState;
 
 const MAX_EVIDENCE_FILES: usize = 10_000;
@@ -636,21 +637,56 @@ fn collect_evidence(
                 .map_err(|error| error.to_string())?
                 .is_some_and(|path| run_matches_root(&path, root));
         if belongs {
-            completed_runs.push(run);
+            completed_runs.push(RunEvidence {
+                run_id: run.id.as_str().into(),
+                kind: run.kind,
+                target_label: run.target_label,
+                completed_at_ms: run.updated_at_ms,
+            });
         }
     }
-    let completed_runs = completed_runs
+    let known = project_findings(repository, root, chrono::Utc::now())
+        .map_err(|error| error.to_string())?;
+    // The run that supplied the findings is evidence even when a hundred
+    // newer runs of other projects pushed it off the listing above.
+    for run in &known.runs {
+        if !completed_runs.iter().any(|seen| seen.run_id == run.run_id) {
+            completed_runs.push(RunEvidence {
+                run_id: run.run_id.clone(),
+                kind: run.kind,
+                target_label: run.target.clone(),
+                completed_at_ms: run.completed_at_ms,
+            });
+        }
+    }
+    let findings = known
+        .findings
         .into_iter()
-        .map(|run| RunEvidence {
-            run_id: run.id.as_str().into(),
-            kind: run.kind,
-            target_label: run.target_label,
-            completed_at_ms: run.updated_at_ms,
+        .filter(|finding| finding.standing != Standing::OutOfScope)
+        .map(|finding| FindingEvidence {
+            class: match finding.class {
+                FindingClass::Code => oxaudit_compliance::FindingClass::Code,
+                FindingClass::Secret => oxaudit_compliance::FindingClass::Secret,
+                FindingClass::Component => oxaudit_compliance::FindingClass::Component,
+            },
+            severity: match finding.severity.as_str() {
+                "critical" => Some(Severity::Critical),
+                "high" => Some(Severity::High),
+                "medium" => Some(Severity::Medium),
+                "low" => Some(Severity::Low),
+                "info" => Some(Severity::Info),
+                _ => None,
+            },
+            dismissed: finding.standing == Standing::Dismissed,
+            cwe: finding.cwe,
+            title: finding.title,
+            location: finding.location,
         })
         .collect();
     let mut collection_limits = vec![format!(
-        "Evidence collection is path/metadata only, depth {MAX_WALK_DEPTH}, at most {MAX_EVIDENCE_FILES} files, with a 32 MiB hashing budget."
+        "Document evidence is matched by path and metadata only, depth {MAX_WALK_DEPTH}, at most {MAX_EVIDENCE_FILES} files, with a 32 MiB hashing budget. Open findings come from the latest completed scan of each kind."
     )];
+    collection_limits.extend(known.limits);
     if truncated {
         collection_limits.push("The file limit was reached; some paths were not evaluated.".into());
     }
@@ -665,6 +701,7 @@ fn collect_evidence(
         root_label: root.to_string_lossy().into_owned(),
         files,
         completed_runs,
+        findings,
         collection_limits,
     })
 }

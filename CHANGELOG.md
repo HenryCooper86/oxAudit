@@ -44,6 +44,21 @@ lists what each release ships.
 
 ### Fixed
 
+- A compliance control is no longer "supported" while the project's own scans
+  contradict it. A completed scan counted as evidence whatever it found, so a
+  project with open injection findings and a critical advisory passed OWASP A03
+  and A06. Open critical and high findings now make the control a gap, lesser
+  ones make it partial, and the assessment, its reports and the Compliance
+  Center name them. Dismissed findings stop counting and are stated. Files under
+  64 bytes are no longer evidence.
+- `scan` text output, the CI job summary and JUnit reports no longer count
+  dismissed findings as open. Totals cover open findings, a separate line counts
+  the dismissed ones, and `--show-dismissed` lists them with their reasons. JSON
+  and SARIF are unchanged.
+- Portfolio shows each project's open dependency advisories beside its source
+  findings. It used to show source findings only, so a project with a critical
+  advisory could read "0 critical". A project without a current dependency scan
+  says so.
 - A tainted variable is no longer treated as safe because one branch assigns it
   a constant. The overwrite rule added on 2026-12-13 recognised branches from a
   list that lacked Java's `switch` and try-with-resources, so the last `case`
