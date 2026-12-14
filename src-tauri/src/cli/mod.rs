@@ -2925,8 +2925,33 @@ fn prepare_cache_dir(directory: &Path) -> Result<(), CliError> {
 fn open_repository(path: &Path) -> Result<FindingsRepository, CliError> {
     // The repository creates missing parents with owner-only permissions. A
     // generic create_dir_all here creates an insecure parent that it rejects.
-    FindingsRepository::open(path)
-        .map_err(|error| failure(format!("cannot open {}: {error}", path.display())))
+    // A bare file name has no parent to check, so resolve it first.
+    let path = compliance::absolute(path)?;
+    FindingsRepository::open(&path).map_err(|error| {
+        let reason = shared_directory(&path).unwrap_or_else(|| error.to_string());
+        failure(format!("cannot open {}: {reason}", path.display()))
+    })
+}
+
+/// Why a database directory is refused when other accounts can enter it.
+#[cfg(unix)]
+fn shared_directory(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = path.parent()?;
+    let mode = std::fs::metadata(parent).ok()?.permissions().mode();
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "other accounts can read {}, and saved scans quote source code. Name a directory that does not exist yet and oxAudit creates a private one, for example --db {}",
+            parent.display(),
+            parent.join(".oxaudit-data").join(path.file_name().unwrap_or_default()).display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn shared_directory(_path: &Path) -> Option<String> {
+    None
 }
 
 /// Resolve rule packs once each, preserving the config-then-flags order.
