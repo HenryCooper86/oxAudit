@@ -56,6 +56,15 @@ test("desktop installers are signed, or unsigned by a recorded decision the note
   assert.match(releaseWorkflow, /The Windows installers are not signed/);
 });
 
+test("every shipped command line finds the planted findings before it is staged", () => {
+  const cli = releaseWorkflow.split("\n  bundle-cli:\n")[1]?.split("\n  container-build:\n")[0] ?? "";
+  const smoke = cli.indexOf("- name: Smoke-test the command line");
+  assert.ok(smoke > 0);
+  assert.ok(smoke < cli.indexOf("- name: Stage and checksum the artifact"));
+  // Windows programs cannot open the shell's /tmp.
+  assert.doesNotMatch(cli, /\/tmp\/smoke/);
+});
+
 test("a release needs no configured secret, and minisign signs only when its key exists", () => {
   // Provenance and keyless Sigstore signatures come from the run's own
   // identity, so their steps carry no condition.

@@ -265,7 +265,9 @@ jobs:
     name: Bundle desktop (${{ matrix.platform }})
     needs: verify
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The macOS app is compiled twice with full link-time optimisation, once
+    # per architecture, and does not finish in an hour on a hosted runner.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -341,44 +343,6 @@ jobs:
           APPLE_SIGNING_IDENTITY: "-"
         run: npm run tauri build -- ${{ matrix.tauri_args }}
 
-      - name: Build the command line
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            # One binary that runs on both architectures, same as the app bundle.
-            cargo build --manifest-path src-tauri/Cargo.toml --release --bin oxaudit-cli --target x86_64-apple-darwin
-            cargo build --manifest-path src-tauri/Cargo.toml --release --bin oxaudit-cli --target aarch64-apple-darwin
-            lipo -create -output /tmp/oxaudit-cli \
-              src-tauri/target/x86_64-apple-darwin/release/oxaudit-cli \
-              src-tauri/target/aarch64-apple-darwin/release/oxaudit-cli
-          else
-            cargo build --manifest-path src-tauri/Cargo.toml --release --bin oxaudit-cli
-          fi
-
-      - name: Smoke-test the command line
-        shell: bash
-        run: |
-          case "${{ runner.os }}" in
-            macOS)   cli=/tmp/oxaudit-cli ;;
-            Windows) cli=src-tauri/target/release/oxaudit-cli.exe ;;
-            *)       cli=src-tauri/target/release/oxaudit-cli ;;
-          esac
-          "$cli" --version
-          # oxAudit scanning oxAudit: the binary must find the planted findings
-          # in the committed ground-truth fixtures, or it is not working.
-          "$cli" scan benchmarks/ground-truth/source-smoke --format sarif -q -o /tmp/smoke.sarif
-          node -e '
-            const sarif = JSON.parse(require("node:fs").readFileSync("/tmp/smoke.sarif", "utf8"));
-            const results = sarif.runs[0].results.length;
-            const rules = sarif.runs[0].tool.driver.rules.length;
-            if (results < 5) throw new Error(`expected planted findings, got ${results}`);
-            if (rules < 1) throw new Error("SARIF carries no rule metadata");
-            console.log(`SARIF: ${results} results across ${rules} rules`);
-          '
-          "$cli" scan benchmarks/ground-truth/source-smoke --fail-on high -q >/dev/null && {
-            echo "::error::--fail-on high should have exited 1 on the fixtures"; exit 1;
-          } || [ $? -eq 1 ]
-
       # A Tauri bundle whose CFBundleExecutable points at the wrong binary still
       # builds, installs, and launches — it just opens no window. Nothing else
       # in the pipeline notices.
@@ -408,7 +372,7 @@ jobs:
           test -n "$(ls staging)" || { echo "::error::no desktop installer was produced"; exit 1; }
           # Read by the publish job for the release notes, not shipped.
           echo "${{ steps.signing.outputs.signed }}" > "staging/SIGNED-${{ runner.os }}.txt"
-          # `bundle-cli` ships the command line, so it is not staged twice.
+          # `bundle-cli` builds, tests and ships the command line.
           ls -la staging
 
       - name: Checksum every artifact
@@ -435,7 +399,7 @@ jobs:
     name: CLI (${{ matrix.platform }})
     needs: verify
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -483,6 +447,32 @@ jobs:
               src-tauri/target/release/oxaudit-cli --version
             fi
           fi
+
+      - name: Smoke-test the command line
+        shell: bash
+        run: |
+          case "${RUNNER_OS}" in
+            macOS)   cli=/tmp/oxaudit-cli ;;
+            Windows) cli=src-tauri/target/release/oxaudit-cli.exe ;;
+            *)       cli=src-tauri/target/release/oxaudit-cli ;;
+          esac
+          "$cli" --version
+          # oxAudit scanning oxAudit: the binary must find the planted findings
+          # in the committed ground-truth fixtures, or it is not working.
+          # The report path is relative because Windows programs cannot open
+          # the shell's /tmp.
+          "$cli" scan benchmarks/ground-truth/source-smoke --format sarif -q -o smoke.sarif
+          node -e '
+            const sarif = JSON.parse(require("node:fs").readFileSync("smoke.sarif", "utf8"));
+            const results = sarif.runs[0].results.length;
+            const rules = sarif.runs[0].tool.driver.rules.length;
+            if (results < 5) throw new Error(`expected planted findings, got ${results}`);
+            if (rules < 1) throw new Error("SARIF carries no rule metadata");
+            console.log(`SARIF: ${results} results across ${rules} rules`);
+          '
+          "$cli" scan benchmarks/ground-truth/source-smoke --fail-on high -q >/dev/null && {
+            echo "::error::--fail-on high should have exited 1 on the fixtures"; exit 1;
+          } || [ $? -eq 1 ]
 
       - name: Check the glibc the command line needs
         if: runner.os == 'Linux'
