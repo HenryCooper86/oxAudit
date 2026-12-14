@@ -44,6 +44,18 @@ lists what each release ships.
 
 ### Fixed
 
+- A tainted variable is no longer treated as safe because one branch assigns it
+  a constant. The overwrite rule added on 2026-12-13 recognised branches from a
+  list that lacked Java's `switch` and try-with-resources, so the last `case`
+  erased the taint of the others. Java recall on the OWASP Benchmark fell from
+  95.8% to 89.8% (36 SQL injections and 31 cross-site scripting cases missed)
+  and is back at 95.8% with no added false positives. An overwrite now counts
+  only in straight-line code, and syntax the rule does not know keeps the
+  finding. No release contained the regression.
+- `row = query(row)` no longer loses the taint of `row`. The assignment was read
+  as replacing the value its own right-hand side was still using.
+- The quality benchmark workflow runs on pull requests that change detection.
+  It ran weekly, so the regression above merged before it was measured.
 - The bearer-token rule no longer reads a TypeScript field declaration such as
   `authorization: TemplateAuthorizationRecord | null` as a token. A value made
   only of capitalised words is a type name; tokens with digits or symbols, or

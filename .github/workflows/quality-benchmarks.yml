@@ -1,6 +1,15 @@
 name: Quality and performance benchmarks
 
 on:
+  # A change to detection is measured before it merges, not a week later.
+  pull_request:
+    paths:
+      - 'src-tauri/src/scanners/**'
+      - 'src-tauri/src/external.rs'
+      - 'src-tauri/crates/oxaudit-scanners/**'
+      - 'benchmarks/baselines/**'
+      - 'tools/*benchmark*.mjs'
+      - '.github/workflows/quality-benchmarks.yml'
   schedule:
     - cron: '23 3 * * 0'
   workflow_dispatch:
@@ -10,7 +19,7 @@ permissions:
 
 concurrency:
   group: quality-benchmarks-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   measure:

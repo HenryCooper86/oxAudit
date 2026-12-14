@@ -1662,8 +1662,10 @@ fn resolve_binding(
         let mut bindings: Vec<(usize, Node<'_>, Node<'_>)> = Vec::new();
         walk(region, &mut |node| {
             if let Some(value) = bound_value(node, source, name) {
-                // A definition after the use cannot be the one that reaches it.
-                if value.start_byte() <= before {
+                // A definition after the use cannot be the one that reaches it,
+                // and neither can one whose own right-hand side holds the use:
+                // `b = run(b)` reads `b` before it writes it.
+                if value.end_byte() <= before {
                     bindings.push((value.start_byte(), node, value));
                 }
             }
@@ -1674,11 +1676,8 @@ fn resolve_binding(
         for (_, node, value) in bindings {
             let taint =
                 classify_with_depth(value, source, Some(function), sink_cwe, depth + 1, scope);
-            // An unconditional top-level reassignment inside the function body
-            // (outside any branch, loop, or try block) replaces the earlier
-            // binding of `name`, eliminating false positives when a tainted
-            // variable is overwritten with a constant or sanitized value before
-            // reaching a sink.
+            // A reassignment every path runs replaces the earlier binding, so
+            // a tainted variable overwritten with a constant is not reported.
             let unconditional = is_unconditional_in_function(node, function);
             if unconditional {
                 *result = Some(taint);
@@ -1694,32 +1693,38 @@ fn resolve_binding(
         }
     }
 
+    /// Does every path through `function` run this binding?
+    ///
+    /// Answered from what is known to be straight-line code, not from a list
+    /// of branches: a branch kind missing from such a list would let one arm
+    /// erase the taint of another, which hides a real defect. Anything not
+    /// named here counts as conditional, and the earlier binding survives.
     fn is_unconditional_in_function(mut node: Node<'_>, function: Node<'_>) -> bool {
         while let Some(parent) = node.parent() {
             if parent.id() == function.id() {
                 return true;
             }
-            if matches!(
+            if !matches!(
                 parent.kind(),
-                "if_statement"
-                    | "elif_clause"
-                    | "else_clause"
-                    | "conditional_expression"
-                    | "ternary_expression"
-                    | "for_statement"
-                    | "for_in_statement"
-                    | "for_each_statement"
-                    | "enhanced_for_statement"
-                    | "while_statement"
-                    | "do_statement"
-                    | "switch_statement"
-                    | "match_statement"
-                    | "match_expression"
-                    | "try_statement"
-                    | "except_clause"
-                    | "catch_clause"
-                    | "finally_clause"
-                    | "with_statement"
+                // Blocks and function bodies
+                "block"
+                    | "statement_block"
+                    | "compound_statement"
+                    | "constructor_body"
+                    | "function_body"
+                    | "body_statement"
+                    | "statements"
+                    | "statement_list"
+                    // Statements that wrap a binding
+                    | "expression_statement"
+                    | "local_variable_declaration"
+                    | "local_declaration_statement"
+                    | "lexical_declaration"
+                    | "variable_declaration"
+                    | "var_declaration"
+                    | "var_spec_list"
+                    | "const_declaration"
+                    | "declaration"
             ) {
                 return false;
             }
@@ -1835,6 +1840,87 @@ mod tests {
     fn taint_for_cwe(source: &str, language: &str, needle: &str, cwe: Option<&str>) -> Taint {
         let offset = source.find(needle).expect("needle present in fixture");
         syntax::parse(source, language).taint_at(source, offset, cwe, Scope::default())
+    }
+
+    // ------------------------------------------------- overwrites and branches
+
+    /// A binding inside a branch may not run, so it must not erase the tainted
+    /// binding beside it. Every case ends with a constant on the last arm.
+    #[test]
+    fn an_overwrite_on_one_branch_does_not_clear_taint() {
+        let cases = [
+            (
+                "java switch statement",
+                "java",
+                "class T { void f(HttpServletRequest request, int k) { String p = request.getParameter(\"p\"); String b = \"x\"; switch (k) { case 1: b = p; break; default: b = \"safe\"; break; } sink(b); } }",
+            ),
+            (
+                "java switch rule",
+                "java",
+                "class T { void f(HttpServletRequest request, int k) { String p = request.getParameter(\"p\"); String b = \"x\"; switch (k) { case 1 -> b = p; default -> b = \"safe\"; } sink(b); } }",
+            ),
+            (
+                "java try with resources",
+                "java",
+                "class T { void f(HttpServletRequest request) { String b = request.getParameter(\"p\"); try (R r = open()) { b = \"safe\"; } catch (Exception e) {} sink(b); } }",
+            ),
+            (
+                "javascript switch",
+                "javascript",
+                "function f(req) { let b = \"x\"; switch (req.query.k) { case \"1\": b = req.query.p; break; default: b = \"safe\"; } sink(b); }",
+            ),
+            (
+                "javascript short circuit",
+                "javascript",
+                "function f(req, k) { let b = req.query.p; k && (b = \"safe\"); sink(b); }",
+            ),
+            (
+                "python match",
+                "python",
+                "def f(k):\n    b = request.args.get('p')\n    match k:\n        case 1:\n            b = 'safe'\n    sink(b)\n",
+            ),
+        ];
+        for (label, language, source) in cases {
+            assert!(
+                matches!(taint_of(source, language, "sink("), Taint::Tainted { .. }),
+                "{label}: {:?}",
+                taint_of(source, language, "sink(")
+            );
+        }
+    }
+
+    #[test]
+    fn a_straight_line_overwrite_still_clears_taint() {
+        let cases = [
+            ("java", "class T { void f(HttpServletRequest request) { String b = request.getParameter(\"p\"); b = \"safe\"; sink(b); } }"),
+            ("java", "class T { void f(HttpServletRequest request) { String b = request.getParameter(\"p\"); { b = \"safe\"; } sink(b); } }"),
+            ("javascript", "function f(req) { let b = req.query.p; b = \"safe\"; sink(b); }"),
+            ("python", "def f():\n    b = request.args.get('p')\n    b = 'safe'\n    sink(b)\n"),
+        ];
+        for (language, source) in cases {
+            assert_eq!(
+                taint_of(source, language, "sink("),
+                Taint::Constant,
+                "{language}: {source}"
+            );
+        }
+    }
+
+    /// The right-hand side runs before the assignment, so the name it reads
+    /// still holds the earlier value.
+    #[test]
+    fn an_assignment_does_not_overwrite_the_value_it_reads() {
+        for (language, source) in [
+            ("java", "class T { void f(HttpServletRequest request) { String b = request.getParameter(\"p\"); b = sink(b); } }"),
+            ("javascript", "function f(req) { let b = req.query.p; b = sink(b); }"),
+            ("python", "def f():\n    b = request.args.get('p')\n    b = sink(b)\n"),
+        ] {
+            assert!(
+                matches!(taint_of(source, language, "sink("), Taint::Tainted { .. }),
+                "{language}: {:?}",
+                taint_of(source, language, "sink(")
+            );
+        }
     }
 
     // ------------------------------------------------------------ constants
