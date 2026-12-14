@@ -278,6 +278,7 @@ pub fn run() {
             commands::reporting::import_external_report,
             commands::reporting::preview_run_export,
             commands::reporting::write_run_export,
+            commands::reporting::download_run_export,
             commands::reporting::list_verification_claims,
             commands::reporting::list_verifications,
             commands::reporting::verify_finding,

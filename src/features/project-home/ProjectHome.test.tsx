@@ -2,6 +2,7 @@ import {
   projectSettings,
   projectContext as context,
   sourceResult,
+  projectFindings,
 } from "../../../tests/fixtures/projectHome";
 import {
   act,
@@ -9,6 +10,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "../../lib/api";
@@ -29,6 +31,7 @@ beforeEach(() => {
   });
   useScanWorkStore.setState({ active: null, check: null });
   vi.spyOn(api, "listSourceProjects").mockResolvedValue([]);
+  vi.spyOn(api, "projectFindingsSummary").mockResolvedValue(projectFindings());
   vi.spyOn(api, "listCanonicalRuns").mockResolvedValue([]);
   vi.spyOn(api, "listSourceRuns").mockResolvedValue([]);
   vi.spyOn(api, "inspectSourceProject").mockImplementation(async (path) =>
@@ -333,4 +336,38 @@ test("home hides stale review counts when current policy cannot be projected", a
   expect(await screen.findByText("Source counts: unavailable — refresh when the project is accessible.")).toBeInTheDocument();
   expect(screen.queryByText("0 source open · 0 critical · 0 high")).not.toBeInTheDocument();
   expect(screen.getAllByText(/Last checked:/).length).toBeGreaterThan(0);
+});
+
+test("home leads with what is open and what to fix first, and refreshes it", async () => {
+  useAppStore.setState({ selectedProject: "/project" });
+  const counts = { critical: 1, high: 2, medium: 0, low: 0, info: 0, unknown: 0 };
+  vi.mocked(api.projectFindingsSummary).mockResolvedValue(projectFindings({
+    open: counts,
+    knownExploited: 1,
+    fixFirst: [{ title: "Update lodash to 4.17.21", detail: "Fixes 2 advisories.", class: "component", severity: "critical", findings: 2, knownExploited: true, publicExploit: false }],
+    runs: [{ runId: "r", kind: "dependencies", target: "/project", completedAtMs: 1, open: 3, dismissed: 0, outOfScope: 0 }],
+    notEvaluated: ["binary"],
+  }));
+  render(<Dashboard />);
+  const open = await screen.findByRole("region", { name: "Open findings" });
+  expect(await within(open).findByText("What to fix first")).toBeInTheDocument();
+  expect(within(open).getByText(/Update lodash to 4.17.21/)).toBeInTheDocument();
+  expect(within(open).getByText(/3 open in total/)).toBeInTheDocument();
+  expect(within(open).getByText("Not evaluated: binaries.")).toBeInTheDocument();
+  // The folder field follows the results once a project is open.
+  expect(open.compareDocumentPosition(screen.getByLabelText("Project folder")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  vi.mocked(api.projectFindingsSummary).mockRejectedValueOnce(new Error("database locked"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh projects" }));
+  expect(await screen.findByText(/Open findings unavailable: database locked/)).toBeInTheDocument();
+  expect(screen.queryByText(/3 open in total/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry open findings" }));
+  expect(await screen.findByText(/3 open in total/)).toBeInTheDocument();
+});
+
+test("a project nothing has checked shows no zero counts", async () => {
+  useAppStore.setState({ selectedProject: "/project" });
+  render(<Dashboard />);
+  expect(await screen.findByText(/Nothing has been checked yet, so open findings are unknown/)).toBeInTheDocument();
+  expect(screen.queryByText(/open in total/)).not.toBeInTheDocument();
 });

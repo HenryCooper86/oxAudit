@@ -17,6 +17,10 @@ when you leave home. Source and dependency scan buttons share ownership so a
 second scan cannot interfere with active work. If settings cannot be loaded,
 open Settings and save usable scan settings before retrying.
 
+Home leads with what is open across every kind of scan, by severity, and the five
+things to fix first. Kinds of scan that never ran are named as not evaluated.
+**Create report** opens Report Studio.
+
 Home distinguishes the latest attempt from the last completed results. Source
 open/critical/high counts and new findings come from durable source history;
 the selected project's dependency total, critical/high counts, and advisory
@@ -44,7 +48,8 @@ contents. The one deliberate exception is `oxaudit-cli scan --staged`: a
 pre-commit gate reads exactly what the commit will contain, so it scans the
 staged index blobs themselves.
 The panel separates the run’s captured revision from the current checkout and
-shows scanned/skipped coverage. Old runs show revision unavailable. Git context
+shows scanned/skipped coverage under **Git base and run details**, where the base
+reference is also set. Old runs show revision unavailable. Git context
 expires on focus changes or after a minute; refresh after editing or staging.
 An empty changed-path view is not evidence of a clean project.
 

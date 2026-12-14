@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { api } from '../lib/api';
+import { saveDownload } from '../lib/download';
 import { useAppStore, useToastStore } from '../lib/stores';
 import type { CanonicalRun, ExportPreview, ImportPreview } from '../lib/types';
 import { ExportCenterPage } from './ExportCenter';
@@ -10,6 +11,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }));
 const transport = vi.hoisted(() => ({ serverMode: false }));
 vi.mock('../lib/transport', () => ({ get serverMode() { return transport.serverMode; }, httpInvoke: vi.fn() }));
+
+vi.mock('../lib/download', () => ({ saveDownload: vi.fn() }));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -389,6 +392,25 @@ test('a server export failure clears on retry and blocks duplicate writes while 
   await act(async () => retry.resolve());
   expect(screen.getByRole('status')).toHaveTextContent('/exports/full.json');
   expect(screen.getByRole('button', { name: 'Save to server' })).toBeEnabled();
+});
+
+test('a browser downloads the export without naming a server path, and drops one the user moved on from', async () => {
+  transport.serverMode = true;
+  const file = { fileName: 'saved-source-oxaudit.json', mediaType: 'application/json', contentBase64: 'e30=', warnings: [] };
+  const late = deferred<typeof file>();
+  vi.spyOn(api, 'listCanonicalRuns').mockResolvedValue([run('saved-source', 'source'), run('saved-image', 'image')]);
+  vi.mocked(api.previewRunExport).mockResolvedValue(exportPreview);
+  vi.spyOn(api, 'downloadRunExport').mockResolvedValueOnce(file).mockRejectedValueOnce('Run no longer exists').mockReturnValueOnce(late.promise);
+  render(<ExportCenterPage />);
+  await userEvent.click(await screen.findByRole('button', { name: 'Download' }));
+  expect(api.downloadRunExport).toHaveBeenCalledExactlyOnceWith('saved-source', 'oxaudit-json');
+  expect(saveDownload).toHaveBeenCalledExactlyOnceWith(file);
+  await userEvent.click(screen.getByRole('button', { name: 'Download' }));
+  expect(await screen.findByText('Run no longer exists')).toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Download' }));
+  await userEvent.selectOptions(screen.getByLabelText('Saved run'), 'saved-image');
+  await act(async () => late.resolve(file));
+  expect(saveDownload).toHaveBeenCalledTimes(1);
 });
 
 test('an already-started server write keeps its captured run, format, and saved-path receipt', async () => {

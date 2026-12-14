@@ -12,7 +12,7 @@ import { ImageScanPage } from "./ImageScanPage";
 import { HistoryScanPage } from "./HistoryScan";
 import { StatusBar } from "../components/workbench/StatusBar";
 import { dependencyResult, projectContext, projectSettings, sourceResult } from "../../tests/fixtures/projectHome";
-import type { BinaryScanResult, CanonicalRun, HistoryScanResult, ImageScanOutcome } from "../lib/types";
+import type { BinaryScanResult, CanonicalRun, Finding, HistoryScanResult, ImageScanOutcome } from "../lib/types";
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -356,4 +356,18 @@ test("history recovery replaces the earlier completed operation with the newest 
   await waitFor(() => expect(within(summary).getByRole("status")).toHaveTextContent("Latest attempt failed"));
   expect(summary).toHaveTextContent("Saved receipt · completed");
   expect(within(summary).getByText("Git object unavailable")).toBeVisible();
+});
+
+const follows = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+test("recorded limits come before the findings they limit, and follow them when there are none", async () => {
+  source.findings = [{ id: "f", fingerprint: "f", ruleId: "js-eval", ruleName: "eval", title: "eval", category: "vulnerability", severity: "high", filePath: "a.js", line: 1, column: 1, scope: "production", review: null, reviewHistory: [], diffStatus: "new", analysis: "syntax", analysisGates: [], observationRunId: source.runId } as unknown as Finding];
+  source.summary.totalFindings = 1;
+  const complete = render(<SourceScanPage />);
+  expect(follows(await screen.findByRole("region", { name: "Source scan results" }), screen.getByRole("region", { name: "Source evidence summary" }))).toBe(true);
+  complete.unmount();
+
+  source.summary.coverageWarnings = ["Could not read private.ts"];
+  render(<SourceScanPage />);
+  expect(follows(await screen.findByRole("region", { name: "Source evidence summary" }), await screen.findByRole("region", { name: "Source scan results" }))).toBe(true);
 });

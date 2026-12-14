@@ -216,6 +216,8 @@ export const api = {
     invoke<ExportPreview>("preview_run_export", { runId, format }),
   writeRunExport: (runId: string, format: ExportFormat, outputPath: string) =>
     invoke<void>("write_run_export", { runId, format, outputPath }),
+  downloadRunExport: (runId: string, format: ExportFormat) =>
+    invoke<ReportDownload>("download_run_export", { runId, format }),
   listVerificationClaims: (runId?: string) =>
     invoke<CanonicalFinding[]>("list_verification_claims", { runId: runId ?? null }),
   listVerifications: (findingId?: string) =>

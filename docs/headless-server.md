@@ -127,22 +127,21 @@ requests whose compressed sizes it could then compare.
 - The **AI assistant** is not available through the server yet; the server
   refuses those commands with a stated reason, and the desktop app or CLI
   remains the way to run AI research.
-- Import/export paths are paths **on the server's filesystem**; a browser
-  cannot open a native save dialog. In Report Studio, enter **Report file on
-  server** including the extension, then choose **Save to server**. The parent
-  directory must already exist and the server process must be able to write
-  there; a path inside the server's own configuration or data directories is
-  refused. Saving replaces an existing file at that path. The receipt
-  identifies the saved server path; this does not download the file to the
-  browser.
+- Import paths are paths **on the server's filesystem**. Reports and exports can
+  go either way: **Download** sends the file to your browser, and **Save to
+  server** writes it to the path you enter, including the extension. For a
+  server path the parent directory must already exist and the server process
+  must be able to write there; a path inside the server's own configuration or
+  data directories is refused. Saving replaces an existing file at that path.
 - Events ride one SSE stream; a client that falls behind is told what it
   missed (`hub://lagged`) rather than silently resuming.
 
 ## Browser import/export
 
-Export Center uses explicit paths on the server; desktop mode keeps native file
-dialogs. In a container, use paths visible inside the container, with the
-appropriate volume mounted. These controls do not upload or download files.
+Export Center downloads exports to your browser or saves them at a path on the
+server; desktop mode keeps native file dialogs. Imports read a path on the
+server and nothing is uploaded. In a container, use paths visible inside the
+container, with the appropriate volume mounted.
 
 1. Enter **Report file on server**, then choose **Inspect report**. Inspect the
    format, inventory, external claims, warnings and SHA-256 before importing.
@@ -152,11 +151,12 @@ appropriate volume mounted. These controls do not upload or download files.
 2. Editing the import path clears its approval, including changing away and
    back to the same path. Inspect it again. If the file's contents change after
    inspection, import fails with a request to preview again.
-3. Select a saved run and format. Enter **Export file on server**, including its
-   extension, then choose **Save to server**. The destination parent must exist
-   and be writable. Saving replaces an existing file; the success status names
-   the destination. The saved report is complete even when its preview is
-   truncated to 1 MiB.
+3. Select a saved run and format, then choose **Download**. To keep the file on
+   the server instead, enter **Export file on server**, including its extension,
+   and choose **Save to server**. The destination parent must exist and be
+   writable. Saving replaces an existing file; the success status names the
+   destination. The file is complete even when its preview is truncated to
+   1 MiB.
 
 Prefer absolute paths such as `/data/reports/run.json`; paths do not expand
 `~` or environment variables. Missing files, malformed reports and unwritable

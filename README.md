@@ -148,11 +148,11 @@ baselines.
 
 <table>
   <tr>
-    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/project-home-dark.png"><img src="docs/images/project-home-light.png" alt="Dashboard for the sample project: the latest project check, open source findings by severity, and the actions to check, resume or open results"></picture></td>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/project-home-dark.png"><img src="docs/images/project-home-light.png" alt="Dashboard for the sample project: open findings by severity, the five things to fix first, and the actions to check the project, open results or create a report"></picture></td>
     <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/quality-lab-dark.png"><img src="docs/images/quality-lab-light.png" alt="Quality Lab scoring the pinned OWASP Benchmark for Java: precision, recall, false-positive rate and Youden index over covered categories, with a per-category table"></picture></td>
   </tr>
   <tr>
-    <td><sub><b>Dashboard</b>: the latest check of a project and what is still open.</sub></td>
+    <td><sub><b>Dashboard</b>: what is open in a project and what to fix first.</sub></td>
     <td><sub><b>Quality Lab</b>: the scanner scored against the OWASP Benchmark, in the app.</sub></td>
   </tr>
 </table>

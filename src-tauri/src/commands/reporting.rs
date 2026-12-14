@@ -595,7 +595,7 @@ pub(crate) fn preview_run_export_inner(
     Ok(ExportPreview {
         format,
         media_type: format_value.media_type().into(),
-        suggested_file_name: format!("{}-{}", run_id.as_str(), format_value.suffix()),
+        suggested_file_name: export_file_name(&run_id, format_value),
         valid: true,
         warnings: generated.warnings,
         artifacts: data.artifacts.len(),
@@ -604,6 +604,45 @@ pub(crate) fn preview_run_export_inner(
         content,
         truncated,
     })
+}
+
+/// The same file `write_run_export` saves, for a browser whose disk the server
+/// cannot reach.
+#[tauri::command(async)]
+pub fn download_run_export(
+    findings: State<'_, FindingsState>,
+    run_id: String,
+    format: String,
+) -> Result<crate::findings_report::ReportDownload, String> {
+    download_run_export_inner(&findings, run_id, format)
+}
+
+pub(crate) fn download_run_export_inner(
+    findings: &FindingsState,
+    run_id: String,
+    format: String,
+) -> Result<crate::findings_report::ReportDownload, String> {
+    let run_id =
+        oxaudit_domain::RunId::parse(run_id).map_err(|_| "invalid run identity".to_string())?;
+    let format = crate::adapters::reporting::ReportFormat::parse(&format)?;
+    let data = report_data(
+        findings.service().map_err(|error| error.to_string())?,
+        &run_id,
+    )?;
+    let generated = crate::adapters::reporting::generate(&data, format)?;
+    Ok(crate::findings_report::report_download(
+        export_file_name(&run_id, format),
+        format.media_type(),
+        &generated.bytes,
+        generated.warnings,
+    ))
+}
+
+fn export_file_name(
+    run_id: &oxaudit_domain::RunId,
+    format: crate::adapters::reporting::ReportFormat,
+) -> String {
+    format!("{}-{}", run_id.as_str(), format.suffix())
 }
 
 #[tauri::command]

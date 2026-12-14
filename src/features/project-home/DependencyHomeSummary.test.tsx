@@ -5,7 +5,7 @@ import { DependencyHomeSummary } from "./DependencyHomeSummary";
 import { api } from "../../lib/api";
 import { useAppStore } from "../../lib/stores";
 import { useScanWorkStore } from "./coordinator";
-import { dependencyResult, projectContext, projectSettings } from "../../../tests/fixtures/projectHome";
+import { dependencyResult, projectContext, projectSettings, projectFindings } from "../../../tests/fixtures/projectHome";
 import type { CanonicalProjectionMetadata, CanonicalRun, DependencyScanResult, Vulnerability } from "../../lib/types";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -31,6 +31,7 @@ beforeEach(() => {
   useAppStore.setState({ selectedProject: "/a", activeProject: null, projectHandoff: null, page: "dashboard", settings: projectSettings });
   useScanWorkStore.setState({ active: null, check: null });
   vi.spyOn(api, "listSourceProjects").mockResolvedValue([]);
+  vi.spyOn(api, "projectFindingsSummary").mockResolvedValue(projectFindings());
   vi.spyOn(api, "listSourceRuns").mockResolvedValue([]);
   vi.spyOn(api, "listCanonicalRuns").mockResolvedValue([receipt(), receipt("saved-b", "/b")]);
   vi.spyOn(api, "inspectSourceProject").mockImplementation(async path => projectContext(path));

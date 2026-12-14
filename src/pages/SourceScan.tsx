@@ -972,6 +972,19 @@ export function SourceScanPage(): JSX.Element {
     setSelectedFingerprint(null);
   };
 
+  const recorded = run ? sourceEvidence(run) : null;
+  // The findings come first. What limits them comes before that, so nobody
+  // reads a partial or empty list as the whole answer.
+  const evidenceFirst = Boolean(recorded && (recorded.caveats.length > 0 || running || cancelled || operationError || findingsTotal === 0));
+  const evidence = run && recorded && (
+    <EvidenceSummary label="Source" evidence={recorded} running={running} cancelling={cancelling}
+        operation={cancelled ? "Latest operation cancelled" : operationError && operationRetry?.kind === "scan" ? "Latest operation failed" : null}>
+        <p>Target: <span className="break-all font-mono">{run.summary.path}</span></p>
+        {!pagedRun && <p>Analysis tiers on recorded findings: {run.findings.filter(finding => finding.analysis === "syntax").length} syntax · {run.findings.filter(finding => finding.analysis === "text").length} text · {run.findings.filter(finding => finding.analysis === "unknown").length} unknown. These counts describe findings, not coverage of every file.</p>}
+        {run.baselineRunId && <p>Baseline run: <span className="break-all font-mono">{run.baselineRunId}</span></p>}
+      </EvidenceSummary>
+  );
+
   const scanUnavailable =
     !scanOptions.values.scanSecrets && !scanOptions.values.scanVulnerabilities;
 
@@ -1048,7 +1061,7 @@ export function SourceScanPage(): JSX.Element {
 
       {project && run && (
         <MetricGrid label="Scan summary" minTile={190}>
-                <MetricTile icon={<Files size={16} aria-hidden="true" />} label="Files" value={run.summary.filesScanned.toLocaleString()} />
+                <MetricTile icon={<Files size={16} aria-hidden="true" />} label="Files" value={run.summary.filesSkipped > 0 ? `${run.summary.filesScanned.toLocaleString()} · ${run.summary.filesSkipped.toLocaleString()} skipped` : run.summary.filesScanned.toLocaleString()} />
                 <MetricTile icon={<KeyRound size={16} aria-hidden="true" />} label="Secrets" value={run.summary.secretsFound.toLocaleString()} />
                 <MetricTile icon={<Bug size={16} aria-hidden="true" />} label="Vulnerabilities" value={run.summary.vulnerabilitiesFound.toLocaleString()} />
                 <MetricTile icon={<ShieldAlert size={16} aria-hidden="true" />} label="Critical / High" value={`${run.summary.critical} / ${run.summary.high}`} attention={run.summary.critical + run.summary.high > 0} />
@@ -1056,37 +1069,7 @@ export function SourceScanPage(): JSX.Element {
               </MetricGrid>
       )}
 
-      {project && (
-        <div className="grid items-start gap-4 min-[980px]:grid-cols-[minmax(0,1fr)_20rem]">
-          <div className="grid gap-4">
-            <SeverityTrend runs={runs} />
-            {!run && runLoadError ? (
-              <InlineState
-                tone="unavailable"
-                title="Saved results unavailable"
-                description={runLoadError}
-                action={<Button variant="outline" onClick={() => { settledRevisionRef.current = null; setLoadVersion((value) => value + 1); }}>Retry loading saved results</Button>}
-              />
-            ) : !run ? (
-              <InlineState tone="idle" title="Project ready" description="No completed source scan has been saved for this project yet." />
-            ) : null}
-          </div>
-          <RunHistory
-            runs={runs}
-            selectedRunId={run?.runId ?? null}
-            loadingRunId={loadingRunId}
-            running={running}
-            onSelect={(runId) => void loadRun(runId)}
-          />
-        </div>
-      )}
-
-      {run && <EvidenceSummary label="Source" evidence={sourceEvidence(run)} running={running} cancelling={cancelling}
-        operation={cancelled ? "Latest operation cancelled" : operationError && operationRetry?.kind === "scan" ? "Latest operation failed" : null}>
-        <p>Target: <span className="break-all font-mono">{run.summary.path}</span></p>
-        {!pagedRun && <p>Analysis tiers on recorded findings: {run.findings.filter(finding => finding.analysis === "syntax").length} syntax · {run.findings.filter(finding => finding.analysis === "text").length} text · {run.findings.filter(finding => finding.analysis === "unknown").length} unknown. These counts describe findings, not coverage of every file.</p>}
-        {run.baselineRunId && <p>Baseline run: <span className="break-all font-mono">{run.baselineRunId}</span></p>}
-      </EvidenceSummary>}
+      {evidenceFirst && evidence}
 
       {run?.persistence.status === "notSaved" && (
         <InlineState
@@ -1239,6 +1222,32 @@ export function SourceScanPage(): JSX.Element {
           description={`No findings were detected in ${run.summary.filesScanned} scanned files; ${run.summary.filesSkipped} files were skipped. This does not establish that unscanned files are safe.`}
           action={<Button type="button" onClick={() => void copyJson()} disabled={copyingJson} variant="outline" size="md"><Clipboard size={13} aria-hidden="true" />Copy JSON</Button>}
         />
+      )}
+
+      {!evidenceFirst && evidence}
+      {project && (
+        <div className="grid items-start gap-4 min-[980px]:grid-cols-[minmax(0,1fr)_20rem]">
+          <div className="grid gap-4">
+            <SeverityTrend runs={runs} />
+            {!run && runLoadError ? (
+              <InlineState
+                tone="unavailable"
+                title="Saved results unavailable"
+                description={runLoadError}
+                action={<Button variant="outline" onClick={() => { settledRevisionRef.current = null; setLoadVersion((value) => value + 1); }}>Retry loading saved results</Button>}
+              />
+            ) : !run ? (
+              <InlineState tone="idle" title="Project ready" description="No completed source scan has been saved for this project yet." />
+            ) : null}
+          </div>
+          <RunHistory
+            runs={runs}
+            selectedRunId={run?.runId ?? null}
+            loadingRunId={loadingRunId}
+            running={running}
+            onSelect={(runId) => void loadRun(runId)}
+          />
+        </div>
       )}
 
       {!run && !project && !targetLoading && !targetError && !scanUnavailable && (

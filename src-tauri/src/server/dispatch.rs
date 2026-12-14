@@ -486,6 +486,20 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 a.format,
             ))
         }
+        "download_run_export" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                run_id: String,
+                format: String,
+            }
+            let a: Args = from_args(&args)?;
+            ok_st(crate::commands::reporting::download_run_export_inner(
+                &ctx.findings,
+                a.run_id,
+                a.format,
+            ))
+        }
         "write_run_export" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]

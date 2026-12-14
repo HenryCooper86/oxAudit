@@ -345,7 +345,7 @@ pub(crate) fn download_compliance_report_inner(
     )?;
     Ok(crate::findings_report::report_download(
         report_file_name(&generated.profile_name, request.format),
-        request.format,
+        request.format.media_type(),
         &generated.bytes,
         generated.warnings,
     ))

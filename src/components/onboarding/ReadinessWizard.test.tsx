@@ -6,7 +6,7 @@ import { useAppStore } from "../../lib/stores";
 import { requestReadinessWizard } from "../../lib/readinessWizard";
 import { useScanWorkStore } from "../../features/project-home/coordinator";
 import { Dashboard } from "../../pages/Dashboard";
-import { projectSettings, projectContext, sourceResult } from "../../../tests/fixtures/projectHome";
+import { projectSettings, projectContext, sourceResult, projectFindings } from "../../../tests/fixtures/projectHome";
 import type { ProjectContext } from "../../lib/types";
 import { ReadinessWizard } from "./ReadinessWizard";
 const transport = vi.hoisted(() => ({ server: false }));
@@ -31,6 +31,7 @@ beforeEach(() => {
   vi.spyOn(api, "scanProject").mockImplementation(async (options) => sourceResult(options.path));
   vi.spyOn(api, "findLockfiles").mockResolvedValue([]);
   vi.spyOn(api, "listSourceProjects").mockResolvedValue([]);
+  vi.spyOn(api, "projectFindingsSummary").mockResolvedValue(projectFindings());
   vi.spyOn(api, "listCanonicalRuns").mockResolvedValue([]);
   vi.spyOn(api, "listSourceRuns").mockResolvedValue([]);
   vi.spyOn(api, "setActiveProject").mockResolvedValue();

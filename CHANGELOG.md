@@ -29,8 +29,12 @@ lists what each release ships.
   whole-request filters, JWTs accepted unsigned, disabled TLS checks in Node,
   predictable session values, shells started through an argument list, Flask's
   debugger, session keys chosen by the request, `lxml` entity resolution,
-  compiled XPath and `ldap3` filters. The rules for calls every application makes (`res.send`,
-  `redirect`, `open`, `execute`) report only what the analysis proves.
+  compiled XPath and `ldap3` filters. The rules for calls every application
+  makes (`res.send`, `redirect`, `open`, `execute`) report only what the analysis
+  proves.
+- The Dashboard shows the open findings of every scan kind by severity and the
+  five things to fix first, names the kinds of scan that never ran, and links to
+  Report Studio.
 - Four compliance profiles: OWASP Top 10:2025, the EU Cyber Resilience Act,
   PCI DSS 4.0.1 (software and vulnerability requirements) and the NIST Secure
   Software Development Framework 1.1. OWASP Top 10:2021 stays available.
@@ -43,19 +47,28 @@ lists what each release ships.
   reasons behind dismissed findings, the scans it rests on, and the kinds of scan
   that never ran. Advisories that one upgrade settles are one line. Before, only
   compliance assessments could be reported.
-- Reports can be downloaded in the browser build. They could only be saved to a
-  path on the server.
+- Reports and Export Center exports can be downloaded in the browser build. They
+  could only be saved to a path on the server.
+- Android packages are read natively: the binary manifest, DEX strings, the
+  resource table, library versions and the v1, v2 and v3 signatures. Security
+  issues in them are saved as findings.
+- More package evidence from images and binaries: RPM's NDB database, Azure
+  Linux's `container-manifest-2`, Rust `cargo-auditable` data, Windows version
+  resources and macOS library identities. `image --platform OS/ARCH` picks one
+  platform from a multi-architecture registry image.
+- Python rules for LDAP and XPath injection and for insecure cookies, and a real
+  TypeScript grammar for `.ts` and `.tsx` files.
+- `template --header "Name: value"` adds a header to every live request, and
+  `--soft-404-calibration` drops matches on sites that answer every path or
+  subdomain. YARA scans look inside archives.
 - The OWASP Benchmark for Python as a second external quality benchmark:
   1,230 Flask handlers labelled by the OWASP project. `oxaudit-cli
   external-benchmark` and the Quality Lab recognise a Java or Python checkout
   from its ground-truth file, and reports name the language whose rules
   answered. `tools/fetch-external-benchmark.mjs` and
   `tools/record-quality-benchmark.mjs` take `--suite java|python`, and the
-  scheduled benchmark workflow gates Python against its own baseline. That
-  first baseline shows a Youden index of 0.186 over the 816 cases in covered
-  categories: command injection, SQL injection and weak randomness are never
-  found, every `eval` and XML parser is flagged, and six categories have no
-  Python rule. See
+  scheduled benchmark workflow gates Python against its own baseline. All
+  fourteen categories have a rule, with a Youden index of 0.628. See
   [quality and performance validation](docs/quality-performance-validation.md#python-suite).
 - Assistant answers and the CVE briefing render tables, strikethrough and task
   lists (GitHub-flavoured markdown). Wide tables scroll inside the answer; raw
@@ -98,6 +111,12 @@ lists what each release ships.
 
 ### Changed
 
+- Findings come first on the Source and Dependencies pages. Trends, run history
+  and the evidence summary follow them, except when a scan recorded limits: those
+  stay above the findings they limit. Review changes is a compact row, with the
+  Git base and run details folded away.
+- The Dashboard names the open project once. The folder field moves below the
+  results while a project is open.
 - PDF reports are about 70 KB instead of 6 MB or more. Only the characters a
   report uses are embedded, not the whole Chinese-capable font.
 - Compliance Center starts with the frameworks of the latest run selected, or
@@ -217,6 +236,11 @@ lists what each release ships.
 
 ### Fixed
 
+- The Dependencies table no longer offers a downgrade as the fix. It showed the
+  first version an advisory lists, so `minimist` 1.2.0 was "fixed" in 0.2.4. It
+  now shows the version that fixes the installed release line.
+- NVD lookups no longer lose results when an answer spans several pages, and
+  cached answers and retries help when NVD is busy or limits requests.
 - Values built up in steps keep their taint in every language. `cmd = "ping ";
   cmd += host` was read as a constant, so the command injection was cleared. In
   JavaScript and Python this also covers list and dictionary contents, template

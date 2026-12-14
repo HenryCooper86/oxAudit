@@ -5,6 +5,7 @@ import { Button, Input, Select } from "../components/ui";
 import { InlineState } from "../components/workbench/InlineState";
 import { ToolPage } from "../components/workbench/ToolPage";
 import { api } from "../lib/api";
+import { saveDownload } from "../lib/download";
 import { serverMode } from "../lib/transport";
 import { useAppStore, useToastStore } from "../lib/stores";
 import type { CanonicalRun, ExportFormat, ExportPreview, ImportPreview } from "../lib/types";
@@ -156,6 +157,30 @@ export function ExportCenterPage(): JSX.Element {
       if (requestedRevision === exportRevision.current) {
         setError(errorMessage(cause));
         push("error", "The export could not be saved");
+      }
+    } finally {
+      exportBusy.current = false;
+      if (mounted.current) setExportWorking(false);
+    }
+  };
+
+  const downloadFile = async () => {
+    if (!preview || loading || exportBusy.current) return;
+    exportBusy.current = true;
+    const requestedRevision = ++exportRevision.current;
+    setExportWorking(true);
+    setError(null);
+    setSavedPath(null);
+    try {
+      const download = await api.downloadRunExport(runId, format);
+      // A file for a selection the user has since left would be a surprise.
+      if (requestedRevision !== exportRevision.current) return;
+      saveDownload(download);
+      push("success", `Downloaded ${download.fileName}`);
+    } catch (cause) {
+      if (requestedRevision === exportRevision.current) {
+        setError(errorMessage(cause));
+        push("error", "The export could not be downloaded");
       }
     } finally {
       exportBusy.current = false;
@@ -349,8 +374,9 @@ export function ExportCenterPage(): JSX.Element {
               />
             </label>
             <p id="export-server-path-help" className="mt-2 text-[11px] text-text-muted">
-              Enter the full file path on the server, including the extension. The destination folder
-              must exist. Saving replaces an existing file at this path; it does not download to your browser.
+              Only needed to save on the server; Download sends the export to this browser. Enter the
+              full file path on the server, including the extension. The destination folder must exist.
+              Saving replaces an existing file at this path.
             </p>
           </div>
         )}
@@ -378,8 +404,14 @@ export function ExportCenterPage(): JSX.Element {
               ) : (
                 <span className="inline-flex items-center gap-1 text-[11px] text-error"><TriangleAlert size={12} aria-hidden="true" />Structure invalid</span>
               )}
-              <Button type="button" onClick={() => void exportFile()} variant="primary" size="md" disabled={exportWorking || (serverMode && !serverExportPath.trim())}>
-                <Download size={13} aria-hidden="true" />
+              {serverMode && (
+                <Button type="button" onClick={() => void downloadFile()} variant="primary" size="md" disabled={exportWorking}>
+                  <Download size={13} aria-hidden="true" />
+                  Download
+                </Button>
+              )}
+              <Button type="button" onClick={() => void exportFile()} variant={serverMode ? "outline" : "primary"} size="md" disabled={exportWorking || (serverMode && !serverExportPath.trim())}>
+                {!serverMode && <Download size={13} aria-hidden="true" />}
                 {exportWorking ? "Saving…" : serverMode ? "Save to server" : "Save export…"}
               </Button>
             </div>

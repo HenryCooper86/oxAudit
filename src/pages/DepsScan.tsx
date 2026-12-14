@@ -501,6 +501,18 @@ export function DepsScanPage() {
   const advisoryDbRequired = useAdvisoryDb && !advisoryDbPath.trim();
   const advisoryDbLookingUp = advisoryDbRequired && advisoryLookup?.status === "loading";
 
+  const recorded = result ? dependencyEvidence(result, receipt) : null;
+  // As on the Source page: findings first, unless something limits them.
+  const evidenceFirst = Boolean(recorded && (recorded.caveats.length > 0 || running || error || vulnerabilityTotal === 0
+    || (operationState && operationState !== "Operation completed") || (attempt && attempt.id !== receipt?.id)));
+  const evidence = result && recorded && (
+    <EvidenceSummary label="Dependency" evidence={recorded} running={running} cancelling={activeWork?.cancelling} attempt={attempt} operation={operationState}>
+        <p>Target: <span className="break-all font-mono">{result.summary.path}</span></p>
+        <p>Advisory fetched time: {result.summary.advisoryFetchedAtMs == null ? "Unknown" : new Date(result.summary.advisoryFetchedAtMs).toISOString()}</p>
+        <p>Exploitation enrichment: {result.summary.enrichment?.status ?? "unknown"}</p>
+      </EvidenceSummary>
+  );
+
   return (
     <ToolPage
       title="Dependencies"
@@ -637,12 +649,6 @@ export function DepsScanPage() {
         progress={progress && phase ? { ...progress, label: progressLabel, unit: phase === "parsing" ? "lockfiles" : undefined } : null}
       />
 
-      {result && <EvidenceSummary label="Dependency" evidence={dependencyEvidence(result, receipt)} running={running} cancelling={activeWork?.cancelling} attempt={attempt} operation={operationState}>
-        <p>Target: <span className="break-all font-mono">{result.summary.path}</span></p>
-        <p>Advisory fetched time: {result.summary.advisoryFetchedAtMs == null ? "Unknown" : new Date(result.summary.advisoryFetchedAtMs).toISOString()}</p>
-        <p>Exploitation enrichment: {result.summary.enrichment?.status ?? "unknown"}</p>
-      </EvidenceSummary>}
-
       {result && (
         <MetricGrid label="Dependency scan summary" minTile={170}>
           <MetricTile icon={<FileText size={16} aria-hidden="true" />} label="Lockfiles" value={result.summary.lockfilesFound.length.toLocaleString()} />
@@ -653,13 +659,7 @@ export function DepsScanPage() {
         </MetricGrid>
       )}
 
-      {result && (!receipt || completeDecisions?.runId === receipt.id) && <UpgradeDecisions result={receipt ? completeDecisions!.data : result} disabled={running || discovering || activeWork !== null || advisoryDbRequired} onRecheck={() => { void run(); }} onSelect={(advisory) => {
-        setQuery(""); setSelectedKey(vulnerabilityKey(advisory));
-        document.getElementById("dependency-advisories")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
-      }} />}
-
-      {result && receipt && completeDecisions?.runId !== receipt.id && <InlineState tone="idle" compact title="Upgrade decisions need the complete saved inventory" description="Load all packages and advisories explicitly to compare upgrade groups." action={<Button disabled={decisionsLoading} variant="outline" onClick={() => void loadCompleteDecisions()}>{decisionsLoading ? "Loading complete upgrade decisions…" : "Load complete upgrade decisions"}</Button>} />}
-      {decisionsError && <InlineState tone="error" compact title="Upgrade decisions unavailable" description={decisionsError} />}
+      {evidenceFirst && evidence}
 
       {result && vulnerabilityTotal > 0 && (
         <section id="dependency-advisories" aria-label="Dependency vulnerabilities" className="overflow-hidden surface-card">
@@ -701,6 +701,16 @@ export function DepsScanPage() {
           )}
         </section>
       )}
+
+      {result && (!receipt || completeDecisions?.runId === receipt.id) && <UpgradeDecisions result={receipt ? completeDecisions!.data : result} disabled={running || discovering || activeWork !== null || advisoryDbRequired} onRecheck={() => { void run(); }} onSelect={(advisory) => {
+        setQuery(""); setSelectedKey(vulnerabilityKey(advisory));
+        document.getElementById("dependency-advisories")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+      }} />}
+
+      {result && receipt && completeDecisions?.runId !== receipt.id && <InlineState tone="idle" compact title="Upgrade decisions need the complete saved inventory" description="Load all packages and advisories explicitly to compare upgrade groups." action={<Button disabled={decisionsLoading} variant="outline" onClick={() => void loadCompleteDecisions()}>{decisionsLoading ? "Loading complete upgrade decisions…" : "Load complete upgrade decisions"}</Button>} />}
+      {decisionsError && <InlineState tone="error" compact title="Upgrade decisions unavailable" description={decisionsError} />}
+
+      {!evidenceFirst && evidence}
 
       {result && vulnerabilityTotal === 0 && result.summary.advisoryCoverage === "complete" && (
         <InlineState
@@ -765,6 +775,14 @@ export function DepsScanPage() {
       )}
     </ToolPage>
   );
+}
+
+/**
+ * The version that fixes this advisory for what is installed. An advisory lists
+ * a fix for each release line, so the first one listed can be a downgrade.
+ */
+function fixVersion(vulnerability: Vulnerability): string | null {
+  return upgradeGroups([vulnerability]).map((group) => group.candidate).find((candidate) => candidate !== null) ?? null;
 }
 
 function VulnerabilityTable({
@@ -861,7 +879,7 @@ function VulnerabilityTable({
                   {vulnerability.installedVersion}
                 </td>
                 <td className="truncate px-3 py-2.5 font-mono text-text-secondary" title={vulnerability.fixedVersions.join(", ")}>
-                  {vulnerability.fixedVersions[0] ?? "—"}
+                  {fixVersion(vulnerability) ?? (vulnerability.fixedVersions.join(", ") || "—")}
                 </td>
                 <td className="truncate px-3 py-2.5 text-text-secondary" title={vulnerability.ecosystem}>
                   {vulnerability.ecosystem}
@@ -885,7 +903,7 @@ function AdvisoryDetail({
   vulnerability: Vulnerability;
   onOpenReference: (reference: string) => Promise<void>;
 }): JSX.Element {
-  const fixCandidate = upgradeGroups([vulnerability]).map((group) => group.candidate).find((candidate) => candidate !== null) ?? null;
+  const fixCandidate = fixVersion(vulnerability);
   return (
     <article className="p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">

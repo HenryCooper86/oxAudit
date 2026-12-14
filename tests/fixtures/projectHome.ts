@@ -2,6 +2,8 @@ import type {
   AppSettings,
   DependencyScanResult,
   ProjectContext,
+  ProjectFindingsSummary,
+  ProjectSummary,
   ScanRunDetail,
 } from "../../src/lib/types";
 export const projectSettings: AppSettings = {
@@ -92,5 +94,20 @@ export function dependencyResult(path = "/real/project"): DependencyScanResult {
     },
     dependencies: [],
     vulnerabilities: [],
+  };
+}
+
+/** A project no scan has covered yet: no runs, so no counts to trust. */
+export function projectFindings(summary: Partial<ProjectSummary> = {}): ProjectFindingsSummary {
+  const none = { critical: 0, high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
+  return {
+    project: "project",
+    target: "/project",
+    summary: {
+      open: none, openCode: none, openSecrets: none, openComponents: none,
+      knownExploited: 0, dismissed: 0, outOfScope: 0, fixFirst: [], moreActions: 0,
+      runs: [], notEvaluated: ["source", "dependencies", "binary", "image", "history"], limits: [],
+      ...summary,
+    },
   };
 }

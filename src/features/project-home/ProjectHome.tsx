@@ -10,6 +10,7 @@ import { useAppStore } from "../../lib/stores";
 import type { ProjectContext, DependencyScanResult } from "../../lib/types";
 import { loadProjectHome, type HomeProject } from "./history";
 import { DependencyHomeSummary } from "./DependencyHomeSummary";
+import { ProjectFindings } from "./ProjectFindings";
 import {
   cancelActiveScan,
   startProjectCheck,
@@ -21,6 +22,7 @@ export function ProjectHome() {
   const settings = useAppStore((state) => state.settings);
   const setSelected = useAppStore((state) => state.setSelectedProject);
   const openProject = useAppStore((state) => state.openProject);
+  const setPage = useAppStore((state) => state.setPage);
   const active = useScanWorkStore((state) => state.active);
   const check = useScanWorkStore((state) => state.check);
   const [input, setInput] = useState(selected ?? "");
@@ -109,30 +111,48 @@ export function ProjectHome() {
     setSelected(context.canonicalPath);
     openProject(context.canonicalPath, family, runId, dependencyResult);
   };
+  const refresh = (
+    <Button variant="outline" onClick={() => setRevision((value) => value + 1)}>
+      Refresh projects
+    </Button>
+  );
+  // First while there is nothing to show, below the results once there is.
+  const folderField = (
+    <div className="surface-card space-y-3 p-4">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-[13px] font-semibold text-text-primary">
+          {selected ? "Open another project" : "Your project"}
+        </h2>
+        {!selected && refresh}
+      </div>
+      <FolderPicker value={input} onChange={setInput} />
+      <Button
+        variant="outline"
+        disabled={!input.trim()}
+        onClick={() => choose(input)}
+      >
+        Open project
+      </Button>
+      {!selected && (
+        <p className="text-[13px] text-text-muted">
+          Choose a project folder to inspect its history and run a project
+          check.
+        </p>
+      )}
+    </div>
+  );
   return (
     <section
       ref={sectionRef}
       aria-label="Project home"
       className="space-y-4 text-[13px] text-text-secondary"
     >
-      <div className="surface-card space-y-3 p-4">
+      {!selected && folderField}
+      {selected && <div className="surface-card space-y-3 p-4">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-[13px] font-semibold text-text-primary">Your project</h2>
-          <Button
-            variant="outline"
-            onClick={() => setRevision((value) => value + 1)}
-          >
-            Refresh projects
-          </Button>
+          {refresh}
         </div>
-        <FolderPicker value={input} onChange={setInput} />
-        <Button
-          variant="outline"
-          disabled={!input.trim()}
-          onClick={() => choose(input)}
-        >
-          Open project
-        </Button>
         {selecting && <p role="status">Inspecting selected project…</p>}
         {selectionError && (
           <p role="alert" className="text-error">
@@ -142,63 +162,11 @@ export function ProjectHome() {
         )}
         {context && (
           <>
-            <div>
-              <h3 className="font-semibold text-text-primary">
-                {context.displayName}
-              </h3>
-              <p className="break-all font-mono text-[12px] text-text-muted">
-                {context.canonicalPath}
+            {context.canonicalPath !== selected && (
+              <p className="break-all text-[12px] text-text-muted">
+                Resolves to <span className="font-mono">{context.canonicalPath}</span>
               </p>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 text-[13px]">
-              <div>
-                <p>Source: {current?.sourceState ?? "not checked"}</p>
-                {current?.historyError && <p className="text-error">Source history unavailable: {current.historyError}. Refresh projects to retry.</p>}
-                {current?.source?.lastCompletedRunId ? (
-                  <>
-                    <p>
-                      Last checked:{" "}
-                      {current.source.lastCompletedAt
-                        ? fmtDateTime(current.source.lastCompletedAt)
-                        : "time unavailable"}
-                    </p>
-                    {current.source.countsAvailable === false ? (
-                      <p>Source counts: unavailable — refresh when the project is accessible.</p>
-                    ) : (
-                      <p>
-                        {current.source.openFindings} source open ·{" "}
-                        {current.source.critical} critical · {current.source.high}{" "}
-                        high
-                      </p>
-                    )}
-                    <p>
-                      New source findings: {current.newFindings ?? "unknown"}
-                    </p>
-                    <p className="text-text-muted">
-                      Counts reflect the last completed source run.
-                    </p>
-                  </>
-                ) : (
-                  <p>Source counts: unknown</p>
-                )}
-              </div>
-              <div>
-                <p>
-                  Dependencies: {current?.dependencies?.state ?? "not checked"}
-                </p>
-                <p>
-                  Last checked:{" "}
-                  {current?.completedDependencies
-                    ? fmtDateTime(
-                        new Date(
-                          current.completedDependencies.updatedAtMs,
-                        ).toISOString(),
-                      )
-                    : "never completed"}
-                </p>
-                <DependencyHomeSummary run={current?.completedDependencies ?? null} revision={revision} refreshing={loading} />
-              </div>
-            </div>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="primary"
@@ -237,18 +205,15 @@ export function ProjectHome() {
               <Button variant="outline" onClick={() => resume("deps-scan")}>
                 Dependency results
               </Button>
+              <Button variant="outline" onClick={() => setPage("report-studio")}>
+                Create report
+              </Button>
             </div>
             <p className="text-[12px] text-text-muted">
               Check project uses saved source options, then discovers lockfiles
               and checks dependencies. No scan runs automatically.
             </p>
           </>
-        )}
-        {!selected && (
-          <p className="text-[13px] text-text-muted">
-            Choose a project folder to inspect its history and run a project
-            check.
-          </p>
         )}
         {displayedCheck && (
           <div
@@ -320,7 +285,65 @@ export function ProjectHome() {
             )}
           </div>
         )}
-      </div>
+        {context && (
+          <>
+            <ProjectFindings
+              projectPath={context.canonicalPath}
+              revision={check?.status ?? ""}
+            />
+            <div className="grid gap-3 border-t border-border pt-3 text-[13px] sm:grid-cols-2">
+              <div>
+                <p>Source: {current?.sourceState ?? "not checked"}</p>
+                {current?.historyError && <p className="text-error">Source history unavailable: {current.historyError}. Refresh projects to retry.</p>}
+                {current?.source?.lastCompletedRunId ? (
+                  <>
+                    <p>
+                      Last checked:{" "}
+                      {current.source.lastCompletedAt
+                        ? fmtDateTime(current.source.lastCompletedAt)
+                        : "time unavailable"}
+                    </p>
+                    {current.source.countsAvailable === false ? (
+                      <p>Source counts: unavailable — refresh when the project is accessible.</p>
+                    ) : (
+                      <p>
+                        {current.source.openFindings} source open ·{" "}
+                        {current.source.critical} critical · {current.source.high}{" "}
+                        high
+                      </p>
+                    )}
+                    <p>
+                      New source findings: {current.newFindings ?? "unknown"}
+                    </p>
+                    <p className="text-text-muted">
+                      Counts reflect the last completed source run.
+                    </p>
+                  </>
+                ) : (
+                  <p>Source counts: unknown</p>
+                )}
+              </div>
+              <div>
+                <p>
+                  Dependencies: {current?.dependencies?.state ?? "not checked"}
+                </p>
+                <p>
+                  Last checked:{" "}
+                  {current?.completedDependencies
+                    ? fmtDateTime(
+                        new Date(
+                          current.completedDependencies.updatedAtMs,
+                        ).toISOString(),
+                      )
+                    : "never completed"}
+                </p>
+                <DependencyHomeSummary run={current?.completedDependencies ?? null} revision={revision} refreshing={loading} />
+              </div>
+            </div>
+          </>
+        )}
+      </div>}
+      {selected && folderField}
       <div className="space-y-2">
         <h2 className="px-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-text-muted">Recent projects</h2>
         {loading && <p role="status">Loading project history…</p>}

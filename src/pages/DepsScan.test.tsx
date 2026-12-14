@@ -162,6 +162,27 @@ test("advisory detail promotes a proven ecosystem candidate to a recommended fix
   expect(await screen.findByText("Fix: upgrade to 1.0.1")).toBeInTheDocument();
 });
 
+test("the Fixed column never offers a version older than the installed one", async () => {
+  const backported: Vulnerability = {
+    id: "GHSA-lines", aliases: [], summary: "Fixed in two release lines", details: "detail", severity: "critical",
+    cvssScore: 9, epss: null, epssPercentile: null, knownExploited: false, ransomware: false, publicExploit: false,
+    directUsage: { referenced: null, referencedFiles: 0, exampleFile: null },
+    ecosystem: "npm", packageName: "leaf", installedVersion: "1.2.0", fixedVersions: ["0.2.4", "1.2.6"],
+    affectedRange: null, references: [], published: null, modified: null, lockfile: "/repo/package-lock.json",
+    occurrence: { installPath: "node_modules/leaf", status: "available", warnings: [], paths: [] },
+    affectedEvidence: { ecosystem: "npm", packageName: "leaf", records: [{ package: { ecosystem: "npm", name: "leaf" }, ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "0.2.4" }, { introduced: "1.0.0" }, { fixed: "1.2.6" }] }] }] },
+  };
+  useAppStore.getState().openProject("/repo", "deps-scan", undefined, {
+    summary: { path: "/repo", lockfilesFound: ["/repo/package-lock.json"], packagesFound: 1, packagesQueried: 1, vulnerabilitiesFound: 1, durationMs: 0 },
+    dependencies: [],
+    vulnerabilities: [backported],
+  });
+  render(<DepsScanPage />);
+  const row = await screen.findByRole("row", { name: "Select leaf advisory GHSA-lines" });
+  expect(row).toHaveTextContent("1.2.6");
+  expect(row).not.toHaveTextContent("0.2.4");
+});
+
 test("advisory detail keeps raw fixed-version chips when no candidate is proven", async () => {
   const legacy: Vulnerability = {
     id: "GHSA-none", aliases: [], summary: "advisory without range evidence", details: "detail", severity: "medium",

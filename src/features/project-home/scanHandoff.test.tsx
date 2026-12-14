@@ -1,5 +1,5 @@
 import { installPagingFixtures } from "../../../tests/fixtures/pagedResults";
-import { projectSettings } from "../../../tests/fixtures/projectHome";
+import { projectSettings, projectFindings } from "../../../tests/fixtures/projectHome";
 import {
   act,
   fireEvent,
@@ -36,6 +36,7 @@ beforeEach(() => {
   });
   useScanWorkStore.setState({ active: null, check: null });
   vi.spyOn(api, "listSourceProjects").mockResolvedValue([]);
+  vi.spyOn(api, "projectFindingsSummary").mockResolvedValue(projectFindings());
   vi.spyOn(api, "listSourceRuns").mockResolvedValue([]);
   vi.spyOn(api, "listCanonicalRuns").mockResolvedValue([]);
   vi.spyOn(api, "inspectSourceProject").mockImplementation(async (path) => ({

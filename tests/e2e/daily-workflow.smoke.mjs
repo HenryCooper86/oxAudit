@@ -139,6 +139,13 @@ test("onboarding, first scan, review, recheck, restart, reopen and SARIF export"
   await expect(page.getByRole("heading", { name: "SARIF 2.1.0 preview" })).toBeVisible({ timeout: 60_000 });
   await expect(page.getByText("Structure valid")).toBeVisible();
   await page.getByLabel("Export file on server").fill(sarifPath);
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Download", exact: true }).click(),
+  ]);
+  const downloaded = JSON.parse(await readFile(await download.path(), "utf8"));
+  expect(downloaded.version).toBe("2.1.0");
+  expect(downloaded.runs[0].results.length).toBeGreaterThan(0);
   await page.getByRole("button", { name: "Save to server" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Saved export to" })).toBeVisible({ timeout: 60_000 });
 

@@ -152,7 +152,7 @@ pub(crate) fn download_findings_report_inner(
             crate::compliance::safe_slug(&report.project),
             request.format.suffix()
         ),
-        request.format,
+        request.format.media_type(),
         &report.bytes,
         report.warnings,
     ))
@@ -160,13 +160,13 @@ pub(crate) fn download_findings_report_inner(
 
 pub(crate) fn report_download(
     file_name: String,
-    format: ComplianceReportFormat,
+    media_type: &str,
     bytes: &[u8],
     warnings: Vec<String>,
 ) -> ReportDownload {
     ReportDownload {
         file_name,
-        media_type: format.media_type().into(),
+        media_type: media_type.into(),
         content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         warnings,
     }

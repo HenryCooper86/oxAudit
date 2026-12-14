@@ -71,12 +71,15 @@ export function FixFirst({ summary, limit = 10 }: { summary: ProjectSummary; lim
   );
 }
 
-/** What the counts rest on. Families that never ran are named, not implied. */
-export function ScanCoverage({ summary }: { summary: ProjectSummary }): JSX.Element {
+/**
+ * What the counts rest on. Families that never ran are named, not implied.
+ * `showRuns` is off where the page already says when each family was checked.
+ */
+export function ScanCoverage({ summary, showRuns = true }: { summary: ProjectSummary; showRuns?: boolean }): JSX.Element {
   const name = (kind: CanonicalRunKind) => KIND_LABEL[kind] ?? kind;
   return (
     <div className="space-y-1 text-[12px] text-text-muted">
-      {summary.runs.map((run) => (
+      {showRuns && summary.runs.map((run) => (
         <p key={run.runId} className="first-letter:uppercase">
           {name(run.kind)} checked {run.completedAtMs > 0 ? fmtDateTime(new Date(run.completedAtMs).toISOString()) : "at an unknown time"}: {run.open} open
         </p>

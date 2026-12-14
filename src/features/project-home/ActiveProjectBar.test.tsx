@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
-import { projectSettings, projectContext } from "../../../tests/fixtures/projectHome";
+import { projectSettings, projectContext, projectFindings } from "../../../tests/fixtures/projectHome";
 import { api } from "../../lib/api";
 import { useAppStore } from "../../lib/stores";
 import { Dashboard } from "../../pages/Dashboard";
@@ -30,6 +30,7 @@ beforeEach(() => {
   });
   useScanWorkStore.setState({ active: null, check: null });
   vi.spyOn(api, "listSourceProjects").mockResolvedValue([]);
+  vi.spyOn(api, "projectFindingsSummary").mockResolvedValue(projectFindings());
   vi.spyOn(api, "listCanonicalRuns").mockResolvedValue([]);
   vi.spyOn(api, "listSourceRuns").mockResolvedValue([]);
   vi.spyOn(api, "inspectSourceProject").mockImplementation(async (path) => projectContext(path));
