@@ -21,6 +21,8 @@ lists what each release ships.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
 ### Added
 
 - macOS and Windows desktop installers on the release page: a universal `.dmg`,
@@ -914,7 +916,8 @@ Windows x86_64, unsigned Linux desktop packages, SBOMs, checksums, minisign
 and Sigstore signatures, and build-provenance attestations, plus the
 composite GitHub Action and the installer script.
 
-[Unreleased]: https://github.com/HenryCooper86/oxAudit/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/HenryCooper86/oxAudit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/HenryCooper86/oxAudit/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/HenryCooper86/oxAudit/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/HenryCooper86/oxAudit/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/HenryCooper86/oxAudit/releases/tag/v0.3.1
