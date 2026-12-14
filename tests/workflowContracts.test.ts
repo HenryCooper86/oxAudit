@@ -56,6 +56,18 @@ test("desktop installers are signed, or unsigned by a recorded decision the note
   assert.match(releaseWorkflow, /The Windows installers are not signed/);
 });
 
+test("the universal macOS app gets a merged command line before it is bundled", () => {
+  const desktop = releaseWorkflow.split("\n  bundle-desktop:\n")[1]?.split("\n  bundle-cli:\n")[0] ?? "";
+  const order = [
+    "tauri build -- --no-bundle",
+    "lipo -create -output src-tauri/target/universal-apple-darwin/release/oxaudit-cli",
+    "tauri bundle --",
+    "for binary in oxaudit oxaudit-cli",
+  ].map((text) => desktop.indexOf(text));
+  assert.ok(order.every((position) => position >= 0), String(order));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+});
+
 test("every shipped command line finds the planted findings before it is staged", () => {
   const cli = releaseWorkflow.split("\n  bundle-cli:\n")[1]?.split("\n  container-build:\n")[0] ?? "";
   const smoke = cli.indexOf("- name: Smoke-test the command line");

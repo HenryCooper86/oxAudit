@@ -317,6 +317,19 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: node tools/require-release-signing.mjs "${{ runner.os }}" $UNSIGNED_DESKTOP
 
+      - name: Compile the desktop app
+        run: npm run tauri build -- --no-bundle ${{ matrix.tauri_args }}
+
+      # The app bundle also carries the command line. For a universal build
+      # Tauri merges the two architectures of the app's own executable only,
+      # then fails to bundle because the merged command line is missing.
+      - name: Merge the command line inside the macOS app
+        if: runner.os == 'macOS'
+        run: |
+          lipo -create -output src-tauri/target/universal-apple-darwin/release/oxaudit-cli \
+            src-tauri/target/x86_64-apple-darwin/release/oxaudit-cli \
+            src-tauri/target/aarch64-apple-darwin/release/oxaudit-cli
+
       - name: Build the signed bundle
         if: steps.signing.outputs.signed == 'true'
         shell: bash
@@ -331,7 +344,7 @@ jobs:
           # Windows Authenticode.
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: npm run tauri build -- ${{ matrix.tauri_args }}
+        run: npm run tauri bundle -- ${{ matrix.tauri_args }}
 
       # "-" is an ad-hoc signature. It names no publisher, but without one
       # macOS calls a downloaded app damaged and offers no way to open it.
@@ -341,7 +354,7 @@ jobs:
         shell: bash
         env:
           APPLE_SIGNING_IDENTITY: "-"
-        run: npm run tauri build -- ${{ matrix.tauri_args }}
+        run: npm run tauri bundle -- ${{ matrix.tauri_args }}
 
       # A Tauri bundle whose CFBundleExecutable points at the wrong binary still
       # builds, installs, and launches — it just opens no window. Nothing else
@@ -359,6 +372,14 @@ jobs:
           fi
           test -x "$app/Contents/MacOS/oxaudit" || { echo "::error::the GUI binary is missing from the bundle"; exit 1; }
           codesign --verify --deep --strict "$app"
+          # Both executables must run on Intel and on Apple Silicon.
+          for binary in oxaudit oxaudit-cli; do
+            archs=$(lipo -archs "$app/Contents/MacOS/$binary")
+            case "$archs" in
+              *x86_64*arm64* | *arm64*x86_64*) ;;
+              *) echo "::error::$binary in the app supports only: $archs"; exit 1 ;;
+            esac
+          done
           echo "Bundle launches $executable"
 
       - name: Stage artifacts
