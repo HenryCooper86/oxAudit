@@ -30,7 +30,7 @@ pub const FAMILIES: [RunKind; 5] = [
     RunKind::History,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FindingClass {
     /// A dangerous pattern in the project's own code or configuration.
@@ -73,6 +73,10 @@ pub struct ProjectFinding {
     /// Rule id, or the advisory id for a component.
     pub rule: String,
     pub cwe: Option<String>,
+    /// `package version`, for a component only.
+    pub component: Option<String>,
+    /// Versions the advisory lists as fixed, as it wrote them.
+    pub fixed_in: Vec<String>,
     /// `path:line` for code, `package version (lockfile)` for a component.
     pub location: String,
     pub description: String,
@@ -151,6 +155,248 @@ impl ProjectFindings {
     pub fn evaluated(&self, kind: RunKind) -> bool {
         self.runs.iter().any(|run| run.kind == kind)
     }
+}
+
+/// One thing to do, covering every finding it settles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixAction {
+    pub title: String,
+    /// Where, and which versions or change would settle it.
+    pub detail: String,
+    pub class: FindingClass,
+    /// The worst severity among the findings it covers.
+    pub severity: String,
+    pub findings: usize,
+    pub known_exploited: bool,
+    pub public_exploit: bool,
+}
+
+/// The short answer to "how is this project doing, and what comes first?".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub open: OpenCounts,
+    pub open_code: OpenCounts,
+    pub open_secrets: OpenCounts,
+    pub open_components: OpenCounts,
+    /// Open advisories in CISA's Known Exploited Vulnerabilities catalogue.
+    pub known_exploited: usize,
+    pub dismissed: usize,
+    pub out_of_scope: usize,
+    pub fix_first: Vec<FixAction>,
+    /// Actions beyond the ones listed.
+    pub more_actions: usize,
+    pub runs: Vec<ProjectRun>,
+    /// Families with no completed scan: unknown, not clean.
+    pub not_evaluated: Vec<RunKind>,
+    pub limits: Vec<String>,
+}
+
+const FIX_FIRST: usize = 10;
+
+impl ProjectFindings {
+    pub fn summary(&self) -> ProjectSummary {
+        let mut summary = ProjectSummary {
+            open: OpenCounts::default(),
+            open_code: OpenCounts::default(),
+            open_secrets: OpenCounts::default(),
+            open_components: OpenCounts::default(),
+            known_exploited: 0,
+            dismissed: self.runs.iter().map(|run| run.dismissed).sum(),
+            out_of_scope: self.runs.iter().map(|run| run.out_of_scope).sum(),
+            fix_first: self.fix_actions(),
+            more_actions: 0,
+            runs: self.runs.clone(),
+            not_evaluated: FAMILIES
+                .into_iter()
+                .filter(|kind| !self.evaluated(*kind))
+                .collect(),
+            limits: self.limits.clone(),
+        };
+        for finding in self.open() {
+            summary.open.add(&finding.severity);
+            match finding.class {
+                FindingClass::Code => summary.open_code.add(&finding.severity),
+                FindingClass::Secret => summary.open_secrets.add(&finding.severity),
+                FindingClass::Component => summary.open_components.add(&finding.severity),
+            }
+            summary.known_exploited += usize::from(finding.known_exploited);
+        }
+        summary.more_actions = summary.fix_first.len().saturating_sub(FIX_FIRST);
+        summary.fix_first.truncate(FIX_FIRST);
+        summary
+    }
+
+    /// Group open findings by what settles them: one upgrade can close many
+    /// advisories, and one rule usually means one change repeated.
+    fn fix_actions(&self) -> Vec<FixAction> {
+        let mut groups: std::collections::BTreeMap<(FindingClass, &str), Vec<&ProjectFinding>> =
+            std::collections::BTreeMap::new();
+        for finding in self.open().filter(|finding| finding.severity != "info") {
+            let key = finding.component.as_deref().unwrap_or(&finding.rule);
+            groups
+                .entry((finding.class, key))
+                .or_default()
+                .push(finding);
+        }
+        // Exploitation likelihood only orders actions; it is not shown as one
+        // number for a group of advisories.
+        let mut ranked: Vec<(u8, bool, bool, f64, FixAction)> = groups
+            .into_iter()
+            .map(|((class, key), findings)| {
+                // `findings` is sorted worst first, and so is each group.
+                let worst = findings[0];
+                let known_exploited = findings.iter().any(|finding| finding.known_exploited);
+                let public_exploit = findings.iter().any(|finding| finding.public_exploit);
+                let epss = findings
+                    .iter()
+                    .filter_map(|finding| finding.epss)
+                    .fold(0.0, f64::max);
+                let (title, detail) = if class == FindingClass::Component {
+                    component_action(key, &findings)
+                } else {
+                    code_action(worst, &findings)
+                };
+                (
+                    severity_rank(&worst.severity),
+                    known_exploited,
+                    public_exploit,
+                    epss,
+                    FixAction {
+                        title,
+                        detail,
+                        class,
+                        severity: worst.severity.clone(),
+                        findings: findings.len(),
+                        known_exploited,
+                        public_exploit,
+                    },
+                )
+            })
+            .collect();
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                .cmp(&left.1)
+                .then_with(|| right.0.cmp(&left.0))
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| right.3.total_cmp(&left.3))
+                .then_with(|| right.4.findings.cmp(&left.4.findings))
+                .then_with(|| left.4.title.cmp(&right.4.title))
+        });
+        ranked.into_iter().map(|entry| entry.4).collect()
+    }
+}
+
+fn component_action(component: &str, findings: &[&ProjectFinding]) -> (String, String) {
+    let advisories = match findings.len() {
+        1 => "1 advisory".to_string(),
+        count => format!("{count} advisories"),
+    };
+    let mut fixed: Vec<&str> = Vec::new();
+    let mut unfixed = 0;
+    for finding in findings {
+        unfixed += usize::from(finding.fixed_in.is_empty());
+        for version in &finding.fixed_in {
+            if !fixed.contains(&version.as_str()) {
+                fixed.push(version);
+            }
+        }
+    }
+    if fixed.is_empty() {
+        return (
+            format!("Replace or mitigate {component}"),
+            format!("{advisories}. No fixed version is published."),
+        );
+    }
+    if let Some(target) = upgrade_target(component, findings) {
+        return (
+            format!("Upgrade {component} to {target}"),
+            format!("Fixes {advisories}."),
+        );
+    }
+    let mut detail = format!("{advisories}. Fixed versions listed: {}.", fixed.join(", "));
+    if unfixed > 0 {
+        detail.push_str(&format!(" {unfixed} without a published fix."));
+    }
+    (format!("Upgrade {component}"), detail)
+}
+
+/// The one version that settles every advisory in the group, when the listed
+/// fixes make that certain: for each advisory it is a listed fix, or newer
+/// than all of them. Anything less certain returns `None`, and the reader
+/// gets the list instead.
+fn upgrade_target(component: &str, findings: &[&ProjectFinding]) -> Option<String> {
+    let installed = release_number(component.rsplit(' ').next()?)?;
+    let mut target: Option<(Vec<u64>, &str)> = None;
+    let mut advisories = Vec::with_capacity(findings.len());
+    for finding in findings {
+        let mut fixes = finding
+            .fixed_in
+            .iter()
+            .map(|version| Some((release_number(version)?, version.as_str())))
+            .collect::<Option<Vec<_>>>()?;
+        fixes.sort();
+        // Fixes below the installed version belong to older release lines.
+        let nearest = fixes.iter().find(|(number, _)| *number > installed)?;
+        if target.as_ref().is_none_or(|best| nearest.0 > best.0) {
+            target = Some(nearest.clone());
+        }
+        advisories.push(fixes);
+    }
+    let (target, label) = target?;
+    let newest = advisories
+        .iter()
+        .all(|fixes| fixes.iter().all(|(number, _)| *number <= target));
+    let listed = advisories.iter().all(|fixes| {
+        fixes.iter().any(|(number, _)| *number == target)
+            || fixes.iter().all(|(number, _)| *number < target)
+    });
+    match (newest, listed) {
+        (true, _) => Some(format!("{label} or later")),
+        (false, true) => Some(label.into()),
+        _ => None,
+    }
+}
+
+/// `1.2.6` as numbers, without trailing zeros. A pre-release or any other
+/// scheme has no order this can state, so it is `None`.
+fn release_number(version: &str) -> Option<Vec<u64>> {
+    let mut parts = version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .split('.')
+        .map(|part| {
+            part.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| part.parse().ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    while parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(parts)
+}
+
+fn code_action(worst: &ProjectFinding, findings: &[&ProjectFinding]) -> (String, String) {
+    const PLACES: usize = 3;
+    let mut places = findings
+        .iter()
+        .take(PLACES)
+        .map(|finding| finding.location.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if findings.len() > PLACES {
+        places.push_str(&format!(" and {} more", findings.len() - PLACES));
+    }
+    let detail = if worst.recommendation.is_empty() {
+        places
+    } else {
+        format!("{places}. {}", worst.recommendation)
+    };
+    (worst.title.clone(), detail)
 }
 
 /// Higher is worse. An unrated advisory ranks beside medium: nobody has said
@@ -448,6 +694,8 @@ fn source_finding(
         title: finding.title,
         rule: finding.rule_id,
         cwe: finding.cwe,
+        component: None,
+        fixed_in: Vec::new(),
         description: finding.description,
         recommendation: finding.recommendation,
         evidence: finding.match_text,
@@ -537,21 +785,21 @@ fn dependency_findings(
                 },
                 rule: name,
                 cwe: None,
+                component: Some(package.clone()),
                 location: format!("{package} ({})", relative_to(&vulnerability.lockfile, root)),
+                // The title already carries the summary.
                 description: if summary.is_empty() {
                     vulnerability.details
                 } else {
-                    summary.into()
+                    String::new()
                 },
                 recommendation: if vulnerability.fixed_versions.is_empty() {
                     "No fixed version is published.".into()
                 } else {
                     format!("Upgrade to {}.", vulnerability.fixed_versions.join(" or "))
                 },
-                evidence: vulnerability
-                    .affected_range
-                    .map(|range| format!("Affected versions: {range}"))
-                    .unwrap_or_default(),
+                fixed_in: vulnerability.fixed_versions,
+                evidence: String::new(),
                 known_exploited: vulnerability.known_exploited,
                 public_exploit: vulnerability.public_exploit,
                 epss: vulnerability.epss,
@@ -639,12 +887,14 @@ fn binary_findings(
                 title: format!("{package}: {}", vulnerability.cve_id),
                 rule: vulnerability.cve_id,
                 cwe: None,
+                component: Some(package.clone()),
                 location: location.clone(),
                 description: format!("Reported by {}.", vulnerability.source),
-                recommendation: match vulnerability.fixed_in {
+                recommendation: match &vulnerability.fixed_in {
                     Some(fixed) => format!("Upgrade to {fixed}."),
                     None => "No fixed version was reported.".into(),
                 },
+                fixed_in: vulnerability.fixed_in.into_iter().collect(),
                 evidence: String::new(),
                 known_exploited: vulnerability.known_exploited,
                 public_exploit: vulnerability.public_exploit,
@@ -664,6 +914,8 @@ fn binary_findings(
             title: issue.title,
             rule: issue.code,
             cwe: (!issue.cwe.is_empty()).then_some(issue.cwe),
+            component: None,
+            fixed_in: Vec::new(),
             location: issue.path,
             description: issue.detail,
             recommendation: String::new(),
@@ -799,6 +1051,49 @@ mod tests {
             "a newer run replaces it"
         );
         assert!(!read(&repository).evaluated(RunKind::Source));
+    }
+
+    #[test]
+    fn an_upgrade_names_one_version_only_when_the_fixes_agree_on_it() {
+        let target = |component: &str, advisories: &[&[&str]]| {
+            let findings: Vec<ProjectFinding> = advisories
+                .iter()
+                .map(|fixed| {
+                    let stored = dependency_findings(
+                        dependency_result(
+                            "complete",
+                            vec![advisory("GHSA-x", "HIGH", Value::Null)],
+                        ),
+                        "run",
+                        Path::new("/work/app"),
+                        Utc::now(),
+                    )
+                    .unwrap();
+                    ProjectFinding {
+                        fixed_in: fixed.iter().map(|version| version.to_string()).collect(),
+                        ..stored.findings[0].clone()
+                    }
+                })
+                .collect();
+            upgrade_target(component, &findings.iter().collect::<Vec<_>>())
+        };
+        let some = |text: &str| Some(text.to_string());
+        // Fixes for the 0.x line are not an upgrade from 1.2.0.
+        assert_eq!(
+            target(
+                "minimist 1.2.0",
+                &[&["0.2.4", "1.2.6"], &["0.2.1", "1.2.3"]]
+            ),
+            some("1.2.6 or later")
+        );
+        assert_eq!(target("a 4.9.0", &[&["4.10"]]), some("4.10 or later"));
+        // 2.0.5 fixes a later release line, so 1.4.0 is safe but "or later" is not.
+        assert_eq!(target("a 1.2.0", &[&["1.4.0", "2.0.5"]]), some("1.4.0"));
+        // 2.1.0 may sit inside the second advisory's 2.x range.
+        assert_eq!(target("a 1.0.0", &[&["2.1.0"], &["1.1.0", "2.3.0"]]), None);
+        // One advisory without a newer fix, or a version with no plain order.
+        assert_eq!(target("a 1.0.0", &[&["1.1.0"], &[]]), None);
+        assert_eq!(target("a 1.0.0", &[&["1.1.0-rc.1"]]), None);
     }
 
     #[test]

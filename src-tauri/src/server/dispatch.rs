@@ -1159,6 +1159,54 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             ))
         }
 
+        "download_compliance_report" => {
+            #[derive(serde::Deserialize)]
+            struct Args {
+                request: crate::compliance::ComplianceReportRequest,
+            }
+            let a: Args = from_args(&args)?;
+            ok_st(crate::compliance::download_compliance_report_inner(
+                &ctx.findings,
+                a.request,
+            ))
+        }
+
+        // ----------------------------------------------- findings report
+        "project_findings_summary" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                project_path: String,
+            }
+            let a: Args = from_args(&args)?;
+            ok_st(crate::findings_report::project_findings_summary_inner(
+                &ctx.findings,
+                &a.project_path,
+            ))
+        }
+        "write_findings_report" => {
+            #[derive(serde::Deserialize)]
+            struct Args {
+                request: crate::findings_report::WriteFindingsReportRequest,
+            }
+            let a: Args = from_args(&args)?;
+            ok_st(crate::findings_report::write_findings_report_inner(
+                &ctx.findings,
+                a.request,
+            ))
+        }
+        "download_findings_report" => {
+            #[derive(serde::Deserialize)]
+            struct Args {
+                request: crate::findings_report::FindingsReportRequest,
+            }
+            let a: Args = from_args(&args)?;
+            ok_st(crate::findings_report::download_findings_report_inner(
+                &ctx.findings,
+                a.request,
+            ))
+        }
+
         // The AI assistant surface needs the streaming chat engine, which is
         // still wired to the Tauri handle. It is refused here rather than
         // silently unavailable, so the GUI states the reason.

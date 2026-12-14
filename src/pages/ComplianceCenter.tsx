@@ -15,6 +15,8 @@ import { InlineState } from "../components/workbench/InlineState";
 import { PanelCollapseButton } from "../components/workbench/PanelCollapseButton";
 import { ToolPage } from "../components/workbench/ToolPage";
 import { OPEN_FINDING_KIND, READINESS_OPTIONS, readinessClass, readinessLabel } from "../features/compliance/model";
+import { useReportSource } from "../features/reports/reportSource";
+import { cacheReportIdentity, readReportIdentity } from "../lib/reportIdentity";
 import { api } from "../lib/api";
 import { useAppStore, useToastStore } from "../lib/stores";
 import { usePanelCollapsed } from "../lib/usePanelCollapsed";
@@ -175,8 +177,8 @@ export function ComplianceCenterPage(): JSX.Element {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [targetPath, setTargetPath] = useState(activeProject ?? "");
   const [title, setTitle] = useState("Compliance evidence readiness assessment");
-  const [organization, setOrganization] = useState("");
-  const [assessor, setAssessor] = useState("");
+  const [organization, setOrganization] = useState(() => readReportIdentity().organization);
+  const [assessor, setAssessor] = useState(() => readReportIdentity().preparedBy);
   const [scope, setScope] = useState("Product software, supporting development lifecycle, and available project evidence.");
   const [selectedView, setSelectedView] = useState<ComplianceAssessmentView | null>(null);
   const [running, setRunning] = useState(false);
@@ -231,6 +233,7 @@ export function ComplianceCenterPage(): JSX.Element {
     setError(null);
     try {
       const assessments = await api.runComplianceAssessment({ targetPath, profileIds: selectedIds, title, organization, assessor, scope });
+      cacheReportIdentity({ organization, preparedBy: assessor });
       setHistory((current) => [...assessments, ...(current ?? [])]);
       if (assessments[0]) await loadAssessment(assessments[0].id);
       push("success", `Created ${assessments.length} durable readiness assessment${assessments.length === 1 ? "" : "s"}`);
@@ -254,7 +257,7 @@ export function ComplianceCenterPage(): JSX.Element {
     <ToolPage
       title="Compliance Center"
       description="Collect bounded project evidence, map it to readiness profiles, and record qualified human decisions without claiming certification."
-      actions={<Button variant="outline" onClick={() => setPage("report-studio")}><FileCheck2 size={13} aria-hidden="true" />Open Report Studio</Button>}
+      actions={<Button variant="outline" onClick={() => { useReportSource.getState().setSource("compliance"); setPage("report-studio"); }}><FileCheck2 size={13} aria-hidden="true" />Open Report Studio</Button>}
     >
       <div className="rounded-md border border-warning-border bg-warning-subtle px-4 py-3 text-[12px] leading-relaxed text-text-secondary">
         <p className="flex items-start gap-2"><ShieldAlert size={15} aria-hidden="true" className="mt-0.5 shrink-0 text-warning" /><span><strong>Evidence readiness, not certification.</strong> Built-in profiles are original high-level mappings to official sources. oxAudit never bundles copyrighted ISO requirements or substitutes for legal, safety, privacy, audit, or type-approval judgment.</span></p>

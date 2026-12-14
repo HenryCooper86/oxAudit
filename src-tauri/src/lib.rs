@@ -14,6 +14,7 @@ pub mod exploit;
 pub mod external;
 mod filewalk;
 pub mod findings;
+mod findings_report;
 mod fs_utils;
 pub mod git_context;
 mod history;
@@ -318,6 +319,10 @@ pub fn run() {
             compliance::save_compliance_review,
             compliance::preview_compliance_report,
             compliance::write_compliance_report,
+            compliance::download_compliance_report,
+            findings_report::project_findings_summary,
+            findings_report::write_findings_report,
+            findings_report::download_findings_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

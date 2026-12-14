@@ -137,6 +137,7 @@ fail_on_new = "high"
 | [`external-benchmark`](#external-benchmark) | Score against the OWASP Benchmark (Java or Python) |
 | [`monitor`](#monitor) | Re-match stored dependency inventories against a local advisory database and report the delta |
 | [`compliance`](#compliance) | Assess project evidence against built-in readiness profiles, record reviewer decisions and compile PDF, HTML, Markdown, CSV or JSON reports |
+| [`report`](#report) | Write a readable report of a project's current findings from its stored scans |
 | [`sca`](#sca) | Run a dependency scan and judge its components against the project's component policy: licenses, release health, advisories, named approvals |
 | [`portfolio`](#portfolio) | Compare stored dependency runs across projects: policy state, shared components, where a component is used |
 
@@ -235,6 +236,39 @@ oxaudit-cli deps [OPTIONS] <PATH>
 | `--advisory-policy <FILE>` | `.oxaudit/advisory-policy.json` | Dismiss advisories by this policy file instead of the project's. Dismissed advisories are still reported but never gate; see [Suppressing a finding](configuration.md#dependency-and-image-advisories) |
 | `--ignore-invalid-policy` | off | Run even when the advisory policy file is invalid |
 | `--no-config` | off | Ignore the scan root's [project config](#project-config) |
+
+## report
+
+```text
+oxaudit-cli report [OPTIONS] --db <FILE> --output <FILE> <PATH>
+```
+
+A report for someone who does not use oxAudit: what is open in the project,
+what to fix first, what was dismissed and why, and which scans it rests on.
+It reads the latest completed scan of each kind stored for `PATH`, with the
+reviews and project policy in force now. It scans nothing itself.
+
+```bash
+oxaudit-cli scan . --db ~/.oxaudit/findings.sqlite3
+oxaudit-cli deps . --db ~/.oxaudit/findings.sqlite3
+oxaudit-cli report . --db ~/.oxaudit/findings.sqlite3 --format pdf -o findings.pdf \
+  --organization "Example Corp" --prepared-by "Dana Reviewer"
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--format <FORMAT>` | `html` | `pdf`, `html`, `markdown`, `csv` or `json`. PDF, HTML and Markdown describe the 500 most severe findings and say so when there are more. CSV and JSON hold all of them |
+| `-o`, `--output <FILE>` | required | File to write. Its directory must exist; a file already there is replaced |
+| `--title <TEXT>` | `Security findings: <project>` | Report title |
+| `--organization`, `--prepared-by`, `--classification` | left out | Cover details |
+| `--note <TEXT>` | left out | Your own text, printed under the generated summary |
+| `--no-evidence` | off | Leave the matched source text out. Credentials are redacted either way |
+| `--no-dismissed` | off | Leave dismissed findings out. The report still says how many there are |
+| `--json` | off | Print the result (path, SHA-256, open count, warnings) as JSON |
+
+Exits 2 when the database holds no completed scan of `PATH`, because an empty
+report would look like a clean result. Open findings do not change the exit
+code; gate with `scan --fail-on`.
 
 ## sca
 

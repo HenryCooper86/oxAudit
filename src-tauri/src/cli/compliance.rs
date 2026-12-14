@@ -533,7 +533,7 @@ fn run_report(args: &ReportArgs, quiet: bool) -> CliResult {
 
 // ------------------------------------------------------------------- helpers
 
-fn open_state(db: &Path) -> Result<FindingsState, CliError> {
+pub(super) fn open_state(db: &Path) -> Result<FindingsState, CliError> {
     Ok(FindingsState::available(FindingsService::new(
         open_repository(db)?,
     )))
@@ -602,7 +602,7 @@ fn profile_hint(message: String) -> String {
 
 /// The receipt records where the report went, so a relative `--output` is
 /// resolved against the working directory first.
-fn absolute(path: &Path) -> Result<PathBuf, CliError> {
+pub(super) fn absolute(path: &Path) -> Result<PathBuf, CliError> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
@@ -611,7 +611,7 @@ fn absolute(path: &Path) -> Result<PathBuf, CliError> {
         .map_err(|error| failure(format!("cannot resolve {}: {error}", path.display())))
 }
 
-fn print_json(value: &impl Serialize) -> CliResult {
+pub(super) fn print_json(value: &impl Serialize) -> CliResult {
     let mut bytes = oxaudit_parsers::stable_json::to_vec_pretty(value)
         .map_err(|error| failure(error.to_string()))?;
     bytes.push(b'\n');

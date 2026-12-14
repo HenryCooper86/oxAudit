@@ -573,6 +573,81 @@ export interface ComplianceReportReceipt {
   createdAtMs: number;
   metadata: ComplianceReportMetadata;
 }
+
+/** A finished report for the browser to save. */
+export interface ReportDownload {
+  fileName: string;
+  mediaType: string;
+  contentBase64: string;
+  warnings: string[];
+}
+
+export type ProjectFindingClass = "code" | "secret" | "component";
+
+export interface FixAction {
+  title: string;
+  detail: string;
+  class: ProjectFindingClass;
+  severity: string;
+  findings: number;
+  knownExploited: boolean;
+  publicExploit: boolean;
+}
+
+export interface ProjectRun {
+  runId: string;
+  kind: CanonicalRunKind;
+  target: string;
+  completedAtMs: number;
+  open: number;
+  dismissed: number;
+  outOfScope: number;
+}
+
+export interface ProjectSummary {
+  open: OpenCounts;
+  openCode: OpenCounts;
+  openSecrets: OpenCounts;
+  openComponents: OpenCounts;
+  knownExploited: number;
+  dismissed: number;
+  outOfScope: number;
+  fixFirst: FixAction[];
+  moreActions: number;
+  runs: ProjectRun[];
+  /** Scan kinds with no completed scan: unknown, not clean. */
+  notEvaluated: CanonicalRunKind[];
+  limits: string[];
+}
+
+export interface ProjectFindingsSummary {
+  project: string;
+  target: string;
+  summary: ProjectSummary;
+}
+
+export interface FindingsReportRequest {
+  projectPath: string;
+  format: ComplianceReportFormat;
+  metadata: {
+    title: string;
+    organization: string;
+    preparedBy: string;
+    classification: string;
+    note: string;
+    includeEvidence: boolean;
+    includeDismissed: boolean;
+  };
+}
+
+export interface FindingsReportReceipt {
+  format: ComplianceReportFormat;
+  outputPath: string;
+  contentSha256: string;
+  openFindings: number;
+  warnings: string[];
+}
+
 export type ReviewOrigin = "local" | "projectPolicy";
 export type Gate =
   | "intended"

@@ -1,16 +1,16 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
-import { api } from "../lib/api";
-import { save } from "../lib/dialog";
-import { useToastStore } from "../lib/stores";
-import type { ComplianceAssessment, ComplianceReportPreview, ComplianceReportReceipt } from "../lib/types";
-import { ReportStudioPage } from "./ReportStudio";
+import { api } from "../../lib/api";
+import { save } from "../../lib/dialog";
+import { useToastStore } from "../../lib/stores";
+import type { ComplianceAssessment, ComplianceReportPreview, ComplianceReportReceipt } from "../../lib/types";
+import { ComplianceReport } from "./ComplianceReport";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("../lib/dialog", () => ({ save: vi.fn() }));
+vi.mock("../../lib/dialog", () => ({ save: vi.fn() }));
 const transport = vi.hoisted(() => ({ serverMode: false }));
-vi.mock("../lib/transport", () => ({ get serverMode() { return transport.serverMode; }, httpInvoke: vi.fn() }));
+vi.mock("../../lib/transport", () => ({ get serverMode() { return transport.serverMode; }, httpInvoke: vi.fn() }));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -49,7 +49,7 @@ beforeEach(() => {
 
 test("browser reports require a server destination and save without a native dialog", async () => {
   transport.serverMode = true;
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   const button = await screen.findByRole("button", { name: "Save to server" });
   expect(button).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Report file on server"), { target: { value: "   " } });
@@ -67,7 +67,7 @@ test("editing the server destination while compilation is pending cancels the ob
   transport.serverMode = true;
   const pending = deferred<ComplianceReportPreview>();
   vi.mocked(api.previewComplianceReport).mockReturnValueOnce(pending.promise);
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   fireEvent.change(await screen.findByLabelText("Report file on server"), { target: { value: "/reports/old.pdf" } });
   await userEvent.click(screen.getByRole("button", { name: "Save to server" }));
   fireEvent.change(screen.getByLabelText("Report file on server"), { target: { value: "/reports/new.pdf" } });
@@ -80,7 +80,7 @@ test("editing the server destination while compilation is pending cancels the ob
 test("server write failures are visible and a retry announces the saved path", async () => {
   transport.serverMode = true;
   vi.mocked(api.writeComplianceReport).mockRejectedValueOnce("Destination directory does not exist");
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   fireEvent.change(await screen.findByLabelText("Report file on server"), { target: { value: "/reports/current.pdf" } });
   await userEvent.click(screen.getByRole("button", { name: "Save to server" }));
   expect(await screen.findByText("Destination directory does not exist")).toBeInTheDocument();
@@ -95,7 +95,7 @@ test.each(["assessment", "metadata", "A to B to A"])(
     const pending = deferred<ComplianceReportReceipt>();
     vi.mocked(save).mockResolvedValue("/reports/a.pdf");
     vi.mocked(api.writeComplianceReport).mockReturnValueOnce(pending.promise);
-    render(<ReportStudioPage />);
+    render(<ComplianceReport />);
     await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
     await waitFor(() => expect(api.writeComplianceReport).toHaveBeenCalledTimes(1));
     const [request] = vi.mocked(api.writeComplianceReport).mock.calls[0];
@@ -121,7 +121,7 @@ test.each(["assessment", "format", "metadata", "disclosure", "A to B to A"])(
   "a pending preview cannot publish after changing %s", async (change) => {
     const pending = deferred<ComplianceReportPreview>();
     vi.mocked(api.previewComplianceReport).mockReturnValueOnce(pending.promise);
-    render(<ReportStudioPage />);
+    render(<ComplianceReport />);
     await userEvent.click(await screen.findByRole("button", { name: "Build preview" }));
     if (change === "assessment" || change === "A to B to A") {
       await userEvent.selectOptions(screen.getByLabelText("Durable assessment"), "B");
@@ -143,7 +143,7 @@ test.each(["assessment", "format", "metadata", "disclosure", "A to B to A"])(
 test("an obsolete preview failure does not become the current report's error", async () => {
   const pending = deferred<ComplianceReportPreview>();
   vi.mocked(api.previewComplianceReport).mockReturnValueOnce(pending.promise);
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   await userEvent.click(await screen.findByRole("button", { name: "Build preview" }));
   await userEvent.selectOptions(screen.getByLabelText("Durable assessment"), "B");
   await act(async () => pending.reject("Assessment A unavailable"));
@@ -155,7 +155,7 @@ test.each([
   { name: "synchronously refused", fail: () => { throw "File dialog unavailable"; } },
 ])("a $name save dialog shows an error and allows retry", async ({ fail }) => {
   vi.mocked(save).mockImplementationOnce(fail).mockResolvedValueOnce("/reports/a.pdf");
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
   expect(await screen.findByText("File dialog unavailable")).toBeInTheDocument();
   expect(api.writeComplianceReport).not.toHaveBeenCalled();
@@ -167,7 +167,7 @@ test.each([
 test("save stays busy throughout the dialog and refuses an obsolete destination", async () => {
   const destination = deferred<string | null>();
   vi.mocked(save).mockReturnValue(destination.promise);
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
   await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
   expect(screen.getByRole("button", { name: "Save…" })).toBeDisabled();
@@ -180,7 +180,7 @@ test("save stays busy throughout the dialog and refuses an obsolete destination"
 test.each(["changed", "unmounted"])("save stops before opening a dialog when its pending preview is %s", async (change) => {
   const pending = deferred<ComplianceReportPreview>();
   vi.mocked(api.previewComplianceReport).mockReturnValueOnce(pending.promise);
-  const view = render(<ReportStudioPage />);
+  const view = render(<ComplianceReport />);
   await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
   if (change === "unmounted") view.unmount();
   else fireEvent.change(screen.getByLabelText("Organization"), { target: { value: "New organization" } });
@@ -193,7 +193,7 @@ test("a current preview renders and save writes the selected assessment and edit
   vi.mocked(save).mockResolvedValue("/reports/current.html");
   vi.mocked(api.previewComplianceReport).mockResolvedValue({ ...preview, format: "html",
     mediaType: "text/html", suggestedFileName: "current.html", content: "Current edited report" });
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   await userEvent.selectOptions(await screen.findByLabelText("Durable assessment"), "B");
   await userEvent.click(screen.getByRole("button", { name: /Self-contained HTML/ }));
   fireEvent.change(screen.getByLabelText("Report title"), { target: { value: "Current title" } });
@@ -215,10 +215,23 @@ test("a current preview renders and save writes the selected assessment and edit
 
 test("cancelling a save dialog releases the controls without writing a report", async () => {
   vi.mocked(save).mockResolvedValue(null);
-  render(<ReportStudioPage />);
+  render(<ComplianceReport />);
   await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
   await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
   expect(api.writeComplianceReport).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Save…" })).toBeEnabled();
   expect(useToastStore.getState().toasts).toEqual([]);
+});
+
+test("a browser can download the report without naming a server path", async () => {
+  transport.serverMode = true;
+  const clicked = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:report"), revokeObjectURL: vi.fn() }));
+  vi.spyOn(api, "downloadComplianceReport").mockResolvedValue({
+    fileName: "assessment-a.pdf", mediaType: "application/pdf", contentBase64: btoa("%PDF"), warnings: [],
+  });
+  render(<ComplianceReport />);
+  await userEvent.click(await screen.findByRole("button", { name: "Download" }));
+  await waitFor(() => expect(clicked).toHaveBeenCalledTimes(1));
+  expect(api.writeComplianceReport).not.toHaveBeenCalled();
 });

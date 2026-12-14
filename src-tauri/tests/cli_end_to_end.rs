@@ -2800,6 +2800,60 @@ fn compliance_controls_fail_on_open_findings_and_respect_the_project_policy() {
 }
 
 #[test]
+fn report_writes_every_format_from_stored_scans_and_needs_one_first() {
+    let project = tempfile::tempdir().unwrap();
+    let secret = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+    std::fs::write(
+        project.path().join("app.py"),
+        format!("import os\ntoken = \"{secret}\"\n\ndef run(request):\n    os.system('ping ' + request.args.get('host'))\n"),
+    )
+    .unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let db = storage.path().join("private/findings.sqlite");
+    let db = db.to_string_lossy().into_owned();
+    let path = project.path().to_string_lossy().into_owned();
+    let write = |format: &str, output: &Path| {
+        run(&[
+            "report",
+            &path,
+            "--db",
+            &db,
+            "--format",
+            format,
+            "--output",
+            &output.to_string_lossy(),
+            "--prepared-by",
+            "Dana Reviewer",
+        ])
+    };
+
+    let empty = write("html", &storage.path().join("none.html"));
+    assert_eq!(code(&empty), 2, "{}", stderr(&empty));
+    assert!(stderr(&empty).contains("holds no completed scan"));
+    assert!(!storage.path().join("none.html").exists());
+
+    assert_eq!(code(&run(&["scan", &path, "--db", &db, "--quiet"])), 0);
+    for (format, start) in [
+        ("pdf", "%PDF"),
+        ("html", "<!doctype html>"),
+        ("markdown", "# Security findings"),
+        ("csv", "severity,type,status"),
+        ("json", "{"),
+    ] {
+        let output = storage.path().join(format!("report.{format}"));
+        let written = write(format, &output);
+        assert_eq!(code(&written), 0, "{}", stderr(&written));
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(bytes.starts_with(start.as_bytes()), "{format}");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(secret), "{format} must not leak the token");
+        if format != "pdf" {
+            assert!(text.contains("app.py:5"), "{format}: {text}");
+        }
+    }
+}
+
+#[test]
 fn compliance_assessment_counts_cli_runs_and_project_files_as_evidence() {
     let fixture = assessed_project();
     let db = fixture.db();

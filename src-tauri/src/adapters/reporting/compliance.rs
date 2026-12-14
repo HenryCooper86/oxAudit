@@ -1,10 +1,6 @@
 use std::collections::BTreeMap;
 
-use printpdf::{
-    Color, FontId, Mm, Op, ParsedFont, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Point,
-    Pt, Rgb, TextItem,
-};
-
+use super::pdf::{push_paragraphs, render_pdf, PdfLine, PdfStyle};
 use crate::compliance::{ComplianceReportFormat, ComplianceReportMetadata, ComplianceReview};
 
 /// The qualification every machine-readable compliance artifact carries, and
@@ -266,20 +262,6 @@ fn generate_html(report: &ReportDocument) -> String {
     )
 }
 
-#[derive(Clone, Copy)]
-enum PdfStyle {
-    Title,
-    Heading,
-    Body,
-    Muted,
-    Status,
-}
-
-struct PdfLine {
-    text: String,
-    style: PdfStyle,
-}
-
 fn generate_pdf(report: &ReportDocument) -> Result<Vec<u8>, String> {
     let mut lines = Vec::new();
     push_paragraphs(&mut lines, &report.metadata.title, PdfStyle::Title);
@@ -412,249 +394,12 @@ fn generate_pdf(report: &ReportDocument) -> Result<Vec<u8>, String> {
         push_paragraphs(&mut lines, &report.assessment.source_url, PdfStyle::Muted);
         push_paragraphs(&mut lines, &report.assessment.disclaimer, PdfStyle::Status);
     }
-    render_pdf(&report.metadata.title, &report.assessment.id, &lines)
-}
-
-// This bundled, static TrueType face works offline on every supported platform.
-// Source, transformation recipe, coverage limits, and OFL are in assets/fonts/README.md.
-const PDF_FONT: &[u8] = include_bytes!("../../../assets/fonts/oxAuditSansSC-Regular.ttf");
-const PDF_TEXT_WIDTH_PT: f32 = 174.0 * 72.0 / 25.4;
-
-impl PdfStyle {
-    fn size(self) -> f32 {
-        match self {
-            Self::Title => 24.0,
-            Self::Heading => 11.0,
-            Self::Body => 9.2,
-            Self::Muted => 8.4,
-            Self::Status => 9.0,
-        }
-    }
-
-    fn height(self) -> f32 {
-        match self {
-            Self::Title => 13.0,
-            Self::Heading => 8.0,
-            _ => 6.0,
-        }
-    }
-}
-
-fn render_pdf(title: &str, assessment_id: &str, lines: &[PdfLine]) -> Result<Vec<u8>, String> {
-    const TOP: f32 = 267.0;
-    const BOTTOM: f32 = 24.0;
-    let font = ParsedFont::from_bytes(PDF_FONT, 0, &mut Vec::new())
-        .ok_or_else(|| "PDF export could not load its bundled font".to_string())?;
-    let lines = layout_pdf_lines(&font, lines)?;
-    // IDs also appear in the footer and must not bypass glyph validation.
-    pdf_text_width(&font, assessment_id, 7.5)?;
-    let mut document = PdfDocument::new(title);
-    let font_id = document.add_font(&font);
-    let mut page_lines: Vec<Vec<&PdfLine>> = vec![Vec::new()];
-    let mut y = TOP;
-    for line in &lines {
-        let height = line.style.height();
-        let heading_needs_detail_space = matches!(line.style, PdfStyle::Heading) && y < 72.0;
-        if y - height < BOTTOM || heading_needs_detail_space {
-            page_lines.push(Vec::new());
-            y = TOP;
-        }
-        page_lines.last_mut().unwrap().push(line);
-        y -= height;
-    }
-    let total = page_lines.len();
-    let mut pages = Vec::with_capacity(total);
-    for (index, page) in page_lines.into_iter().enumerate() {
-        let mut ops = Vec::new();
-        text_op(
-            &mut ops,
-            "oxAudit | Compliance Readiness",
-            18.0,
-            284.0,
-            8.0,
-            &font_id,
-            (0.13, 0.29, 0.52),
-        );
-        let footer = format!("{} | Page {} of {}", assessment_id, index + 1, total);
-        if pdf_text_width(&font, &footer, 7.5)? > PDF_TEXT_WIDTH_PT {
-            return Err("PDF assessment identifier is too long for the page footer".into());
-        }
-        text_op(
-            &mut ops,
-            &footer,
-            18.0,
-            12.0,
-            7.5,
-            &font_id,
-            (0.40, 0.44, 0.52),
-        );
-        let mut y = TOP;
-        for line in page {
-            let color = match line.style {
-                PdfStyle::Title => (0.08, 0.16, 0.28),
-                PdfStyle::Heading => (0.13, 0.29, 0.52),
-                PdfStyle::Body => (0.10, 0.13, 0.19),
-                PdfStyle::Muted => (0.40, 0.44, 0.52),
-                PdfStyle::Status => (0.55, 0.28, 0.05),
-            };
-            if !line.text.is_empty() {
-                text_op(
-                    &mut ops,
-                    &line.text,
-                    18.0,
-                    y,
-                    line.style.size(),
-                    &font_id,
-                    color,
-                );
-            }
-            y -= line.style.height();
-        }
-        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
-    }
-    let mut warnings = Vec::new();
-    let bytes = document
-        .with_pages(pages)
-        .save(&PdfSaveOptions::default(), &mut warnings);
-    if let Some(error) = warnings
-        .iter()
-        .find(|warning| warning.severity == printpdf::PdfParseErrorSeverity::Error)
-    {
-        return Err(format!("PDF export failed: {}", error.msg));
-    }
-    // printpdf 0.8 writes Info/Title as an unmarked UTF-8 literal. PDF readers
-    // interpret that as PDFDocEncoding, so encode this metadata as UTF-16BE.
-    let mut pdf =
-        lopdf::Document::load_mem(&bytes).map_err(|error| format!("PDF export: {error}"))?;
-    let info_id = pdf
-        .trailer
-        .get(b"Info")
-        .and_then(lopdf::Object::as_reference)
-        .map_err(|error| format!("PDF metadata: {error}"))?;
-    pdf.get_dictionary_mut(info_id)
-        .map_err(|error| format!("PDF metadata: {error}"))?
-        .set("Title", lopdf::text_string(title));
-    let mut bytes = Vec::new();
-    pdf.save_to(&mut bytes)
-        .map_err(|error| format!("PDF export: {error}"))?;
-    Ok(bytes)
-}
-
-fn text_op(
-    ops: &mut Vec<Op>,
-    text: &str,
-    x: f32,
-    y: f32,
-    size: f32,
-    font: &FontId,
-    color: (f32, f32, f32),
-) {
-    ops.extend([
-        Op::StartTextSection,
-        Op::SetTextCursor {
-            pos: Point::new(Mm(x), Mm(y)),
-        },
-        Op::SetFont {
-            size: Pt(size),
-            font: PdfFontHandle::External(font.clone()),
-        },
-        Op::SetFillColor {
-            col: Color::Rgb(Rgb {
-                r: color.0,
-                g: color.1,
-                b: color.2,
-                icc_profile: None,
-            }),
-        },
-        Op::ShowText {
-            items: vec![TextItem::Text(text.to_owned())],
-        },
-        Op::EndTextSection,
-    ]);
-}
-
-fn push_paragraphs(lines: &mut Vec<PdfLine>, value: &str, style: PdfStyle) {
-    lines.extend(value.lines().map(|paragraph| PdfLine {
-        text: paragraph.into(),
-        style,
-    }));
-}
-
-fn pdf_character_width(font: &ParsedFont, character: char, size: f32) -> Result<f32, String> {
-    // This renderer places individual glyphs. Combining marks, variation selectors,
-    // and format controls require shaping or bidi handling we do not yet provide.
-    let needs_shaping = matches!(character as u32,
-        0x00ad | 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff |
-        0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f |
-        0x20d0..=0x20ff | 0x302a..=0x302f | 0x3099..=0x309a | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f |
-        0xe0100..=0xe01ef);
-    let glyph = font
-        .lookup_glyph_index(character as u32)
-        .filter(|glyph| *glyph != 0);
-    if needs_shaping || character as u32 > 0xffff || character.is_control() || glyph.is_none() {
-        return Err(format!(
-            "PDF export does not support character U+{:04X} ({character:?}) with its bundled font and text layout; use HTML or JSON to preserve this text.",
-            character as u32
-        ));
-    }
-    // The font parser exposes hmtx advances, including blank glyphs, so spaces
-    // contribute their full width to the page margins.
-    let advance = font
-        .get_glyph_width(glyph.unwrap())
-        .ok_or_else(|| "PDF font has invalid horizontal metrics".to_string())?;
-    Ok(advance as f32 / font.units_per_em as f32 * size)
-}
-
-fn pdf_text_width(font: &ParsedFont, text: &str, size: f32) -> Result<f32, String> {
-    text.chars()
-        .map(|character| pdf_character_width(font, character, size))
-        .sum()
-}
-
-fn layout_pdf_lines(font: &ParsedFont, lines: &[PdfLine]) -> Result<Vec<PdfLine>, String> {
-    let mut result = Vec::new();
-    for line in lines {
-        // Every field, including headings and organization, follows the same measured
-        // layout. Character boundaries handle Chinese and long unbroken evidence paths.
-        for paragraph in line.text.split('\n') {
-            let mut current = String::new();
-            let mut width = 0.0;
-            for character in
-                paragraph
-                    .trim_end_matches('\r')
-                    .chars()
-                    .map(|c| if c == '\t' { ' ' } else { c })
-            {
-                let advance = pdf_character_width(font, character, line.style.size())?;
-                while width + advance > PDF_TEXT_WIDTH_PT && !current.is_empty() {
-                    let carry = if let Some(space) = current.rfind(' ').filter(|index| *index > 0) {
-                        let carry = current.split_off(space + 1);
-                        current.pop();
-                        carry
-                    } else {
-                        String::new()
-                    };
-                    result.push(PdfLine {
-                        text: current,
-                        style: line.style,
-                    });
-                    current = carry;
-                    width = pdf_text_width(font, &current, line.style.size())?;
-                }
-                // A space at a wrap boundary is represented by the line break.
-                if character == ' ' && current.is_empty() {
-                    continue;
-                }
-                current.push(character);
-                width += advance;
-            }
-            result.push(PdfLine {
-                text: current,
-                style: line.style,
-            });
-        }
-    }
-    Ok(result)
+    render_pdf(
+        &report.metadata.title,
+        "oxAudit | Compliance Readiness",
+        &report.assessment.id,
+        &lines,
+    )
 }
 
 fn latest_reviews(report: &ReportDocument) -> BTreeMap<&str, &ComplianceReview> {
@@ -668,14 +413,14 @@ fn latest_reviews(report: &ReportDocument) -> BTreeMap<&str, &ComplianceReview> 
     latest
 }
 
-fn enum_label<T: serde::Serialize>(value: T) -> String {
+pub(super) fn enum_label<T: serde::Serialize>(value: T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn display_time(value: u64) -> String {
+pub(super) fn display_time(value: u64) -> String {
     i64::try_from(value)
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
@@ -683,7 +428,7 @@ fn display_time(value: u64) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn csv_cell(value: &str) -> String {
+pub(super) fn csv_cell(value: &str) -> String {
     let first_non_whitespace = value.trim_start().chars().next();
     let safe = if first_non_whitespace.is_some_and(|character| "=+-@".contains(character)) {
         format!("'{value}")
@@ -700,7 +445,7 @@ fn md(value: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-fn html(value: &str) -> String {
+pub(super) fn html(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -715,8 +460,10 @@ fn html_attr(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pdf::{layout_pdf_lines, pdf_text_width, PDF_FONT};
     use super::*;
     use oxaudit_compliance::{assess, builtin_profile, AssessmentMetadata, EvidenceSnapshot};
+    use printpdf::{ParsedFont, PdfDocument};
 
     fn fixture() -> ReportDocument {
         let assessment = assess(

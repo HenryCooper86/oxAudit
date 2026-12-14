@@ -4752,6 +4752,7 @@ version = "0.3.3"
 dependencies = [
  "axum",
  "backhand",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "criterion",

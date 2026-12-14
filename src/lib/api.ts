@@ -90,6 +90,10 @@ import type {
   ComplianceReportRequest,
   ComplianceReportPreview,
   ComplianceReportReceipt,
+  FindingsReportReceipt,
+  FindingsReportRequest,
+  ProjectFindingsSummary,
+  ReportDownload,
 } from "./types";
 
 export const api = {
@@ -313,6 +317,14 @@ export const api = {
     invoke<ComplianceReportPreview>("preview_compliance_report", { request }),
   writeComplianceReport: (request: ComplianceReportRequest, outputPath: string) =>
     invoke<ComplianceReportReceipt>("write_compliance_report", { request: { ...request, outputPath } }),
+  downloadComplianceReport: (request: ComplianceReportRequest) =>
+    invoke<ReportDownload>("download_compliance_report", { request }),
+  projectFindingsSummary: (projectPath: string) =>
+    invoke<ProjectFindingsSummary>("project_findings_summary", { projectPath }),
+  writeFindingsReport: (request: FindingsReportRequest, outputPath: string) =>
+    invoke<FindingsReportReceipt>("write_findings_report", { request: { ...request, outputPath } }),
+  downloadFindingsReport: (request: FindingsReportRequest) =>
+    invoke<ReportDownload>("download_findings_report", { request }),
   collectDiagnostics: () => invoke<Diagnostics>("collect_diagnostics"),
   saveFindingReviews: (requests: ReviewRequest[]) =>
     invoke<BulkReviewOutcome>("save_finding_reviews", { requests }),

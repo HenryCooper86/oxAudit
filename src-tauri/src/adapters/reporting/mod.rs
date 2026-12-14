@@ -30,7 +30,10 @@ fn observation_order_key(record: &ObservationRecord) -> (String, u32, u32, Strin
 
 pub mod compliance;
 mod dependencies;
+pub mod findings;
+mod font_subset;
 pub mod import;
+mod pdf;
 mod schema;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

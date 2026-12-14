@@ -170,6 +170,7 @@ log = "0.4.35"
 percent-encoding = "2.3.2"
 tokio = { version = "1.54.1", features = ["time", "rt-multi-thread", "macros", "process", "io-util", "net", "sync"] }
 futures = "0.3.34"
+base64 = "0.22.1"
 printpdf = { version = "0.12.8", default-features = false }
 lopdf = { version = "0.47.0", default-features = false }
 keyring = { version = "3.6.3", default-features = false }

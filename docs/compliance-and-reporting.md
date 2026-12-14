@@ -39,6 +39,29 @@ oxaudit-cli compliance report --db ~/.oxaudit/findings.sqlite3 --latest --profil
 claim boundary. See the [CLI reference](cli.md#compliance) for every option
 and exit code.
 
+## Security findings report
+
+Report Studio writes two kinds of report. The compliance report below describes
+one saved assessment. The security findings report describes the project itself,
+for a manager, client or auditor who does not use oxAudit:
+
+- how many findings are open, by severity and by type (code, secrets, components);
+- what to fix first: known-exploited flaws, then severity, then published
+  exploits and EPSS. Advisories settled by one upgrade are one line, and the
+  version is named only when the published fixes agree on it;
+- each open finding with its location, reason and fix;
+- dismissed findings with the decision, its expiry and the reason;
+- the scans it rests on, and the kinds of scan that never ran.
+
+It reads the latest completed scan of each kind saved for the folder and applies
+the reviews and policy in force now, the same way the Portfolio and compliance
+controls do. A project without a completed scan gets no report, because an empty
+one would look like a clean result. `oxaudit-cli report` writes the same document;
+see the [CLI reference](cli.md#report).
+
+In the browser build, Download hands a report to the browser. Compliance reports
+can also be saved to a path on the server, which records a receipt.
+
 ## Built-in starter profiles
 
 - ISO 26262:2018 functional safety
@@ -109,7 +132,9 @@ PDFs embed a licensed font rather than relying on installed system fonts. Latin
 text with precomposed accents and supported Chinese characters remain searchable
 and extractable; wrapping uses measured glyph widths. Characters the font or
 renderer cannot faithfully represent cause an explicit error before a report is
-saved. Use HTML or JSON for those inputs. See the
+saved. Use HTML or JSON for those inputs. The findings report quotes other
+people's code, so it writes such characters as `[U+XXXX]` and says how many. Each
+PDF embeds only the characters it uses. See the
 [font provenance and coverage](../src-tauri/assets/fonts/README.md) for the exact
 limits; PDF support is not a claim of universal Unicode shaping.
 

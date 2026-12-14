@@ -25,6 +25,7 @@ mod ci;
 mod compliance;
 mod dependency_baseline;
 mod project_config;
+mod report;
 mod sca;
 mod staged;
 mod template;
@@ -151,6 +152,10 @@ enum Command {
         #[command(subcommand)]
         command: compliance::ComplianceCommand,
     },
+    /// Write a readable report of a project's current findings, from its
+    /// stored scans: what is open, what to fix first, what was dismissed
+    /// and why. PDF, HTML, Markdown, CSV or JSON.
+    Report(report::FindingsReportArgs),
     /// Software composition analysis: run a dependency scan, classify every
     /// component's license, collect release facts, and judge the result
     /// against the project's component policy
@@ -975,6 +980,7 @@ pub fn run() -> i32 {
         Command::ExternalBenchmark(args) => run_external_benchmark(args, cli.quiet),
         Command::Monitor(args) => run_monitor(args, cli.quiet),
         Command::Compliance { command } => compliance::run_compliance(command, cli.quiet),
+        Command::Report(args) => report::run_report(args, cli.quiet),
         Command::Sca(args) => sca::run_sca(args, cli.quiet),
         Command::Portfolio { command } => sca::run_portfolio(command),
     };

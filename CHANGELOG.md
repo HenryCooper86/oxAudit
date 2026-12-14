@@ -21,7 +21,23 @@ lists what each release ships.
 
 ## [Unreleased]
 
+### Added
+
+- A security findings report for people who do not use oxAudit. Report Studio
+  and `oxaudit-cli report` turn a project's saved scans into PDF, HTML, Markdown,
+  CSV or JSON: open findings by severity, what to fix first, the decisions and
+  reasons behind dismissed findings, the scans it rests on, and the kinds of scan
+  that never ran. Advisories that one upgrade settles are one line. Before, only
+  compliance assessments could be reported.
+- Reports can be downloaded in the browser build. They could only be saved to a
+  path on the server.
+
 ### Changed
+
+- PDF reports are about 70 KB instead of 6 MB or more. Only the characters a
+  report uses are embedded, not the whole Chinese-capable font.
+- Report Studio and Compliance Center remember the organization and author last
+  used, on this device only.
 
 - The desktop workbench adopts oxFuzz's floating window shell. The sidebar,
   top bar and status bar float as inset, rounded panels, so their borders no

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -315,16 +315,48 @@ pub(crate) fn preview_compliance_report_inner(
     Ok(ComplianceReportPreview {
         format: request.format,
         media_type: request.format.media_type().into(),
-        suggested_file_name: format!(
-            "{}-compliance-report.{}",
-            safe_slug(&generated.profile_name),
-            request.format.suffix()
-        ),
+        suggested_file_name: report_file_name(&generated.profile_name, request.format),
         content,
         truncated,
         bytes: generated.bytes.len(),
         warnings: generated.warnings,
     })
+}
+
+#[tauri::command]
+pub fn download_compliance_report(
+    findings: State<'_, FindingsState>,
+    request: ComplianceReportRequest,
+) -> Result<crate::findings_report::ReportDownload, String> {
+    download_compliance_report_inner(&findings, request)
+}
+
+/// The whole report for a browser to save. Nothing is written on this
+/// machine, so no receipt is recorded.
+pub(crate) fn download_compliance_report_inner(
+    findings: &FindingsState,
+    request: ComplianceReportRequest,
+) -> Result<crate::findings_report::ReportDownload, String> {
+    let generated = generate_report(
+        findings,
+        &request.assessment_id,
+        request.format,
+        &request.metadata,
+    )?;
+    Ok(crate::findings_report::report_download(
+        report_file_name(&generated.profile_name, request.format),
+        request.format,
+        &generated.bytes,
+        generated.warnings,
+    ))
+}
+
+fn report_file_name(profile_name: &str, format: ComplianceReportFormat) -> String {
+    format!(
+        "{}-compliance-report.{}",
+        safe_slug(profile_name),
+        format.suffix()
+    )
 }
 
 #[tauri::command]
@@ -356,25 +388,13 @@ pub(crate) fn write_compliance_report_with_warnings(
         request.format,
         &request.metadata,
     )?;
-    let destination = PathBuf::from(&request.output_path);
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
-        .ok_or_else(|| "report destination directory does not exist".to_string())?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| format!("could not create report file: {error}"))?;
-    temporary
-        .write_all(&generated.bytes)
-        .and_then(|_| temporary.as_file().sync_all())
-        .map_err(|error| format!("could not write report: {error}"))?;
-    temporary
-        .persist(&destination)
-        .map_err(|error| format!("could not finalize report: {}", error.error))?;
+    let output_path =
+        crate::findings_report::write_report_file(&request.output_path, &generated.bytes)?;
     let receipt = ComplianceReportReceipt {
         id: format!("report_{}", Uuid::new_v4()),
         assessment_id: request.assessment_id,
         format: request.format,
-        output_path: destination.to_string_lossy().into_owned(),
+        output_path,
         content_sha256: hex::encode(Sha256::digest(&generated.bytes)),
         created_at_ms: now_ms(),
         metadata: request.metadata,
@@ -836,7 +856,7 @@ fn run_matches_root(target_label: &str, root: &Path) -> bool {
         .unwrap_or_else(|_| target_label == root.to_string_lossy())
 }
 
-fn safe_slug(value: &str) -> String {
+pub(crate) fn safe_slug(value: &str) -> String {
     let slug = value
         .chars()
         .map(|character| {
