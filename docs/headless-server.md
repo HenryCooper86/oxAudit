@@ -30,14 +30,14 @@ leaked, so delete it to generate a new one or restrict it with `chmod 600`.
 A release comes with a multi-architecture image (linux/amd64, linux/arm64)
 carrying both `oxaudit-cli` and `oxaudit-server` with the built GUI. Its
 release asset `oxaudit-container.txt` holds the reference pinned by digest;
-for [v0.3.3](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.3.3)
+for [v0.4.0](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.4.0)
 that is
-`ghcr.io/henrycooper86/oxaudit@sha256:1825a8b82c7369ff98786e286e6910a7303eb02274cbffb149ed0ae13b0ffb54`.
+`ghcr.io/henrycooper86/oxaudit@sha256:ab621b2054711c4d11327a8eaa3a2b505c04984d993fc2eeae82e534eab654b7`.
 Use the digest, not a tag, and verify the image's signature as shown in the
 [installation guide](getting-started.md#what-verification-proves). On
-2026-11-17 that image was pulled by digest, printed `oxaudit 0.3.3`, and its
-server served the GUI, compressed its assets and refused an `/api` request
-without a token. v0.3.1 and v0.3.2 were published without an image.
+2026-12-14 that image was pulled by digest without credentials, printed
+`oxaudit 0.4.0`, and its server, started on a fresh named volume, served the GUI
+and refused an `/api` request without a token. v0.3.1 and v0.3.2 were published without an image.
 
 The image's entrypoint is the CLI, so the server is one flag away. Inside the
 container the server binds `0.0.0.0:8080`, serves the GUI from `/app/dist`,
@@ -46,7 +46,7 @@ user, which owns `/data` in the image, so a fresh named volume works without
 preparation:
 
 ```bash
-IMAGE=ghcr.io/henrycooper86/oxaudit@sha256:1825a8b82c7369ff98786e286e6910a7303eb02274cbffb149ed0ae13b0ffb54
+IMAGE=ghcr.io/henrycooper86/oxaudit@sha256:ab621b2054711c4d11327a8eaa3a2b505c04984d993fc2eeae82e534eab654b7
 docker run -d --name oxaudit -p 127.0.0.1:8080:8080 -v oxaudit-data:/data \
   --entrypoint oxaudit-server "$IMAGE"
 docker logs oxaudit        # prints the generated access token on first start

@@ -1,11 +1,11 @@
 # Release checklist
 
-Last reviewed **2026-11-17** against the GitHub repository/release API, the
+Last reviewed **2026-12-14** against the GitHub repository/release API, the
 release workflow runs, the container registry, and a live download-and-verify
 exercise. The repository is public and
-[v0.3.3](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.3.3) is the
-latest published release (GitHub's release list on 2026-11-17). Earlier
-reviews (2026-10-10, 2026-10-20, 2026-10-29, 2026-11-02) covered earlier
+[v0.4.0](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.4.0) is the
+latest published release (GitHub's release list on 2026-12-14). Earlier
+reviews (2026-10-10, 2026-10-20, 2026-10-29, 2026-11-02, 2026-11-17) covered earlier
 release states; their exercised evidence is kept below.
 
 **The repository was re-created on 2026-11-07.** Observed on 2026-11-17:
@@ -27,8 +27,8 @@ release states; their exercised evidence is kept below.
   before a release if the package's settings have changed.
 - The tags `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.2.2`, `v0.2.3`, `v0.2.5`,
   `v0.2.6`, `v0.2.7` and `v0.3.0` were deleted on 2026-11-17 at the owner's
-  request; none had a release in this repository. The remaining tags are
-  `v0.3.1`, `v0.3.2` and `v0.3.3`. Commands in the dated evidence below that
+  request; none had a release in this repository. The remaining tags were
+  `v0.3.1`, `v0.3.2` and `v0.3.3`; `v0.4.0` followed on 2026-12-14. Commands in the dated evidence below that
   name the deleted tags no longer resolve.
 - The 27 container image versions published before v0.3.3 (the v0.2.0,
   v0.2.1, v0.2.2, v0.2.6 and v0.2.7 indexes, their per-architecture images
@@ -38,10 +38,11 @@ release states; their exercised evidence is kept below.
   longer resolve.
 - The repository holds no Actions secrets or variables, so no minisign key
   and no native signing credentials.
-- Pushes do not start workflows, and the events API shows no push events;
-  every run on 2026-11-17 was started with `workflow_dispatch`. Re-running a
-  failed run left it queued indefinitely. Start the release workflow by hand
-  on the tag: `gh workflow run release.yml --ref <tag> -f dry_run=false`.
+- On 2026-11-17 pushes did not start workflows and every run was started by
+  hand. On 2026-12-14 they did: pushing the `v0.4.0` tag started its release
+  run. Check `gh run list --workflow release.yml` after pushing a tag, and only
+  if no run appears start it with
+  `gh workflow run release.yml --ref <tag> -f dry_run=false`.
 
 ## Observed release state
 
@@ -54,6 +55,7 @@ release states; their exercised evidence is kept below.
 
 | Tag | Commit | Release workflow | GitHub release |
 | --- | --- | --- | --- |
+| `v0.4.0` | `48369c3` | first attempt: GitHub had no free macOS runner, so the macOS desktop job was dropped before its first step and nothing was published; re-running the failed job on the same run succeeded in full | Published 2026-12-14 14:06 UTC, 19 uploaded assets: the 16 of v0.3.3 plus the macOS `.dmg` and the Windows `-setup.exe` and `.msi`, all unsigned. No minisign signatures. The release notes say both |
 | `v0.3.3` | `7aad536` | first run: publish job succeeded but both container jobs failed, and its image-less draft was deleted unpublished; second run on the same tag succeeded in full | Published 2026-11-17 15:07 UTC, 16 uploaded assets: the 15 of v0.3.2 plus `oxaudit-container.txt`. No minisign signatures; the release notes say so |
 | `v0.3.2` | `30035a5` | publish job succeeded; both container jobs failed (registry refused the push, though the package was linked to the repository by then) | Published 2026-11-17 12:21 UTC, 15 uploaded assets with the same names as v0.3.1. Linux binaries built on Ubuntu 22.04. No container image and no minisign signatures; the release notes state both |
 | `v0.3.1` | `8c53da8` | publish job succeeded; both container jobs failed (registry refused the push) | Published 2026-11-17 08:29 UTC, 15 uploaded assets: four CLIs with a Sigstore bundle each, three Linux desktop packages, two SBOMs, `SHA256SUMS.txt` and its bundle. No container image and no minisign signatures; the release notes state both |
@@ -88,13 +90,40 @@ SBOMs, `oxaudit-container.txt`, and `SHA256SUMS.txt` with its minisign and
 Sigstore signatures. The release page's larger count includes GitHub's two
 auto-generated source archives (zip/tarball), which are not uploads and are
 not covered by `SHA256SUMS.txt`. The canonical per-platform artifact
-inventory — exact file names, what is published versus absent (macOS/Windows
-desktop installers), the container reference, and which verification applies
+inventory — exact file names, the container reference, and which verification applies
 to which file — is the single matrix in
 [Getting started: platform availability and verification](getting-started.md#platform-availability-and-verification).
 Update that matrix instead of copying inventories here.
 
 ### Exercised verification
+
+#### 2026-12-14, v0.4.0, macOS arm64 and Linux containers
+
+- `SHA256SUMS.txt` lists 13 files, and each digest equals the one GitHub
+  reports for the asset. `shasum -a 256 -c` passed for the downloaded macOS
+  `.dmg`, Windows `-setup.exe`, macOS CLI and `oxaudit-container.txt`.
+- `gh attestation verify` with `--source-ref refs/tags/v0.4.0` and
+  `--source-digest 48369c329c15614c55978c7be1f32b9cfd9f03b6` exited 0 for
+  those four files, `SHA256SUMS.txt` and `oxaudit-cli-linux-x86_64`.
+- The app in the `.dmg` passed `codesign --verify --deep --strict` (ad-hoc
+  signature), holds x86_64 and arm64 code, reports version 0.4.0, and stayed
+  running when started on arm64.
+- `scripts/install.sh` without a version installed a binary that printed
+  `oxaudit 0.4.0`.
+- The x86_64 and aarch64 CLIs (digests equal to the release's) printed
+  `oxaudit 0.4.0` in Debian 12 linux/amd64 and linux/arm64 containers, and each
+  found the five planted findings in `benchmarks/ground-truth/source-smoke`.
+- The image
+  `ghcr.io/henrycooper86/oxaudit@sha256:ab621b2054711c4d11327a8eaa3a2b505c04984d993fc2eeae82e534eab654b7`
+  was pulled without credentials, printed `oxaudit 0.4.0` and found the five
+  planted findings in `benchmarks/ground-truth/source-smoke`. Its server
+  started on a fresh named volume, served the GUI (HTTP 200), and refused
+  `/api` without a token (401).
+
+Not exercised for v0.4.0: installing or running anything on Windows, the macOS
+app on an Intel Mac or through the Gatekeeper prompt, the Linux desktop
+packages, `cosign verify-blob` and `cosign verify` (cosign was not installed),
+and the CI templates on their systems.
 
 #### 2026-11-17, v0.3.3, macOS arm64 and Linux containers
 
@@ -261,7 +290,8 @@ not download assets; its inventory check was availability-only.
 
 The [release workflow](../.github/workflows/release.yml) verifies versions,
 frontend and Rust checks before building. A real tag release is configured
-to produce Linux x86_64 desktop artifacts; Linux x86_64/aarch64, macOS
+to produce desktop installers for macOS (universal), Windows x86_64 and Linux
+x86_64; Linux x86_64/aarch64, macOS
 universal, and Windows x86_64 CLIs; both SBOMs; one merged checksum list;
 build-provenance attestations; keyless cosign bundles and minisign
 signatures for the CLI binaries and the checksum list; and — on real tag

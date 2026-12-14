@@ -4,23 +4,23 @@ There are two supported ways to get oxAudit, and they are different builds:
 
 1. **The published release.** The repository is public, and the
    [latest release](https://github.com/HenryCooper86/oxAudit/releases/latest)
-   — [v0.3.3](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.3.3),
-   published 2026-11-17, at the time of writing — ships prebuilt
+   — [v0.4.0](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.4.0),
+   published 2026-12-14, at the time of writing — ships prebuilt
    `oxaudit-cli` binaries for Linux x86_64 and aarch64, macOS (one universal
-   x86_64 + arm64 binary) and Windows x86_64, unsigned Linux x86_64 desktop
-   packages, a multi-architecture container image referenced by digest,
+   x86_64 + arm64 binary) and Windows x86_64, unsigned desktop installers for
+   macOS, Windows and Linux x86_64, a multi-architecture container image referenced by digest,
    SBOMs, checksums, and signatures. On macOS and Linux,
    `scripts/install.sh` downloads, checksum-verifies, and installs the CLI.
-2. **A local source build of `main`.** This is required for the desktop app on
-   macOS/Windows before v0.4.0, a headless server outside the container, and
-   every change newer than the latest release tag. Between releases `main` still
+2. **A local source build of `main`.** This is required for a headless
+   server outside the container, and for every change newer than the latest
+   release tag. Between releases `main` still
    declares the last released version while being newer code, so it is a
    pilot artifact, not the published release — name the exact commit when
    reporting results. The [changelog](../CHANGELOG.md) lists unreleased
    changes.
 
-Neither path provides a signed macOS/Windows desktop installer today; from v0.4.0
-the release page carries unsigned ones. The
+Neither path provides a signed macOS/Windows desktop installer today; the
+installers on the release page are unsigned. The
 [release checklist](release-checklist.md) records publication state with
 dated verification evidence, not continuous monitoring.
 
@@ -29,13 +29,13 @@ dated verification evidence, not continuous monitoring.
 This matrix is the single authoritative inventory; the
 [release checklist](release-checklist.md) and README link here instead of
 keeping copies. It was checked against the GitHub release API on
-**2026-11-17** against published v0.3.3 (16 uploaded assets). v0.3.1 is the
+**2026-12-14** against published v0.4.0 (19 uploaded assets). v0.3.1 is the
 oldest release available: the repository was re-created on 2026-11-07 without
 the earlier releases, and the tags and container images of earlier versions
 were removed on 2026-11-17. Release asset
 names other than the Linux desktop packages carry no version, so the same
 names apply to later releases; `<version>` below is the release number
-without the leading `v` (for example `0.3.3`).
+without the leading `v` (for example `0.4.0`).
 
 | Platform / need | Published release artifact (exact name) | How to get it | `main` source build |
 | --- | --- | --- | --- |
@@ -44,17 +44,17 @@ without the leading `v` (for example `0.3.3`).
 | macOS x86_64 or arm64 CLI | `oxaudit-cli-macos-universal` (one universal binary, x86_64 + arm64) | `scripts/install.sh`, composite Action, manual download | Yes |
 | Windows x86_64 CLI | `oxaudit-cli-windows-x86_64.exe` | Manual download, or the composite Action on Windows runners. The installer script is POSIX `sh` — it does not run under PowerShell | Yes |
 | Linux x86_64 desktop | `oxAudit_<version>_amd64.AppImage`, `oxAudit_<version>_amd64.deb`, `oxAudit-<version>-1.x86_64.rpm` (unsigned packages) | Manual download from the release page | Yes, built on Linux |
-| macOS desktop, x86_64 or arm64 | From v0.4.0: `oxAudit_<version>_universal.dmg` (unsigned) | Manual download from the release page; see [opening an unsigned installer](#opening-an-unsigned-installer) | Yes |
-| Windows x86_64 desktop | From v0.4.0: `oxAudit_<version>_x64-setup.exe` and `oxAudit_<version>_x64_en-US.msi` (unsigned) | Manual download from the release page; see [opening an unsigned installer](#opening-an-unsigned-installer) | Yes |
-| Container image (CLI + headless server, linux/amd64 and linux/arm64) | `oxaudit-container.txt` holds the image reference pinned by digest; for v0.3.3 it is `ghcr.io/henrycooper86/oxaudit@sha256:1825a8b82c7369ff98786e286e6910a7303eb02274cbffb149ed0ae13b0ffb54`. On 2026-11-17 that digest resolved a linux/amd64 and a linux/arm64 manifest, the image printed `oxaudit 0.3.3`, and its headless server served the GUI. v0.3.1 and v0.3.2 have no image | `docker pull` by the digest in that file; see the [server guide](headless-server.md#container) | n/a |
+| macOS desktop, x86_64 or arm64 | `oxAudit_<version>_universal.dmg` (unsigned; first published in v0.4.0) | Manual download from the release page; see [opening an unsigned installer](#opening-an-unsigned-installer) | Yes |
+| Windows x86_64 desktop | `oxAudit_<version>_x64-setup.exe` and `oxAudit_<version>_x64_en-US.msi` (unsigned; first published in v0.4.0) | Manual download from the release page; see [opening an unsigned installer](#opening-an-unsigned-installer) | Yes |
+| Container image (CLI + headless server, linux/amd64 and linux/arm64) | `oxaudit-container.txt` holds the image reference pinned by digest; for v0.4.0 it is `ghcr.io/henrycooper86/oxaudit@sha256:ab621b2054711c4d11327a8eaa3a2b505c04984d993fc2eeae82e534eab654b7`. On 2026-12-14 that digest resolved a linux/amd64 and a linux/arm64 manifest, the image printed `oxaudit 0.4.0`, and its headless server served the GUI. v0.3.1 and v0.3.2 have no image | `docker pull` by the digest in that file; see the [server guide](headless-server.md#container) | n/a |
 | SBOMs (oxAudit itself) | `oxaudit-rust.cdx.json`, `oxaudit-npm.cdx.json` | Release page | Generated by the release workflow |
-| Checksums | `SHA256SUMS.txt` (covers the four CLIs, three Linux desktop packages and two SBOMs, plus `oxaudit-container.txt` when a release has an image) | Release page | — |
+| Checksums | `SHA256SUMS.txt` (covers the four CLIs, six desktop packages and two SBOMs, plus `oxaudit-container.txt` when a release has an image) | Release page | — |
 | Signatures | `.bundle` Sigstore sidecars for the four CLI binaries and `SHA256SUMS.txt.bundle`. A release built while the repository holds the project's minisign key also has `.minisig` sidecars; the 0.3 releases have none, and their notes say so | Release page | — |
 
 The release page also lists two auto-generated source archives (zip/tarball);
 those are GitHub-generated, not uploaded assets, and are not covered by
 `SHA256SUMS.txt`. For releases that have an image, the registry also carries
-version tags (`v0.3.3`, `latest`, per-architecture tags); a tag can be moved,
+version tags (`v0.4.0`, `latest`, per-architecture tags); a tag can be moved,
 so pin the digest.
 
 ### What verification proves
@@ -86,7 +86,7 @@ so pin the digest.
   to the release you downloaded:
 
   ```bash
-  TAG=v0.3.3
+  TAG=v0.4.0
   cosign verify-blob --bundle oxaudit-cli-linux-x86_64.bundle \
     --certificate-identity "https://github.com/HenryCooper86/oxAudit/.github/workflows/release.yml@refs/tags/$TAG" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -98,8 +98,8 @@ so pin the digest.
 
   Adding `--source-digest "$(git rev-list -n1 "$TAG")"` (run in a clone of
   this repository) to `gh attestation verify` also binds the binary to the
-  tagged commit; for v0.3.3 that commit is
-  `7aad53677fc08adf0d3d7645f26ed22f092b0978`.
+  tagged commit; for v0.4.0 that commit is
+  `48369c329c15614c55978c7be1f32b9cfd9f03b6`.
 - **Container image.** When a release has one, the image index is signed
   keylessly the same way:
 
@@ -115,16 +115,17 @@ and set the expected tag deliberately. A repository-only `--repo` check, or
 the container command's repository-wide identity pattern, provides a weaker
 identity constraint.
 
-The Linux desktop packages and SBOMs have no per-file signature; verify them
+The desktop packages and SBOMs have no per-file signature; verify them
 through the signed `SHA256SUMS.txt` or their provenance attestation. None of
 these mechanisms is Apple notarization or Windows Authenticode: the macOS CLI
 is not notarized, and the macOS/Windows desktop installers, first published
-with v0.4.0, are unsigned. For v0.3.3, on 2026-11-17 on macOS arm64: the checksums of the Linux
-x86_64 and macOS CLIs and of `oxaudit-container.txt`, and the tag-, workflow-
-and commit-bound `gh attestation verify` above on those files and on
-`SHA256SUMS.txt`, were exercised; the Linux x86_64 CLI was run in a Debian 12
-container; and the image was pulled by digest, run, and its headless server
-started. `cosign` was not exercised. See the
+with v0.4.0, are unsigned. For
+v0.4.0, on 2026-12-14 on macOS arm64: the checksums of the Linux x86_64 and
+macOS CLIs, the macOS app, the Windows setup program and
+`oxaudit-container.txt`, and `gh attestation verify` bound to the tag and
+commit on those files and on `SHA256SUMS.txt`, were exercised; the macOS app
+was started; and the image was pulled by digest, run, and its headless server
+started. The Windows installers were not run. `cosign` was not exercised. See the
 [release checklist](release-checklist.md#exercised-verification) for the
 full record and what remains untested.
 
@@ -140,7 +141,7 @@ curl -fsSL https://raw.githubusercontent.com/HenryCooper86/oxAudit/main/scripts/
 From a checkout you can pin a version and directory:
 
 ```bash
-OXAUDIT_VERSION=v0.3.3 OXAUDIT_INSTALL_DIR="$HOME/.oxaudit/bin" sh scripts/install.sh
+OXAUDIT_VERSION=v0.4.0 OXAUDIT_INSTALL_DIR="$HOME/.oxaudit/bin" sh scripts/install.sh
 ```
 
 The script selects the asset for the detected platform, verifies it against
@@ -156,7 +157,7 @@ On Windows, download `oxaudit-cli-windows-x86_64.exe` from the
 (or use the composite Action in CI); there is no PowerShell installer.
 
 The Linux desktop packages install with
-`sudo apt install ./oxAudit_0.3.3_amd64.deb` (substitute the version you
+`sudo apt install ./oxAudit_0.4.0_amd64.deb` (substitute the version you
 downloaded; or use the `.rpm`/AppImage), and are unsigned — as are all
 release artifacts in the Apple/Microsoft sense described above.
 
@@ -309,9 +310,9 @@ Copy [examples/ci/oxaudit.yml](../examples/ci/oxaudit.yml) to
 `.github/workflows/oxaudit.yml` in a consuming repository whose protected main
 branch is named `main`. This is a source finding gate; it does not claim a
 complete dependency audit. Every action is pinned to a full commit, and the
-tool is the published v0.3.3 `oxaudit-cli-linux-x86_64` release binary, not a
+tool is the published v0.4.0 `oxaudit-cli-linux-x86_64` release binary, not a
 build: the workflow pins its release tag, the tag's commit
-(`7aad53677fc08adf0d3d7645f26ed22f092b0978`) and the binary's SHA-256 from that
+(`48369c329c15614c55978c7be1f32b9cfd9f03b6`) and the binary's SHA-256 from that
 release's `SHA256SUMS.txt`. Before anything runs, it checks the
 download against the pinned digest and runs `gh attestation verify` requiring
 the tagged release workflow's identity, the tag ref, and the pinned commit, so

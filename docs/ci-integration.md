@@ -25,7 +25,7 @@ oxaudit-cli scan . --baseline baseline.json --fail-on-new high
 ## In GitHub Actions
 
 For a complete pull-request gate, use the [complete consumer workflow](../examples/ci/oxaudit.yml).
-It installs the published v0.3.3 Linux CLI, checks it against a pinned SHA-256
+It installs the published v0.4.0 Linux CLI, checks it against a pinned SHA-256
 and its build-provenance attestation, and needs no repository secret. The
 [installation guide](getting-started.md#complete-consumer-ci-example) explains
 the tool pin, fork pull requests, main baseline authority, canonical single-run
@@ -40,7 +40,7 @@ verifies it against the release's `SHA256SUMS.txt`, and runs
 - uses: actions/checkout@<full-commit-sha>
 - uses: HenryCooper86/oxAudit/action@<full-commit-sha>   # a reviewed oxAudit commit
   with:
-    version: v0.3.3          # release tag of the CLI; default `latest`
+    version: v0.4.0          # release tag of the CLI; default `latest`
     target: .                # source path to scan; default `.`
     args: --fail-on high --format sarif -o oxaudit.sarif
 ```

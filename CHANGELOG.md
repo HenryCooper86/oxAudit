@@ -4,7 +4,7 @@ Notable changes to oxAudit, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Published releases are v0.3.1, v0.3.2 and v0.3.3. Versions before 0.3.1 were
+Published releases are v0.3.1, v0.3.2, v0.3.3 and v0.4.0. Versions before 0.3.1 were
 released from an earlier copy of this repository. It was re-created on
 2026-11-07 without those releases, and their tags and container images were
 removed on 2026-11-17;

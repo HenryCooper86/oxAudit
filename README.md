@@ -69,19 +69,20 @@ Every capability and screen is described in **[Features](docs/features.md)**.
 ## Install
 
 - **Published release.** The [latest release](https://github.com/HenryCooper86/oxAudit/releases/latest)
-  — [v0.3.3](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.3.3)
-  (2026-11-17) ships `oxaudit-cli` for Linux (x86_64, aarch64), macOS (universal) and Windows
-  (x86_64), unsigned Linux x86_64 desktop packages, and a multi-arch container image with the CLI
-  and the headless server, pinned by digest. On macOS and Linux the installer verifies the release
-  checksum before installing:
+  — [v0.4.0](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.4.0)
+  (2026-12-14) ships the desktop app for macOS, Windows and Linux (x86_64), `oxaudit-cli` for
+  Linux (x86_64, aarch64), macOS (universal) and Windows (x86_64), and a multi-arch container image
+  with the CLI and the headless server, pinned by digest. On macOS and Linux this script installs the
+  CLI after verifying the release checksum:
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/HenryCooper86/oxAudit/main/scripts/install.sh | sh
   ```
 
   On Windows, download `oxaudit-cli-windows-x86_64.exe` from the release page.
-- **macOS and Windows desktop app.** From v0.4.0 the release page has installers. They are not signed
-  yet, so the system warns about an unknown publisher:
+- **Desktop app.** Download the `.dmg` (macOS), `-setup.exe` or `.msi` (Windows), or a Linux package
+  from the release page. The macOS and Windows installers are not signed yet, so the system warns
+  about an unknown publisher:
   [how to open them](docs/getting-started.md#opening-an-unsigned-installer).
 - **Build from source** for anything newer than the latest release. You need Node 22.22.2 and the Rust
   toolchain pinned in `rust-toolchain.toml`:
@@ -129,14 +130,14 @@ lockfiles and checks dependencies, and keeps every run so you can compare, revie
 ## In CI
 
 The [complete consumer workflow](examples/ci/oxaudit.yml) is a ready pull-request gate.
-It installs the published v0.3.3 Linux CLI, checks it against a pinned SHA-256 and its
+It installs the published v0.4.0 Linux CLI, checks it against a pinned SHA-256 and its
 build-provenance attestation, and needs no repository secret. For a single step, use the composite action:
 
 ```yaml
 - uses: actions/checkout@<full-commit-sha>
 - uses: HenryCooper86/oxAudit/action@<full-commit-sha>   # a reviewed oxAudit commit
   with:
-    version: v0.3.3          # release tag of the CLI; default `latest`
+    version: v0.4.0          # release tag of the CLI; default `latest`
     target: .                # source path to scan; default `.`
     args: --fail-on high --format sarif -o oxaudit.sarif
 ```

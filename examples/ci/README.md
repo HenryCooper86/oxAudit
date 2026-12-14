@@ -43,8 +43,8 @@ All but the GitHub workflow install the CLI with
 The script downloads that one asset and refuses it unless the digest
 matches. The Bitbucket and CircleCI templates read both values from
 repository variables. The GitLab, Jenkins and Azure templates ship pinned to
-v0.3.3 with the digest of
-`oxaudit-cli-linux-x86_64` (`9661d333eb8238b86b99e2c3993627c4d2b7405a228c391c6288e3dd0a827829`),
+v0.4.0 with the digest of
+`oxaudit-cli-linux-x86_64` (`005f83f5fdf1c2a71f4901471d5ce65901d358d7346117e408468672e5fb2588`),
 which suits the Linux x86_64 runners they name. On another architecture, use
 that asset's line from `SHA256SUMS.txt`. Move both values together when you
 take a later release.

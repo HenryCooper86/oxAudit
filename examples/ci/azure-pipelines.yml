@@ -14,8 +14,8 @@ pr:
 
 variables:
   # Pin both together. See install-oxaudit.sh for where the digest comes from.
-  OXAUDIT_VERSION: v0.3.3
-  OXAUDIT_SHA256: 9661d333eb8238b86b99e2c3993627c4d2b7405a228c391c6288e3dd0a827829
+  OXAUDIT_VERSION: v0.4.0
+  OXAUDIT_SHA256: 005f83f5fdf1c2a71f4901471d5ce65901d358d7346117e408468672e5fb2588
 
 jobs:
   - job: oxaudit
