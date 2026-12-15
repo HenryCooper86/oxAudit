@@ -27,6 +27,15 @@ export function mirrorFiles(tag, { action, readme, license }) {
   if (!readme.match(README_PIN)) {
     throw new Error("action/README.md: no HenryCooper86/oxaudit-action@vX.Y.Z example found.");
   }
+  // GitHub Marketplace refuses a release whose action.yml breaks these.
+  const name = action.match(/^name: (.+)$/m)?.[1] ?? "";
+  const description = action.match(/^description: (.+)$/m)?.[1] ?? "";
+  if (!name || !description || !/^ {2}icon: \S+$/m.test(action) || !/^ {2}color: \S+$/m.test(action)) {
+    throw new Error("action/action.yml needs a name, a one-line description and branding icon and color.");
+  }
+  if (description.length >= 125) {
+    throw new Error(`action/action.yml: Marketplace needs a description under 125 characters; it has ${description.length}.`);
+  }
   if (/^\s*-?\s*uses:\s*\.\//m.test(action)) {
     throw new Error("action/action.yml uses a local path, which does not exist in the mirror.");
   }

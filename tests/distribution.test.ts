@@ -65,4 +65,7 @@ test("the action mirror refuses what Marketplace or the mirror could not use", a
   assert.throws(() => mirrorFiles("v1.0.0", { action: action.replace(/default: v\d+\.\d+\.\d+/, "default: latest"), readme, license: "" }), /no `default: vX\.Y\.Z`/);
   assert.throws(() => mirrorFiles("v1.0.0", { action: `${action}\n    - uses: ./other\n`, readme, license: "" }), /local path/);
   assert.throws(() => mirrorFiles("v1.0.0", { action, readme: "no pin here", license: "" }), /example/);
+  const long = action.replace(/^description: .+$/m, `description: ${"x".repeat(125)}`);
+  assert.throws(() => mirrorFiles("v1.0.0", { action: long, readme, license: "" }), /under 125 characters/);
+  assert.throws(() => mirrorFiles("v1.0.0", { action: action.replace(/^ {2}icon: .+\n/m, ""), readme, license: "" }), /branding/);
 });

@@ -7,7 +7,7 @@
 # GitHub Marketplace lists (Marketplace refuses a repository that carries
 # workflows). Pin either copy to a full commit you have reviewed.
 name: oxAudit Security Scan
-description: Find vulnerabilities and leaked credentials in source, dependencies and binaries, on the runner, without sending code anywhere.
+description: Find vulnerabilities and leaked credentials in source, dependencies and binaries, without sending code anywhere.
 author: oxAudit
 branding:
   icon: shield
