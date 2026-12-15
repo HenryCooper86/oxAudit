@@ -39,10 +39,10 @@ without the leading `v` (for example `0.4.0`).
 
 | Platform / need | Published release artifact (exact name) | How to get it | `main` source build |
 | --- | --- | --- | --- |
-| Linux x86_64 CLI (needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9 and later; v0.3.1's needed 2.39) | `oxaudit-cli-linux-x86_64` | `scripts/install.sh`, [composite Action](../action/action.yml), manual download | Yes |
-| Linux aarch64 CLI (same glibc requirement) | `oxaudit-cli-linux-aarch64` (first published in v0.2.0) | `scripts/install.sh`, manual download | Yes |
-| macOS x86_64 or arm64 CLI | `oxaudit-cli-macos-universal` (one universal binary, x86_64 + arm64) | `scripts/install.sh`, composite Action, manual download | Yes |
-| Windows x86_64 CLI | `oxaudit-cli-windows-x86_64.exe` | Manual download, or the composite Action on Windows runners. The installer script is POSIX `sh` — it does not run under PowerShell | Yes |
+| Linux x86_64 CLI (needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9 and later; v0.3.1's needed 2.39) | `oxaudit-cli-linux-x86_64` | Homebrew, `scripts/install.sh`, [GitHub Action](../action/README.md), manual download | Yes |
+| Linux aarch64 CLI (same glibc requirement) | `oxaudit-cli-linux-aarch64` (first published in v0.2.0) | Homebrew, `scripts/install.sh`, GitHub Action, manual download | Yes |
+| macOS x86_64 or arm64 CLI | `oxaudit-cli-macos-universal` (one universal binary, x86_64 + arm64) | Homebrew, `scripts/install.sh`, GitHub Action, manual download | Yes |
+| Windows x86_64 CLI | `oxaudit-cli-windows-x86_64.exe` | Manual download, or the GitHub Action on Windows runners. The installer script is POSIX `sh` — it does not run under PowerShell | Yes |
 | Linux x86_64 desktop | `oxAudit_<version>_amd64.AppImage`, `oxAudit_<version>_amd64.deb`, `oxAudit-<version>-1.x86_64.rpm` (unsigned packages) | Manual download from the release page | Yes, built on Linux |
 | macOS desktop, x86_64 or arm64 | `oxAudit_<version>_universal.dmg` (unsigned; first published in v0.4.0) | Manual download from the release page; see [opening an unsigned installer](#opening-an-unsigned-installer) | Yes |
 | Windows x86_64 desktop | `oxAudit_<version>_x64-setup.exe` and `oxAudit_<version>_x64_en-US.msi` (unsigned; first published in v0.4.0) | Manual download from the release page; see [opening an unsigned installer](#opening-an-unsigned-installer) | Yes |
@@ -131,8 +131,19 @@ full record and what remains untested.
 
 ## Install from the published release
 
-On macOS or Linux (x86_64 or aarch64; POSIX `sh`, `curl`, and `shasum` or
-`sha256sum`):
+With Homebrew on macOS or Linux (x86_64 or aarch64):
+
+```bash
+brew install henrycooper86/oxaudit/oxaudit
+```
+
+The formula lives in
+[HenryCooper86/homebrew-oxaudit](https://github.com/HenryCooper86/homebrew-oxaudit).
+It is written from each release's `SHA256SUMS.txt` after publication, so Homebrew
+checks the same digests, and `brew upgrade` follows new releases. It installs the
+command line only; the desktop app is not a Homebrew cask yet.
+
+Without Homebrew (POSIX `sh`, `curl`, and `shasum` or `sha256sum`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/HenryCooper86/oxAudit/main/scripts/install.sh | sh

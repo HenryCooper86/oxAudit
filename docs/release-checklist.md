@@ -395,16 +395,34 @@ part of the next release's container check.
    `OXAUDIT_TOOL_SHA256`, the installation guide's tagged commit and image
    digest, and the [server guide](headless-server.md#container)'s image
    digest. Switch the CI example from its `jq` SARIF prefix step to
-   `--sarif-uri-prefix` once the published CLI has that flag.
-   Brew tap and Action Marketplace publication remain optional owner work.
+   `--sarif-uri-prefix` once the published CLI has that flag. The pointers
+   also include the default `version` of [`action/action.yml`](../action/action.yml)
+   and the examples in [`action/README.md`](../action/README.md).
+8. Publishing the release starts the [Distribute](../.github/workflows/distribute.yml)
+   workflow. It checks the release's `SHA256SUMS.txt` attestation, writes the
+   Homebrew formula with `tools/homebrew-formula.mjs` and the Marketplace copy
+   of the action with `tools/prepare-action-mirror.mjs`, and, when the
+   repository secret `DISTRIBUTION_TOKEN` is set (a fine-grained token with
+   Contents read and write on `HenryCooper86/homebrew-oxaudit` and
+   `HenryCooper86/oxaudit-action` only), pushes the formula to the tap and the
+   action to the mirror with a tag named like the release. Without the secret
+   it keeps both as an artifact and says so in its summary. Then create a
+   release for that tag in `HenryCooper86/oxaudit-action` with *Publish this
+   Action to the GitHub Marketplace* ticked: Marketplace lists a version only
+   from a release made there. Re-run the workflow by hand with
+   `gh workflow run distribute.yml -f tag=v<version>` if it failed; it never
+   moves a tag the mirror already has.
 
 ## Current distribution limits
 
 [`action/action.yml`](../action/action.yml) selects Linux x64/ARM64, macOS
-x64/ARM64, and Windows x64 binaries and verifies their release checksums.
-Public release downloads do not by themselves establish successful Action
-execution on every supported runner; none has been exercised and recorded
-here.
+x64/ARM64, and Windows x64 binaries and verifies their release checksums and
+build-provenance attestations. The [Action](../.github/workflows/action-test.yml)
+workflow runs it on all four hosted runner types against the release its
+`version` input names whenever `action/` changes; its upload to code scanning is
+not exercised there, so test findings stay out of this repository's Security tab.
+The Homebrew formula installs only the command line: the desktop app is not a
+cask while its macOS build is unsigned.
 [`scripts/install.sh`](../scripts/install.sh) selects Linux
 x86_64/aarch64 and macOS x86_64/ARM64, verifies the release checksum (with
 `shasum` or `sha256sum`) before installing, and is POSIX `sh` (not

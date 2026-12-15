@@ -72,10 +72,12 @@ Every capability and screen is described in **[Features](docs/features.md)**.
   — [v0.4.0](https://github.com/HenryCooper86/oxAudit/releases/tag/v0.4.0)
   (2026-12-14) ships the desktop app for macOS, Windows and Linux (x86_64), `oxaudit-cli` for
   Linux (x86_64, aarch64), macOS (universal) and Windows (x86_64), and a multi-arch container image
-  with the CLI and the headless server, pinned by digest. On macOS and Linux this script installs the
-  CLI after verifying the release checksum:
+  with the CLI and the headless server, pinned by digest. On macOS and Linux, install the CLI with
+  Homebrew, or with the script, which verifies the release checksum first:
 
   ```bash
+  brew install henrycooper86/oxaudit/oxaudit
+  # or
   curl -fsSL https://raw.githubusercontent.com/HenryCooper86/oxAudit/main/scripts/install.sh | sh
   ```
 
@@ -129,18 +131,21 @@ lockfiles and checks dependencies, and keeps every run so you can compare, revie
 
 ## In CI
 
-The [complete consumer workflow](examples/ci/oxaudit.yml) is a ready pull-request gate.
-It installs the published v0.4.0 Linux CLI, checks it against a pinned SHA-256 and its
-build-provenance attestation, and needs no repository secret. For a single step, use the composite action:
+One step in any workflow, with the [oxAudit GitHub Action](https://github.com/HenryCooper86/oxaudit-action):
 
 ```yaml
-- uses: actions/checkout@<full-commit-sha>
-- uses: HenryCooper86/oxAudit/action@<full-commit-sha>   # a reviewed oxAudit commit
+- uses: actions/checkout@v7
+- uses: HenryCooper86/oxaudit-action@v0.4.0
   with:
-    version: v0.4.0          # release tag of the CLI; default `latest`
-    target: .                # source path to scan; default `.`
-    args: --fail-on high --format sarif -o oxaudit.sarif
+    fail-on: high            # fail on high and critical findings
+    upload-sarif: true       # and show them in the Security tab (needs security-events: write)
 ```
+
+The action installs `oxaudit-cli` for Linux, macOS or Windows runners and checks its checksum and
+build provenance before running it. [Its README](action/README.md) lists every input. The
+[complete consumer workflow](examples/ci/oxaudit.yml) is a stricter pull-request gate.
+It installs the published v0.4.0 Linux CLI, checks it against a pinned SHA-256 and its
+build-provenance attestation, gates only on findings a change introduces, and needs no repository secret.
 
 Under GitHub Actions, findings are annotated on the pull request's files and summarised in the job
 summary automatically. GitLab CI, Jenkins, Azure Pipelines, Bitbucket and CircleCI have

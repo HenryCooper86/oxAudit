@@ -1,0 +1,138 @@
+name: Distribute
+
+# After a release is published, update the two places people install from
+# besides the release page:
+#   HenryCooper86/homebrew-oxaudit  Formula/oxaudit.rb (brew install henrycooper86/oxaudit/oxaudit)
+#   HenryCooper86/oxaudit-action    the action GitHub Marketplace lists, tagged like the release
+# Both are written from this commit's tools and action/ folder: on a release
+# event that is the tagged commit. The push needs the repository secret
+# DISTRIBUTION_TOKEN, a fine-grained token with Contents read and write on those
+# two repositories only. Without it the files are kept as an artifact and the
+# summary says how to publish them.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to distribute, such as v0.5.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distribute
+  cancel-in-progress: false
+
+jobs:
+  distribute:
+    name: Homebrew tap and Marketplace action
+    if: github.repository == 'HenryCooper86/oxAudit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      RELEASES: HenryCooper86/oxAudit
+      TAP: HenryCooper86/homebrew-oxaudit
+      MIRROR: HenryCooper86/oxaudit-action
+    steps:
+      - name: Check the release is published and final
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a final release tag: '$TAG'."; exit 1; }
+          state="$(gh release view "$TAG" --repo "$RELEASES" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
+          [ "$state" = "false false" ] || { echo "::error::$TAG is a draft or a prerelease (draft, prerelease: $state)."; exit 1; }
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Verify the release's checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          curl -fsSL --retry 5 --retry-all-errors -o SHA256SUMS.txt \
+            "https://github.com/$RELEASES/releases/download/$TAG/SHA256SUMS.txt"
+          # The formula pins the digests in this file, so it must come from
+          # the release workflow at this tag.
+          gh attestation verify SHA256SUMS.txt --repo "$RELEASES" \
+            --signer-workflow "$RELEASES/.github/workflows/release.yml" \
+            --source-ref "refs/tags/$TAG"
+
+      - name: Write the formula and the action
+        run: |
+          set -euo pipefail
+          mkdir -p distribution/tap/Formula
+          node tools/homebrew-formula.mjs "$TAG" "$RUNNER_TEMP/release/SHA256SUMS.txt" > distribution/tap/Formula/oxaudit.rb
+          node tools/prepare-action-mirror.mjs "$TAG" distribution/action
+
+      - name: Keep the files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distribution-${{ github.run_id }}
+          path: distribution/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish to the tap and the Marketplace repository
+        env:
+          GH_TOKEN: ${{ secrets.DISTRIBUTION_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            {
+              echo "### Not published"
+              echo
+              echo "The repository secret \`DISTRIBUTION_TOKEN\` is not set, so $TAP and $MIRROR were not updated."
+              echo "The files are in the \`distribution-$GITHUB_RUN_ID\` artifact: copy \`tap/Formula/oxaudit.rb\` to $TAP,"
+              echo "and the files in \`action/\` to $MIRROR with a \`$TAG\` tag."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::DISTRIBUTION_TOKEN is not set; see the job summary."
+            exit 0
+          fi
+          gh auth setup-git
+          git config --global user.name "oxAudit release"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          work="$RUNNER_TEMP/publish"
+          mkdir -p "$work"
+
+          gh repo clone "$TAP" "$work/tap" -- --depth 1
+          mkdir -p "$work/tap/Formula"
+          cp distribution/tap/Formula/oxaudit.rb "$work/tap/Formula/oxaudit.rb"
+          git -C "$work/tap" add Formula/oxaudit.rb
+          if git -C "$work/tap" diff --cached --quiet; then
+            echo "$TAP already has the formula for $TAG."
+          else
+            git -C "$work/tap" commit -m "oxaudit ${TAG#v}"
+            git -C "$work/tap" push origin HEAD
+          fi
+
+          gh repo clone "$MIRROR" "$work/action"
+          if git -C "$work/action" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::$MIRROR already has a $TAG tag; it is never moved. Delete it by hand only if it was never used."
+            exit 1
+          fi
+          cp distribution/action/action.yml distribution/action/README.md distribution/action/LICENSE "$work/action/"
+          git -C "$work/action" add action.yml README.md LICENSE
+          git -C "$work/action" diff --cached --quiet || git -C "$work/action" commit -m "oxAudit action for $TAG"
+          git -C "$work/action" tag -a "$TAG" -m "oxAudit action for $TAG: installs oxaudit-cli $TAG"
+          git -C "$work/action" push origin HEAD "refs/tags/$TAG"
+          {
+            echo "### Published $TAG"
+            echo
+            echo "- $TAP: \`brew install henrycooper86/oxaudit/oxaudit\`"
+            echo "- $MIRROR at \`$TAG\`. Marketplace lists a new tag only after its release is published there:"
+            echo "  open https://github.com/$MIRROR/releases/new?tag=$TAG and tick *Publish this Action to the GitHub Marketplace*."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -21,6 +21,28 @@ lists what each release ships.
 
 ## [Unreleased]
 
+### Added
+
+- `brew install henrycooper86/oxaudit/oxaudit` installs the command line on macOS
+  and Linux from the
+  [HenryCooper86/homebrew-oxaudit](https://github.com/HenryCooper86/homebrew-oxaudit)
+  tap. The formula is written from each release's `SHA256SUMS.txt` after
+  publication.
+- The GitHub Action is published as `HenryCooper86/oxaudit-action` for GitHub
+  Marketplace, copied from `action/` at each release. New inputs: `fail-on`,
+  `sarif`, `upload-sarif` (findings in the Security tab, uploaded even when the
+  step then fails), `category`, `token`, `verify-provenance`, and
+  `command: install` to only put `oxaudit-cli` on `PATH`. New outputs: `cli`,
+  `version`, `exit-code` and `sarif`. An incomplete scan (exit 3) now fails the
+  step with its own message.
+
+### Changed
+
+- The action checks the downloaded binary's build-provenance attestation, not
+  only its checksum, and defaults `version` to the release it was published with
+  instead of `latest`. Set `verify-provenance: false` on runners without the
+  GitHub CLI, and `version: latest` to keep following the newest release.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

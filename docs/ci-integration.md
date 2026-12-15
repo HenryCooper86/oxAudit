@@ -31,35 +31,46 @@ and its build-provenance attestation, and needs no repository secret. The
 the tool pin, fork pull requests, main baseline authority, canonical single-run
 JSON/SARIF export, and report retention.
 
-For a plain scan step, the [composite action](../action/action.yml) downloads a
-release CLI for the runner (Linux x64/ARM64, macOS x64/ARM64, Windows x64),
-verifies it against the release's `SHA256SUMS.txt`, and runs
-`oxaudit-cli scan`:
+For a plain scan step, use the action. It is listed on GitHub Marketplace from
+[HenryCooper86/oxaudit-action](https://github.com/HenryCooper86/oxaudit-action),
+a copy of this repository's [`action/`](../action/README.md) folder made at each
+release, because Marketplace refuses a repository that has workflows. It
+downloads the release CLI for the runner (Linux x64/ARM64, macOS x64/ARM64,
+Windows x64), verifies it against the release's `SHA256SUMS.txt` and its
+build-provenance attestation, and runs `oxaudit-cli scan`:
 
 ```yaml
-- uses: actions/checkout@<full-commit-sha>
-- uses: HenryCooper86/oxAudit/action@<full-commit-sha>   # a reviewed oxAudit commit
-  with:
-    version: v0.4.0          # release tag of the CLI; default `latest`
-    target: .                # source path to scan; default `.`
-    args: --fail-on high --format sarif -o oxaudit.sarif
+permissions:
+  contents: read
+  security-events: write     # only for upload-sarif
+steps:
+  - uses: actions/checkout@<full-commit-sha>
+  - uses: HenryCooper86/oxaudit-action@<full-commit-sha>   # the commit of a reviewed tag
+    with:
+      fail-on: high
+      upload-sarif: true
 ```
 
-`command` selects what runs: `scan` (the default), `deps`, `sca` or `image`;
-`target` is what that command scans. `sca` needs CLI v0.3.1 or later. `args` are
-extra flags for the chosen command, split on
-whitespace with no shell evaluation, so quotes, globs and `$()` stay literal.
-`repo` (default `HenryCooper86/oxAudit`) names the repository hosting the
-releases. Pin the action to a full commit you have reviewed, not a branch:
-the v0.3.1 tag's commit (`8c53da8`) is the first release whose copy takes
-`command`. Earlier copies run `scan` only, and the oldest substituted `target`
-and `args` into their shell script, so do not pin a commit before that one.
-Setting the repository variable `OXAUDIT_CODE_SCANNING=true` additionally
-uploads the SARIF to code
-scanning, so findings appear inline in pull requests and in the Security tab —
-opt-in because repositories without that capability would fail the step. oxAudit's
-own [self-scan](../.github/workflows/self-scan.yml) retains downloadable SARIF on
-every completed scan; its publication uses the same variable.
+`command` selects what runs: `scan` (the default), `deps`, `sca`, `image`, or
+`install` to only put `oxaudit-cli` on `PATH` for your own steps; `target` is
+what that command scans. `fail-on` sets the threshold, `sarif` writes a SARIF
+report to a path, and `upload-sarif: true` sends it to code scanning. The upload
+runs before the threshold is applied, so findings that fail the step still reach
+the Security tab. Code scanning is available to public repositories; private ones
+need GitHub Code Security. `args` are extra flags, split on whitespace with no
+shell evaluation, so quotes, globs and `$()` stay literal. `version` defaults to
+the release the copy was published with; `latest` follows the newest release.
+Outputs are `cli`, `version`, `exit-code` and `sarif`; every input is listed in
+the [action's README](../action/README.md).
+
+The same action is usable from this repository as
+`HenryCooper86/oxAudit/action@<full-commit-sha>`. Copies before this one took
+only `command`, `target`, `version`, `args` and `repo`, did not check provenance,
+and defaulted to `latest`; those five inputs behave as before. Do not pin a
+commit before the v0.3.1 tag's (`8c53da8`): the oldest copies substituted
+`target` and `args` into their shell script. oxAudit's own
+[self-scan](../.github/workflows/self-scan.yml) retains downloadable SARIF on
+every completed scan.
 
 When `oxaudit-cli scan` runs under GitHub Actions it also annotates findings
 directly on the pull request's files (`::error`/`::warning`/`::notice` workflow
