@@ -1,11 +1,14 @@
-# The oxAudit GitHub Action: download a pinned release of oxaudit-cli,
-# verify it against the release's SHA256SUMS.txt, and run it.
+# The oxAudit GitHub Action: install a published release of oxaudit-cli,
+# check it against the release's SHA256SUMS.txt and its build-provenance
+# attestation, and run it.
 #
-# Public release assets are available. Pin the action to a reviewed commit
-# and select a published version that includes the runner's platform;
-# docs/getting-started.md lists the available artifacts and verification limits.
+# This file is the source of truth. Each published release copies it, with
+# action/README.md and LICENSE, to HenryCooper86/oxaudit-action, the repository
+# GitHub Marketplace lists (Marketplace refuses a repository that carries
+# workflows). Pin either copy to a full commit you have reviewed.
 name: oxAudit Security Scan
-description: Scan source, dependencies, and binaries for vulnerabilities and leaked credentials — fully local.
+description: Find vulnerabilities and leaked credentials in source, dependencies and binaries, on the runner, without sending code anywhere.
+author: oxAudit
 branding:
   icon: shield
   color: blue
@@ -13,40 +16,107 @@ branding:
 inputs:
   command:
     description: >-
-      Which oxaudit-cli command to run: `scan` (source and secrets, the default), `deps`
-      (lockfiles against OSV), `sca` (dependency scan judged against
-      `.oxaudit/component-policy.json`: licenses, release health, advisories) or `image`
-      (container image, archive or binary tree). `deps`, `sca` and `image` contact their
-      advisory providers unless `args` says otherwise. `sca` needs CLI v0.3.1 or later.
+      What to run: `scan` (source and secrets, the default), `deps` (lockfiles against OSV),
+      `sca` (dependency scan judged against `.oxaudit/component-policy.json`), `image`
+      (container image, archive or binary tree), or `install` (only install oxaudit-cli and
+      put it on PATH for later steps). `deps`, `sca` and `image` contact their advisory
+      providers unless `args` says otherwise.
     required: false
     default: scan
   target:
-    description: What the command scans (default `.`, the workspace root). A directory for `scan`, `deps` and `sca`; a path or registry reference for `image`.
+    description: What the command scans. A directory for `scan`, `deps` and `sca`; a path or registry reference for `image`.
     required: false
     default: .
   version:
-    description: Release tag to use (default: latest).
+    description: >-
+      Release of oxaudit-cli to install, such as `v0.4.0`. The default is the release this copy
+      of the action was published with. `latest` follows the newest release, so results can
+      change without a change in your repository.
     required: false
-    default: latest
-  args:
-    description: Extra flags for the chosen command, split on whitespace with no shell evaluation (e.g. `--fail-on high --format sarif -o oxaudit.sarif`). Quotes, globs, and variable expansions are passed through literally.
+    default: v0.4.0
+  fail-on:
+    description: >-
+      Fail the step when a finding at this severity or higher is reported: `none`, `info`, `low`,
+      `medium`, `high` or `critical`. Empty leaves the threshold to `args` and the project's
+      `.oxaudit/config.toml`, and the CLI's own default is `none`.
     required: false
     default: ""
+  sarif:
+    description: >-
+      Write a SARIF 2.1.0 report to this path (`scan`, `deps` and `image`). When `upload-sarif` is
+      on and this is empty, the report goes to a temporary file.
+    required: false
+    default: ""
+  upload-sarif:
+    description: >-
+      Upload the SARIF report to GitHub code scanning, so findings appear in the Security tab and on
+      pull requests. Needs `security-events: write`, and code scanning must be available to the
+      repository (public repositories have it).
+    required: false
+    default: "false"
+  category:
+    description: Code-scanning category for the upload, so several oxAudit steps do not replace each other's results. Default `oxaudit-<command>`.
+    required: false
+    default: ""
+  args:
+    description: >-
+      Extra flags for the command, split on whitespace with no shell evaluation (for example
+      `--no-secrets --ignore-dir vendor`). Quotes, globs and variable expansions are passed through
+      literally.
+    required: false
+    default: ""
+  verify-provenance:
+    description: >-
+      Check, with the GitHub CLI, that the downloaded binary was built by the release workflow of
+      `repo` at the release's tag. The checksum alone proves integrity, not who built the binary.
+    required: false
+    default: "true"
   repo:
-    description: Repository hosting the releases (default: this action's repository).
+    description: Repository that publishes the releases.
     required: false
     default: HenryCooper86/oxAudit
+  token:
+    description: Token for the provenance check and the SARIF upload.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  cli:
+    description: Absolute path of the installed oxaudit-cli.
+    value: ${{ steps.install.outputs.cli }}
+  version:
+    description: The release tag that was installed.
+    value: ${{ steps.install.outputs.version }}
+  exit-code:
+    description: The command's exit code (0 nothing at the threshold, 1 findings at the threshold, 2 usage error, 3 failed or incomplete). Empty for `install`.
+    value: ${{ steps.run.outputs.exit-code }}
+  sarif:
+    description: Path of the SARIF report, when one was written.
+    value: ${{ steps.run.outputs.sarif }}
 
 runs:
   using: composite
   steps:
-    - name: Download and verify oxaudit-cli
+    # Inputs reach every shell only through the environment, never by template
+    # substitution into a script, so no input can inject commands.
+    - name: Install oxaudit-cli
+      id: install
       shell: bash
       env:
         OXAUDIT_VERSION: ${{ inputs.version }}
         OXAUDIT_REPO: ${{ inputs.repo }}
+        OXAUDIT_VERIFY: ${{ inputs.verify-provenance }}
+        GH_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
+        if ! [[ "$OXAUDIT_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::repo must be owner/name; got '$OXAUDIT_REPO'."
+          exit 2
+        fi
+        case "$OXAUDIT_VERIFY" in
+          true|false) ;;
+          *) echo "::error::verify-provenance must be true or false; got '$OXAUDIT_VERIFY'."; exit 2 ;;
+        esac
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
           Linux-X64)    asset="oxaudit-cli-linux-x86_64" ;;
           Linux-ARM64)  asset="oxaudit-cli-linux-aarch64" ;;
@@ -54,67 +124,180 @@ runs:
           macOS-ARM64)  asset="oxaudit-cli-macos-universal" ;;
           Windows-X64)  asset="oxaudit-cli-windows-x86_64.exe" ;;
           *)
-            echo "oxAudit publishes no binary for ${RUNNER_OS}-${RUNNER_ARCH}." >&2
+            echo "::error::oxAudit publishes no binary for ${RUNNER_OS}-${RUNNER_ARCH}."
             echo "Build the CLI from source: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --bin oxaudit-cli" >&2
             exit 2 ;;
         esac
-        if [ "$OXAUDIT_VERSION" = "latest" ]; then
-          tag_url="https://github.com/${OXAUDIT_REPO}/releases/latest/download"
-        else
-          tag_url="https://github.com/${OXAUDIT_REPO}/releases/download/${OXAUDIT_VERSION}"
+
+        # Name the exact release, so the provenance check can ask for its tag.
+        version="$OXAUDIT_VERSION"
+        if [ "$version" = "latest" ]; then
+          resolved="$(curl -fsSLI --retry 5 --retry-all-errors -o /dev/null -w '%{url_effective}' \
+            "https://github.com/${OXAUDIT_REPO}/releases/latest")"
+          version="${resolved##*/tag/}"
+          [ "$version" != "$resolved" ] || { echo "::error::Could not find the latest release of ${OXAUDIT_REPO}."; exit 2; }
         fi
-        install_dir="${RUNNER_TEMP:-/tmp}/oxaudit"
+        [[ "$version" == v* ]] || version="v$version"
+        if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::version must be a release tag such as v0.4.0, or latest; got '$OXAUDIT_VERSION'."
+          exit 2
+        fi
+
+        install_dir="${RUNNER_TEMP:?}/oxaudit-cli-${version}"
         mkdir -p "$install_dir"
-        echo "$tag_url/$asset"
-        curl -fsSL --retry 5 --retry-all-errors -o "$install_dir/$asset" "$tag_url/$asset"
-        curl -fsSL --retry 5 --retry-all-errors -o "$install_dir/SHA256SUMS.txt" "$tag_url/SHA256SUMS.txt"
         cd "$install_dir"
-        if command -v shasum >/dev/null 2>&1; then
-          sha256_check() { shasum -a 256 -c -; }
-        elif command -v sha256sum >/dev/null 2>&1; then
+        base="https://github.com/${OXAUDIT_REPO}/releases/download/${version}"
+        echo "Downloading $asset from ${OXAUDIT_REPO} ${version}"
+        curl -fsSL --retry 5 --retry-all-errors -o "$asset" "$base/$asset"
+        curl -fsSL --retry 5 --retry-all-errors -o SHA256SUMS.txt "$base/SHA256SUMS.txt"
+
+        if command -v sha256sum >/dev/null 2>&1; then
           sha256_check() { sha256sum -c -; }
+        elif command -v shasum >/dev/null 2>&1; then
+          sha256_check() { shasum -a 256 -c -; }
         else
-          echo "Neither shasum nor sha256sum is available to verify $asset." >&2
+          echo "::error::Neither sha256sum nor shasum is available to verify $asset."
           exit 2
         fi
         # Exactly one checksum line must name this asset; an empty selection
         # would otherwise give `-c` nothing to verify.
         sums="$(awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS.txt)"
         if [ -z "$sums" ] || [ "$(printf '%s\n' "$sums" | wc -l)" -ne 1 ]; then
-          echo "SHA256SUMS.txt does not list $asset exactly once." >&2
+          echo "::error::SHA256SUMS.txt of ${version} does not list $asset exactly once."
           exit 2
         fi
         printf '%s\n' "$sums" | sha256_check
-        if [ "${RUNNER_OS}" = "Windows" ]; then
-          cli="$(pwd -W)/$asset"
-        else
-          chmod +x "$asset"
-          cli="$(pwd)/$asset"
-        fi
-        echo "cli=$cli" >> "$GITHUB_ENV"
 
-    # Inputs reach the shell only through the environment, never by template
-    # substitution into the script, so a target or argument string cannot
-    # inject commands. `args` is split on whitespace into an array without
-    # eval: quotes, globs, `$()` and `;` stay literal argument text.
-    - name: Run the scan
+        if [ "$OXAUDIT_VERIFY" = true ]; then
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error::The GitHub CLI (gh) is needed to check the binary's build provenance. Install it, or set verify-provenance: false."
+            exit 2
+          fi
+          gh attestation verify "$asset" --repo "$OXAUDIT_REPO" \
+            --signer-workflow "${OXAUDIT_REPO}/.github/workflows/release.yml" \
+            --source-ref "refs/tags/${version}"
+        fi
+
+        if [ "$RUNNER_OS" = Windows ]; then
+          mv "$asset" oxaudit-cli.exe
+          cli="$(pwd -W)/oxaudit-cli.exe"
+          dir="$(pwd -W)"
+        else
+          mv "$asset" oxaudit-cli
+          chmod +x oxaudit-cli
+          cli="$(pwd)/oxaudit-cli"
+          dir="$(pwd)"
+        fi
+        rm -f SHA256SUMS.txt
+        echo "$dir" >> "$GITHUB_PATH"
+        {
+          echo "cli=$cli"
+          echo "version=$version"
+        } >> "$GITHUB_OUTPUT"
+        "$cli" --version
+
+    # A gate that trips must not stop the SARIF upload, so this step records the
+    # exit code and the last step applies it.
+    - name: Run oxaudit-cli
+      id: run
+      if: inputs.command != 'install'
       shell: bash
       env:
+        OXAUDIT_CLI: ${{ steps.install.outputs.cli }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_TARGET: ${{ inputs.target }}
         INPUT_ARGS: ${{ inputs.args }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_UPLOAD: ${{ inputs.upload-sarif }}
       run: |
         set -euo pipefail
         # A fixed list, so the input can only ever select a scan command.
         case "$INPUT_COMMAND" in
           scan|deps|sca|image) ;;
-          *)
-            echo "command must be scan, deps, sca or image; got '$INPUT_COMMAND'." >&2
-            exit 2 ;;
+          *) echo "::error::command must be scan, deps, sca, image or install; got '$INPUT_COMMAND'."; exit 2 ;;
+        esac
+        case "$INPUT_UPLOAD" in
+          true|false) ;;
+          *) echo "::error::upload-sarif must be true or false; got '$INPUT_UPLOAD'."; exit 2 ;;
         esac
         extra_args=()
         if [ -n "$INPUT_ARGS" ]; then
           read -r -d "" -a extra_args <<< "$INPUT_ARGS" || true
         fi
+        has_flag() {
+          local flag
+          for flag in ${extra_args[@]+"${extra_args[@]}"}; do
+            for wanted in "$@"; do
+              [[ "$flag" == "$wanted" || "$flag" == "$wanted="* ]] && return 0
+            done
+          done
+          return 1
+        }
+
+        args=("$INPUT_COMMAND" ${extra_args[@]+"${extra_args[@]}"})
+        if [ -n "$INPUT_FAIL_ON" ]; then
+          case "$INPUT_FAIL_ON" in
+            none|info|low|medium|high|critical) ;;
+            *) echo "::error::fail-on must be none, info, low, medium, high or critical; got '$INPUT_FAIL_ON'."; exit 2 ;;
+          esac
+          if has_flag --fail-on; then
+            echo "::error::Set the threshold in fail-on or in args, not both."
+            exit 2
+          fi
+          args+=(--fail-on "$INPUT_FAIL_ON")
+        fi
+
+        sarif="$INPUT_SARIF"
+        if [ "$INPUT_UPLOAD" = true ] && [ -z "$sarif" ]; then
+          sarif="${RUNNER_TEMP:?}/oxaudit-${INPUT_COMMAND}-${GITHUB_RUN_ID:-local}-${GITHUB_ACTION:-step}.sarif"
+        fi
+        if [ -n "$sarif" ]; then
+          case "$INPUT_COMMAND" in
+            scan|deps|image) ;;
+            *) echo "::error::sca does not write SARIF; leave sarif and upload-sarif unset for it."; exit 2 ;;
+          esac
+          if has_flag --format -o --output; then
+            echo "::error::sarif chooses the format and output file; remove --format and -o/--output from args."
+            exit 2
+          fi
+          mkdir -p "$(dirname -- "$sarif")"
+          rm -f -- "$sarif"
+          args+=(--format sarif --output "$sarif")
+        fi
+
         # `--` ends option parsing, so a target beginning with `-` is a path.
-        "${cli:?oxaudit-cli was not installed by the previous step}" "$INPUT_COMMAND" ${extra_args[@]+"${extra_args[@]}"} -- "$INPUT_TARGET"
+        set +e
+        "${OXAUDIT_CLI:?oxaudit-cli was not installed}" "${args[@]}" -- "$INPUT_TARGET"
+        status=$?
+        set -e
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        # Exit 1 is a completed scan with findings at the threshold and exit 3
+        # an incomplete one; both may still have written a report worth seeing.
+        if [ -n "$sarif" ] && [ -s "$sarif" ]; then
+          echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
+        elif [ -n "$sarif" ] && [ "$status" -le 1 ]; then
+          echo "::error::oxaudit-cli exited $status but wrote no SARIF report to $sarif."
+          exit 2
+        fi
+
+    - name: Upload SARIF to code scanning
+      if: inputs.command != 'install' && inputs.upload-sarif == 'true' && steps.run.outputs.sarif != ''
+      uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif }}
+        category: ${{ inputs.category || format('oxaudit-{0}', inputs.command) }}
+        token: ${{ inputs.token }}
+
+    - name: Apply the result
+      if: inputs.command != 'install'
+      shell: bash
+      env:
+        STATUS: ${{ steps.run.outputs.exit-code }}
+      run: |
+        case "$STATUS" in
+          0) ;;
+          1) echo "::error::oxAudit reported findings at or above the failure threshold."; exit 1 ;;
+          3) echo "::error::oxAudit did not finish: the scan failed or some files were not evaluated, so the result is not a clean bill."; exit 3 ;;
+          *) echo "::error::oxaudit-cli exited ${STATUS:-without a status}."; exit "${STATUS:-2}" ;;
+        esac

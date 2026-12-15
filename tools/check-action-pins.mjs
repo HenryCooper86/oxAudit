@@ -21,8 +21,14 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const problems = [];
 let checked = 0;
 
-for (const file of readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml"))) {
-  const path = join(WORKFLOWS, file);
+// The composite action runs in other people's workflows with their tokens, so
+// the actions it calls are held to the same rule.
+const files = [
+  ...readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml")).map((file) => join(WORKFLOWS, file)),
+  "action/action.yml",
+];
+
+for (const path of files) {
   const lines = readFileSync(path, "utf8").split("\n");
 
   lines.forEach((line, index) => {

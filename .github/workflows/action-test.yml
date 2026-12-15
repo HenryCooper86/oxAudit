@@ -1,0 +1,92 @@
+name: Action
+
+# Runs the composite action (action/) on every hosted platform it supports,
+# against a real published release: install, provenance check, a clean scan,
+# a gate that trips, and install-only. The upload to code scanning is not run
+# here, so test findings never reach this repository's Security tab.
+on:
+  push:
+    paths: [action/**, .github/workflows/action-test.yml]
+  pull_request:
+    paths: [action/**, .github/workflows/action-test.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: action-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  action:
+    name: Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write a clean and a vulnerable project
+        shell: bash
+        run: |
+          mkdir -p fixture/clean fixture/vulnerable
+          printf 'console.log("hello");\n' > fixture/clean/ok.js
+          printf 'const input = process.argv[2];\neval(input);\n' > fixture/vulnerable/app.js
+
+      - name: Scan the clean project
+        id: clean
+        uses: ./action
+        with:
+          target: fixture/clean
+          fail-on: high
+          sarif: reports/clean.sarif
+
+      - name: Scan the vulnerable project
+        id: vulnerable
+        continue-on-error: true
+        uses: ./action
+        with:
+          target: fixture/vulnerable
+          fail-on: high
+          sarif: reports/vulnerable.sarif
+
+      - name: Install only
+        id: install
+        uses: ./action
+        with:
+          command: install
+
+      - name: Check what the action reported
+        shell: bash
+        env:
+          CLEAN_EXIT: ${{ steps.clean.outputs.exit-code }}
+          CLEAN_SARIF: ${{ steps.clean.outputs.sarif }}
+          VULNERABLE_OUTCOME: ${{ steps.vulnerable.outcome }}
+          VULNERABLE_EXIT: ${{ steps.vulnerable.outputs.exit-code }}
+          VULNERABLE_SARIF: ${{ steps.vulnerable.outputs.sarif }}
+          INSTALLED_VERSION: ${{ steps.install.outputs.version }}
+          INSTALLED_CLI: ${{ steps.install.outputs.cli }}
+        run: |
+          set -euo pipefail
+          test "$CLEAN_EXIT" = 0
+          test "$CLEAN_SARIF" = reports/clean.sarif
+          jq -e '.version == "2.1.0" and (.runs[0].results | length) == 0' reports/clean.sarif
+          # The gate tripped, and the report was still written for upload.
+          test "$VULNERABLE_OUTCOME" = failure
+          test "$VULNERABLE_EXIT" = 1
+          test "$VULNERABLE_SARIF" = reports/vulnerable.sarif
+          # Paths resolve from the repository root, as code scanning needs.
+          jq -e '[.runs[0].results[] | select(.ruleId == "js-eval")
+                  | .locations[0].physicalLocation.artifactLocation.uri] == ["fixture/vulnerable/app.js"]' \
+            reports/vulnerable.sarif
+          test "$INSTALLED_VERSION" = "$(sed -n 's/^    default: \(v[0-9.]*\)$/\1/p' action/action.yml | head -1)"
+          test -x "$INSTALLED_CLI"
+          # Installed on PATH for the steps that follow.
+          oxaudit-cli --version | grep -F "${INSTALLED_VERSION#v}"

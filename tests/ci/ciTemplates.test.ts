@@ -49,7 +49,8 @@ for (const name of templates) {
 test("the composite action only runs a listed command and passes the target after --", async () => {
   const action = await read("action/action.yml");
   assert.match(action, /scan\|deps\|sca\|image\) ;;/);
-  assert.match(action, /"\$INPUT_COMMAND" \$\{extra_args\[@\]\+"\$\{extra_args\[@\]\}"\} -- "\$INPUT_TARGET"/);
+  assert.match(action, /args=\("\$INPUT_COMMAND" \$\{extra_args\[@\]\+"\$\{extra_args\[@\]\}"\}\)/);
+  assert.match(action, /"\$\{args\[@\]\}" -- "\$INPUT_TARGET"/);
   for (const body of action.split("run: |\n").slice(1).map((rest) => rest.split("\n    - name:")[0])) {
     assert.doesNotMatch(body, /\$\{\{/, "inputs reach the shell through env only");
   }
