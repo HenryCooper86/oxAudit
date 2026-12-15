@@ -176,6 +176,9 @@ runs:
           gh attestation verify "$asset" --repo "$OXAUDIT_REPO" \
             --signer-workflow "${OXAUDIT_REPO}/.github/workflows/release.yml" \
             --source-ref "refs/tags/${version}"
+          echo "Build provenance verified: $asset was built by ${OXAUDIT_REPO}/.github/workflows/release.yml at refs/tags/${version}."
+        else
+          echo "::warning::verify-provenance is off: only the checksum of $asset was checked, not who built it."
         fi
 
         if [ "$RUNNER_OS" = Windows ]; then
