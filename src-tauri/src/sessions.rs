@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
@@ -235,13 +235,13 @@ impl SessionStore {
                 .map_err(|error| format!("cannot open transcript: {error}"))?;
         let line = oxaudit_parsers::stable_json::to_string(msg).map_err(|e| e.to_string())?;
         let written_from = f
-            .metadata()
-            .map_err(|e| format!("cannot measure the transcript: {e}"))?
-            .len();
-        // `open_private_append` returns a plain `File`: `writeln!` surfaces any
-        // write error directly (File::flush is a no-op), so the index below is
-        // only advanced once the line is handed to the kernel. A failed write
-        // may have left part of the line behind; that comes off too.
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("cannot measure the transcript: {e}"))?;
+        // The handle is a plain read-write `File` at the end of the transcript:
+        // `writeln!` surfaces any write error directly (File::flush is a no-op),
+        // so the index below is only advanced once the line is handed to the
+        // kernel. A failed write may have left part of the line behind; that
+        // comes off too, on every platform, because the handle can truncate.
         if let Err(e) = writeln!(f, "{line}") {
             let _ = f.set_len(written_from);
             return Err(format!("cannot append: {e}"));

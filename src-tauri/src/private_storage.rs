@@ -65,12 +65,15 @@ pub(crate) fn open_private_append(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Open an existing private file for append-only writes. Unlike
-/// `open_private_append` this never creates the file: appending to a session
-/// whose transcript is missing must fail loudly, not silently restart it.
+/// Open an existing private file to append to. Unlike `open_private_append`
+/// this never creates the file: appending to a session whose transcript is
+/// missing must fail loudly, not silently restart it. The handle is read-write
+/// and starts at the beginning rather than being append-only: Windows refuses
+/// to truncate an append-only handle, and a caller that takes a message back
+/// out after a failed index save needs exactly that.
 pub(crate) fn open_existing_private_append(path: &Path) -> Result<File, String> {
     let mut options = OpenOptions::new();
-    options.append(true);
+    options.read(true).write(true);
 
     #[cfg(unix)]
     {
