@@ -940,6 +940,8 @@ async fn run_tcp(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
     let mut answered = 0usize;
     let mut stopped = false;
     let mut last: Option<String> = None;
+    // The first session whose response the response cap cut short.
+    let mut capped_at: Option<usize> = None;
     for p in planned {
         if let Some(b) = state.blocked(ti) {
             state.not_evaluated(lt, proto, &target.input, b);
@@ -957,6 +959,9 @@ async fn run_tcp(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
                 state.connect_ok(ti);
                 state.answered(ti);
                 answered += 1;
+                if resp.truncated {
+                    capped_at = Some(spec.request_index);
+                }
                 if let Some(m) = evaluate_tcp(&lt.template, &spec, &tt, &resp, &mut ctx) {
                     let request = exchange::render_tcp_request(&spec, &resp);
                     let response = exchange::render_tcp_response(&resp);
@@ -987,6 +992,20 @@ async fn run_tcp(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
     }
     state.evaluated();
     if !stopped {
+        if let Some(request_index) = capped_at {
+            state.truncation(
+                lt,
+                &target.input,
+                &Truncation {
+                    protocol: Protocol::Tcp,
+                    request_index,
+                    message: format!(
+                        "the response was cut at the {}-byte cap; matchers saw only its start",
+                        net.limits.max_response_bytes
+                    ),
+                },
+            );
+        }
         for truncation in tcp_truncations(&lt.template, &limits) {
             state.truncation(lt, &target.input, &truncation);
         }

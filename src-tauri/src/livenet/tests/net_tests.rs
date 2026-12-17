@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::support::*;
+use crate::livenet::limits::LiveLimits;
 use crate::livenet::ssl::{execute_ssl, versions_for};
 use crate::livenet::NetFailure;
 
@@ -63,6 +64,53 @@ async fn tcp_send_and_named_read() {
     assert!(ev.request.contains("PING"));
     assert!(ev.response_excerpt.contains("PONG"));
     assert_eq!(out.requests_sent, 1);
+}
+
+/// A response cut at the response cap is reported as partly evaluated: a
+/// matcher against the bytes past the cap did not fail, it never ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tcp_response_cut_at_the_cap_is_partly_evaluated() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(&[b'x'; 4096]).await;
+                let _ = sock.write_all(b"END-MARKER").await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let t = template(
+        "capped",
+        concat!(
+            "tcp:\n  - host:\n      - \"{{Hostname}}\"\n",
+            "    inputs:\n      - data: \"hi\\r\\n\"\n",
+            "    read-all: true\n",
+            "    matchers:\n      - type: word\n        words: [\"END-MARKER\"]\n",
+        ),
+    );
+    let limits = LiveLimits {
+        max_response_bytes: 1024,
+        ..fast_limits()
+    };
+    let out = run(
+        &[t],
+        &[format!("127.0.0.1:{}", addr.port())],
+        limits,
+        plain_deps(),
+    )
+    .await;
+    assert!(out.matches.is_empty(), "{out:?}");
+    assert_eq!(out.truncated, 1, "{out:?}");
+    assert!(
+        out.not_evaluated
+            .iter()
+            .any(|skipped| skipped.reason.contains("cut at the 1024-byte cap")),
+        "{out:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

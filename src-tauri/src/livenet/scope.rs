@@ -200,32 +200,6 @@ pub(crate) fn is_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// The IPv4 addresses a NAT64 address may embed: the last 32 bits for the
-/// well-known prefix `64:ff9b::/96` (RFC 6052). For the local-use prefix
-/// `64:ff9b:1::/48` (RFC 8215) the operator chooses the prefix length, so
-/// an address well formed for the `/48` layout (the `u` octet and the
-/// suffix are zero) is decoded from bits 48..64 and 72..88, and any other
-/// from its last 32 bits (the `/96` layout). Empty for any other address.
-pub(crate) fn nat64_embedded(ip: IpAddr) -> Vec<Ipv4Addr> {
-    let IpAddr::V6(v6) = ip else {
-        return Vec::new();
-    };
-    let s = v6.segments();
-    let o = v6.octets();
-    let last32 = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-    if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-        vec![last32]
-    } else if s[..3] == [0x0064, 0xff9b, 0x0001] {
-        if o[8] == 0 && o[11..].iter().all(|b| *b == 0) {
-            vec![Ipv4Addr::new(o[6], o[7], o[9], o[10])]
-        } else {
-            vec![last32]
-        }
-    } else {
-        Vec::new()
-    }
-}
-
 /// Link-local: 169.254.0.0/16 and fe80::/10.
 pub(crate) fn is_link_local(ip: IpAddr) -> bool {
     match ip.to_canonical() {

@@ -171,16 +171,47 @@ fn len_arg(v: &Value, name: &str) -> Result<usize, DslError> {
 
 fn string_value(s: String) -> Result<Value, DslError> {
     if s.len() > MAX_STRING_BYTES {
-        return Err(DslError::Limit("result is larger than 1 MiB".into()));
+        return Err(too_large());
     }
     Ok(Value::from(s))
 }
 
 fn bytes_value(b: Vec<u8>) -> Result<Value, DslError> {
     if b.len() > MAX_STRING_BYTES {
-        return Err(DslError::Limit("result is larger than 1 MiB".into()));
+        return Err(too_large());
     }
     Ok(Value::Bytes(b))
+}
+
+fn too_large() -> DslError {
+    DslError::Limit(format!(
+        "result is larger than {} MiB",
+        MAX_STRING_BYTES / (1024 * 1024)
+    ))
+}
+
+/// Join `parts` over `separator`. Each part is within the limit on its own,
+/// but a template that repeats a large value in many arguments would build a
+/// result far past it before `string_value` could refuse it, so the length
+/// of the result is measured first.
+fn join_texts<'a>(
+    parts: impl IntoIterator<Item = Cow<'a, str>>,
+    separator: &str,
+) -> Result<Value, DslError> {
+    let parts: Vec<Cow<'a, str>> = parts.into_iter().collect();
+    let length = parts
+        .iter()
+        .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
+        .and_then(|sum| {
+            separator
+                .len()
+                .checked_mul(parts.len().saturating_sub(1))
+                .and_then(|separators| sum.checked_add(separators))
+        });
+    match length {
+        Some(length) if length <= MAX_STRING_BYTES => string_value(parts.join(separator)),
+        _ => Err(too_large()),
+    }
 }
 
 /// Calls helper `name`. Arity is checked here as well so a malformed call can
@@ -216,12 +247,8 @@ pub fn call(name: &str, args: &[Value], ctx: &mut dyn EvalContext) -> Result<Val
             }
             Ok(Value::Bool(true))
         }
-        "concat" => string_value(args.iter().map(|v| text(v).into_owned()).collect()),
-        "join" => {
-            let sep = text(a(0));
-            let parts: Vec<String> = args[1..].iter().map(|v| text(v).into_owned()).collect();
-            string_value(parts.join(&sep))
-        }
+        "concat" => join_texts(args.iter().map(text), ""),
+        "join" => join_texts(args[1..].iter().map(text), &text(a(0))),
         "contains" => Ok(Value::Bool(contains(a(0), a(1)))),
         "contains_all" => Ok(Value::Bool(args[1..].iter().all(|s| contains(a(0), s)))),
         "contains_any" => Ok(Value::Bool(args[1..].iter().any(|s| contains(a(0), s)))),
@@ -828,8 +855,10 @@ fn generate_jwt(args: &[Value], ctx: &mut dyn EvalContext) -> Result<Value, DslE
     }
     if max_age != 0 {
         if let Some(map) = claims.as_object_mut() {
-            map.insert("exp".into(), max_age.into());
-            map.insert("iat".into(), ctx.now_unix().into());
+            // `exp` is when the token expires: the issue time plus its age.
+            let now = ctx.now_unix();
+            map.insert("exp".into(), now.saturating_add(max_age).into());
+            map.insert("iat".into(), now.into());
         }
     }
     let header_alg = match alg.as_str() {

@@ -1,6 +1,7 @@
 //! Test fixtures are original templates written for this crate.
 
 mod dsl_tests;
+mod extractor_tests;
 mod hostile_tests;
 mod http_tests;
 mod load_tests;

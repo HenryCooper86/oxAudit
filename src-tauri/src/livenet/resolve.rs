@@ -13,9 +13,7 @@ use std::time::Duration;
 use hickory_resolver::config::{LookupIpStrategy, ResolveHosts};
 use hickory_resolver::TokioResolver;
 
-use super::scope::{
-    forbidden_ip, is_link_local, is_metadata_ip, is_metadata_name, nat64_embedded, HostId, Scope,
-};
+use super::scope::{forbidden_ip, is_link_local, is_metadata_ip, is_metadata_name, HostId, Scope};
 use super::BoxFuture;
 
 /// At most this many addresses are kept per name.
@@ -171,7 +169,11 @@ pub(crate) async fn pin_hosts(
             }
             // The address itself and, for NAT64, the IPv4 address it reaches.
             let reached: Vec<IpAddr> = std::iter::once(ip)
-                .chain(nat64_embedded(ip).into_iter().map(IpAddr::V4))
+                .chain(
+                    crate::agent::egress::embedded_ipv4(ip)
+                        .into_iter()
+                        .map(IpAddr::V4),
+                )
                 .collect();
             if reached.iter().any(|a| forbidden_ip(*a).is_some()) {
                 never.push(ip);

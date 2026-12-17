@@ -307,9 +307,10 @@ fn jwt() {
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .expect("b64");
+    // `exp` is the issue time plus the age, not the age itself.
     assert_eq!(
         String::from_utf8(decoded).expect("utf8"),
-        r#"{"a":1,"exp":2000000000,"iat":1700000000}"#
+        r#"{"a":1,"exp":3700000000,"iat":1700000000}"#
     );
     assert!(matches!(
         err(r#"generate_jwt("{}", "RS256", "k")"#),
@@ -319,6 +320,22 @@ fn jwt() {
         err(r#"generate_jwt("[1]", "HS256", "k")"#),
         DslError::Eval(_)
     ));
+}
+
+#[test]
+fn concat_and_join_refuse_a_result_past_the_limit() {
+    // `repeat` is bounded by the string limit, so each argument passes on
+    // its own; together they are twice the limit. (`join_texts` measures the
+    // result before building it; that is not observable from the error.)
+    let big = "repeat('x', 1048576)";
+    for source in [
+        format!("concat({big}, {big})"),
+        format!("join('', {big}, {big})"),
+    ] {
+        assert!(matches!(err(&source), DslError::Limit(_)), "{source}");
+    }
+    // Up to the limit exactly is a result.
+    assert_eq!(evs(&format!("concat({big})")).len(), 1048576);
 }
 
 #[test]

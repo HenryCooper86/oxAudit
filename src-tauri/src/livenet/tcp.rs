@@ -201,6 +201,7 @@ pub(crate) async fn execute_tcp(
             }
             TcpStep::Read { size, name } => {
                 let room = cap.saturating_sub(resp.raw.len());
+                resp.truncated |= *size > room;
                 let data = read_once(&mut io, (*size).min(room), deadline)
                     .await
                     .map_err(|e| NetFailure::Protocol(format!("read failed: {e}")))?;
@@ -214,8 +215,12 @@ pub(crate) async fn execute_tcp(
     }
     let room = cap.saturating_sub(resp.raw.len());
     let last = if spec.read_all {
-        read_all(&mut io, room, deadline).await
+        let data = read_all(&mut io, room, deadline).await;
+        // A read that stopped at the cap may have left bytes unread.
+        resp.truncated |= data.len() >= room;
+        data
     } else {
+        resp.truncated |= spec.read_size > room;
         read_once(&mut io, spec.read_size.min(room), deadline)
             .await
             .unwrap_or_default()

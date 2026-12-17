@@ -193,6 +193,8 @@ async fn unusable_nat64_and_metadata_answers_are_dropped_and_noted() {
             ip("64:ff9b:1:a9fe:a9:fe00::"),
             ip("64:ff9b::e000:1"),
             ip("fd00:ec2::23"),
+            ip("2606:4700:1234:808:800:808::"),
+            ip("2606:4700:1234:a9fe:a9:fe00::"),
             LOOPBACK,
             ip("64:ff9b::7f00:1"),
         ],
@@ -207,7 +209,11 @@ async fn unusable_nat64_and_metadata_answers_are_dropped_and_noted() {
     .await;
     assert_eq!(
         pinned.get("mixed.test").expect("pinned"),
-        [LOOPBACK, ip("64:ff9b::7f00:1")],
+        [
+            ip("2606:4700:1234:808:800:808::"),
+            LOOPBACK,
+            ip("64:ff9b::7f00:1"),
+        ],
         "only usable answers are kept"
     );
     let notes = pinned.notes().join("\n");
@@ -221,6 +227,7 @@ async fn unusable_nat64_and_metadata_answers_are_dropped_and_noted() {
         "64:ff9b:1:a9fe:a9:fe00::",
         "64:ff9b::e000:1",
         "fd00:ec2::23",
+        "2606:4700:1234:a9fe:a9:fe00::",
     ] {
         assert!(notes.contains(dropped), "{dropped} not noted: {notes}");
     }

@@ -104,6 +104,9 @@ pub struct TcpResponseData {
     pub raw: Vec<u8>,
     /// Named reads.
     pub named: Vec<(String, Vec<u8>)>,
+    /// The host's response cap cut the session short: `raw`, `data` and
+    /// `named` hold the start of what the peer sent, not all of it.
+    pub truncated: bool,
 }
 
 fn parse_ports(text: &str, reasons: &mut Reasons) -> Vec<u16> {
@@ -380,7 +383,13 @@ pub fn evaluate_tcp(
     for (name, bytes) in &resp.named {
         parts.set(name, bytes_value(bytes));
     }
+    // The named reads are cut from the response by the host's one cap.
+    parts.named_parts_from_response = true;
     let mut parts = parts.with_base_vars(&scope);
+    // A response the host's cap cut short has not been seen to lack a word,
+    // so a negative matcher on it, or on a read of it, must not match on the
+    // missing tail.
+    parts.body_truncated = resp.truncated;
     let result = evaluate_block(&block.ops, &mut parts, ctx);
     if !result.matched {
         return None;

@@ -335,6 +335,7 @@ fn tcp_evaluation() {
         data: b"tail".to_vec(),
         raw: b"+PONG\r\ntail".to_vec(),
         named: vec![("banner".into(), b"+PONG\r\n".to_vec())],
+        truncated: false,
     };
     let m = evaluate_tcp(&t, &spec, &target, &resp, &mut ctx()).expect("match");
     assert_eq!(
@@ -371,9 +372,69 @@ fn tcp_parts_and_binary_matching() {
         data: raw.clone(),
         raw,
         named: vec![],
+        truncated: false,
     };
     let m = evaluate_tcp(&t, &spec, &target, &resp, &mut ctx()).expect("match");
     assert_eq!(m.extracted, [(String::new(), vec!["HEAD".to_string()])]);
+}
+
+#[test]
+fn a_negative_body_matcher_does_not_fire_on_a_capped_response() {
+    let t = load_supported(&header(
+        "tcp:\n  - host: ['{{Hostname}}']\n    port: 6379\n    matchers:\n      - type: word\n        negative: true\n        words: ['PONG']\n",
+    ));
+    let target = TcpTarget::parse("h.test").expect("t");
+    let spec = plan_tcp(&t, &target, &mut ctx(), &RunLimits::default())
+        .remove(0)
+        .spec
+        .expect("spec");
+    let bytes = b"+PO".to_vec();
+    let mut resp = TcpResponseData {
+        request: Vec::new(),
+        data: bytes.clone(),
+        raw: bytes,
+        named: vec![],
+        // The cap cut the answer before the word: its absence proves nothing.
+        truncated: true,
+    };
+    assert!(evaluate_tcp(&t, &spec, &target, &resp, &mut ctx()).is_none());
+    // Complete, the same bytes really do lack the word.
+    resp.truncated = false;
+    assert!(evaluate_tcp(&t, &spec, &target, &resp, &mut ctx()).is_some());
+}
+
+#[test]
+fn a_negative_matcher_on_a_named_read_does_not_fire_on_a_capped_response() {
+    let template = |part: &str| {
+        load_supported(&header(&format!(
+            "tcp:\n  - host: ['{{Hostname}}']\n    port: 6379\n    matchers:\n      - type: word\n        part: {part}\n        negative: true\n        words: ['PONG']\n"
+        )))
+    };
+    let target = TcpTarget::parse("h.test").expect("t");
+    let spec = |t: &Template| {
+        plan_tcp(t, &target, &mut ctx(), &RunLimits::default())
+            .remove(0)
+            .spec
+            .expect("spec")
+    };
+    let bytes = b"+PO".to_vec();
+    let mut resp = TcpResponseData {
+        request: Vec::new(),
+        data: bytes.clone(),
+        raw: bytes.clone(),
+        named: vec![("banner".into(), bytes)],
+        // The cap cut the read before the word: its absence proves nothing.
+        truncated: true,
+    };
+    let banner = template("banner");
+    assert!(evaluate_tcp(&banner, &spec(&banner), &target, &resp, &mut ctx()).is_none());
+    // Complete, the same read really does lack the word.
+    resp.truncated = false;
+    assert!(evaluate_tcp(&banner, &spec(&banner), &target, &resp, &mut ctx()).is_some());
+    // What the session sent is not the response, cap or no cap.
+    resp.truncated = true;
+    let request = template("request");
+    assert!(evaluate_tcp(&request, &spec(&request), &target, &resp, &mut ctx()).is_some());
 }
 
 // -------------------------------------------------------------------- SSL

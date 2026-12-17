@@ -76,6 +76,10 @@ pub struct ResponseParts {
     /// `negative: true` matchers against body-dependent parts refuse to fire
     /// because the missing pattern may lie beyond the cap.
     pub body_truncated: bool,
+    /// Set when the named parts are reads of the same response (a TCP
+    /// session): the cap that cut the body may have cut them too, so they
+    /// count as body-dependent for as long as [`Self::body_truncated`] is set.
+    pub named_parts_from_response: bool,
 }
 
 impl ResponseParts {
@@ -86,6 +90,7 @@ impl ResponseParts {
             default_part,
             collect_spans: false,
             body_truncated: false,
+            named_parts_from_response: false,
         }
     }
 
@@ -587,7 +592,7 @@ pub fn evaluate_matchers(
     let mut any_true = false;
     let mut any_visible = false;
     for m in &ops.matchers {
-        if m.negative && parts.body_truncated && matcher_depends_on_body(m, parts.default_part()) {
+        if m.negative && parts.body_truncated && matcher_depends_on_body(m, parts) {
             outcome.warnings.push(
                 "negative matcher skipped on truncated response body to avoid false positives"
                     .into(),
@@ -652,16 +657,24 @@ pub fn evaluate_matchers(
     outcome
 }
 
-fn matcher_depends_on_body(m: &Matcher, default_part: &str) -> bool {
+fn matcher_depends_on_body(m: &Matcher, parts: &ResponseParts) -> bool {
     match m.kind {
         MatcherKind::Status => false,
         MatcherKind::Dsl => true,
         _ => {
-            let part = m.part.as_deref().unwrap_or(default_part);
-            matches!(
-                part.to_ascii_lowercase().as_str(),
+            let part = m
+                .part
+                .as_deref()
+                .unwrap_or(parts.default_part())
+                .to_ascii_lowercase();
+            let body = matches!(
+                part.as_str(),
                 "" | "body" | "all" | "raw" | "response" | "data"
-            )
+            );
+            // A named read is cut from the response the cap cut. What the
+            // session sent, and where, it did not touch.
+            body || (parts.named_parts_from_response
+                && !matches!(part.as_str(), "request" | "host" | "port"))
         }
     }
 }

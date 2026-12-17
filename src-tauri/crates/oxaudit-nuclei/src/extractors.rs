@@ -339,12 +339,19 @@ fn eval_simple_json_path(doc: &serde_json::Value, path: &str) -> Vec<String> {
             serde_json::Value::Number(n) => Some(n.to_string()),
             other => Some(other.to_string()),
         })
-        .map(|s| {
-            if s.len() > MAX_VALUE_BYTES {
-                s.chars().take(MAX_VALUE_BYTES).collect()
-            } else {
-                s
-            }
-        })
+        .map(cap_value_bytes)
         .collect()
+}
+
+/// `value` cut to the value cap. The cap is in bytes; the cut is moved back
+/// to a character boundary so the value stays text.
+pub(crate) fn cap_value_bytes(value: String) -> String {
+    if value.len() <= MAX_VALUE_BYTES {
+        return value;
+    }
+    let mut end = MAX_VALUE_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
 }
