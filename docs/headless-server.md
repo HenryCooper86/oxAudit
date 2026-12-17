@@ -81,7 +81,7 @@ requests whose compressed sizes it could then compare.
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--bind` | `OXAUDIT_SERVER_BIND` | `127.0.0.1:8080` | Listen address. **Loopback by default**; in the container this defaults to `0.0.0.0:8080`. |
-| `--data-dir` | `OXAUDIT_SERVER_DATA_DIR` | `~/.oxaudit-server/data` | Findings database, rule packs, schedules, caches, the generated token. |
+| `--data-dir` | `OXAUDIT_SERVER_DATA_DIR` | `~/.oxaudit-server/data` | Findings database, rule packs, schedules, caches, the generated token. Created if missing. When the server generates its token here (no `--token` or `OXAUDIT_SERVER_TOKEN`), it makes the directory owner-only (`0700` on Unix); with a token you supply, create the directory owner-only yourself. |
 | `--config-dir` | `OXAUDIT_SERVER_CONFIG_DIR` | `~/.oxaudit-server/config` | `settings.json` and assistant sessions. |
 | `--web-root` | `OXAUDIT_SERVER_WEB_ROOT` | none | The built frontend (`dist/`). Without it only the API is served. |
 | `--token` | `OXAUDIT_SERVER_TOKEN` | generated | The access token every API call must present. |

@@ -21,25 +21,33 @@ pub const MIN_COMPRESS_BYTES: usize = 1024;
 const MAX_CACHED_ASSETS: usize = 256;
 const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Whether the request accepts gzip: a `gzip` (or `*`) coding that is not
-/// refused with `q=0`.
+/// Whether the request accepts gzip. An explicit `gzip` entry decides when
+/// the request has one; `*` stands in for gzip only when it does not. Either
+/// way a quality of 0 refuses the coding.
 pub fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers
+    let mut gzip: Option<bool> = None;
+    let mut wildcard = false;
+    let codings = headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|coding| {
-            let mut parts = coding.split(';').map(str::trim);
-            let name = parts.next().unwrap_or("");
-            let refused = parts.any(|parameter| {
-                parameter
-                    .strip_prefix("q=")
-                    .and_then(|quality| quality.trim().parse::<f32>().ok())
-                    .is_some_and(|quality| quality <= 0.0)
-            });
-            (name.eq_ignore_ascii_case("gzip") || name == "*") && !refused
-        })
+        .flat_map(|value| value.split(','));
+    for coding in codings {
+        let mut parts = coding.split(';').map(str::trim);
+        let name = parts.next().unwrap_or("");
+        let accepted = !parts.any(|parameter| {
+            parameter
+                .strip_prefix("q=")
+                .and_then(|quality| quality.trim().parse::<f32>().ok())
+                .is_some_and(|quality| quality <= 0.0)
+        });
+        if name.eq_ignore_ascii_case("gzip") {
+            gzip = Some(accepted);
+        } else if name == "*" {
+            wildcard = accepted;
+        }
+    }
+    gzip.unwrap_or(wildcard)
 }
 
 /// Whether a media type is worth compressing. Images and fonts in the GUI
@@ -151,6 +159,12 @@ mod tests {
         assert!(!accepts_gzip(&headers("gzip;q=0.0")));
         assert!(!accepts_gzip(&headers("identity")));
         assert!(!accepts_gzip(&HeaderMap::new()));
+        // An explicit entry outranks the wildcard, in both directions.
+        assert!(!accepts_gzip(&headers("gzip;q=0, *;q=1")));
+        assert!(accepts_gzip(&headers("gzip;q=0.5, *;q=0")));
+        assert!(accepts_gzip(&headers("br, *;q=0.5")));
+        assert!(accepts_gzip(&headers("identity;q=0, *")));
+        assert!(!accepts_gzip(&headers("br, *;q=0")));
     }
 
     #[test]
