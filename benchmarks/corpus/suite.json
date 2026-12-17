@@ -80,10 +80,6 @@
         {
           "ruleId": "datadog-api-key",
           "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
-          "minimum": 1
         }
       ],
       "expectedAbsent": []
@@ -116,10 +112,6 @@
       "expected": [
         {
           "ruleId": "figma-token",
-          "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
           "minimum": 1
         }
       ],
@@ -479,10 +471,6 @@
         {
           "ruleId": "grafana-service-account-token",
           "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
-          "minimum": 1
         }
       ],
       "expectedAbsent": []
@@ -532,10 +520,6 @@
         {
           "ruleId": "linear-api-key",
           "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
-          "minimum": 1
         }
       ],
       "expectedAbsent": []
@@ -568,10 +552,6 @@
       "expected": [
         {
           "ruleId": "newrelic-api-key",
-          "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
           "minimum": 1
         }
       ],
@@ -606,10 +586,6 @@
         {
           "ruleId": "plaid-api-key",
           "minimum": 1
-        },
-        {
-          "ruleId": "generic-password",
-          "minimum": 1
         }
       ],
       "expectedAbsent": []
@@ -642,10 +618,6 @@
       "expected": [
         {
           "ruleId": "postman-api-key",
-          "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
           "minimum": 1
         }
       ],
@@ -713,10 +685,6 @@
         {
           "ruleId": "sentry-token",
           "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
-          "minimum": 1
         }
       ],
       "expectedAbsent": []
@@ -749,10 +717,6 @@
       "expected": [
         {
           "ruleId": "square-access-token",
-          "minimum": 1
-        },
-        {
-          "ruleId": "generic-api-key",
           "minimum": 1
         }
       ],

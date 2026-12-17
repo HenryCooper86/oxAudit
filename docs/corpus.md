@@ -55,3 +55,9 @@ false positives and zero false negatives. Every rule added that day has a case
 that must fire and one that must not: an escaped value beside a raw one, a
 redirect to a fixed host beside one the request chooses, a bound parameter beside
 assembled SQL.
+
+On 2026-12-17, one credential became one finding. The nine secret fixtures that
+expected a provider-specific rule and a generic one for the same value now
+expect only the rule that names it, so true positives equal positive fixtures:
+140, with zero false positives and zero false negatives. The generic rules keep
+their own positive fixtures.

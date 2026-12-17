@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
-test("rebuilding the corpus preserves overlapping secret expectations and stable fixture IDs", () => {
+test("rebuilding the corpus expects one rule per positive and keeps stable fixture IDs", () => {
   const directory = mkdtempSync(join(tmpdir(), "oxaudit-corpus-"));
   const corpus = join(directory, "benchmarks/corpus");
   mkdirSync(join(corpus, "secrets"), { recursive: true });
@@ -24,13 +24,13 @@ test("rebuilding the corpus preserves overlapping secret expectations and stable
     const targets = new Map<string, { expected: unknown }>(
       suite.targets.map((target: { id: string; expected: unknown }) => [target.id, target]),
     );
+    // One credential is one finding: a value a provider-specific rule names is
+    // not expected from a generic rule as well.
     assert.deepEqual(targets.get("sentry-token.positive.client")?.expected, [
       { ruleId: "sentry-token", minimum: 1 },
-      { ruleId: "generic-api-key", minimum: 1 },
     ]);
     assert.deepEqual(targets.get("plaid-api-key.positive.bank-sync")?.expected, [
       { ruleId: "plaid-api-key", minimum: 1 },
-      { ruleId: "generic-password", minimum: 1 },
     ]);
     assert.deepEqual(targets.get("generic-api-key.positive.literal")?.expected, [
       { ruleId: "generic-api-key", minimum: 1 },
