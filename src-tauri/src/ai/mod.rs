@@ -212,14 +212,7 @@ impl AiClient {
             .to_string();
 
         let model = json.get("model").and_then(|m| m.as_str()).map(String::from);
-        let usage = json.get("usage").map(|u| Usage {
-            prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            completion_tokens: u
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-        });
+        let usage = frame_usage(&json);
 
         Ok(ChatResponse {
             content,
@@ -353,17 +346,7 @@ impl AiClient {
                     Ok(v) => v,
                     Err(_) => continue, // malformed event — skip, keep stream alive
                 };
-                if let Some(u) = parsed.get("usage") {
-                    let usage = Usage {
-                        prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                            as u32,
-                        completion_tokens: u
-                            .get("completion_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as u32,
-                        total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                            as u32,
-                    };
+                if let Some(usage) = frame_usage(&parsed) {
                     final_usage = Some(usage.clone());
                     on_event(AiStreamEvent::Usage { usage });
                 }
@@ -512,8 +495,36 @@ record above — do not invent), 5) Mitigation & patching guidance, 6) Detection
 }
 
 // ---------------------------------------------------------------------------
+// Token usage
+// ---------------------------------------------------------------------------
+
+/// A provider's token count, held to what a `u32` carries rather than wrapped.
+fn token_count(value: Option<&Value>) -> u32 {
+    value
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u64::from(u32::MAX)) as u32
+}
+
+/// The usage a response or stream frame reports. A provider that streams
+/// without usage accounting sends `"usage": null`, which is no report at all
+/// and must not replace an earlier count or stand in as zero.
+fn frame_usage(frame: &Value) -> Option<Usage> {
+    let usage = frame.get("usage").filter(|usage| usage.is_object())?;
+    Some(Usage {
+        prompt_tokens: token_count(usage.get("prompt_tokens")),
+        completion_tokens: token_count(usage.get("completion_tokens")),
+        total_tokens: token_count(usage.get("total_tokens")),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tool-call accumulation from streamed deltas (y-agent tool_call_accumulator)
 // ---------------------------------------------------------------------------
+
+/// The most tool calls one turn can hold. A provider that indexes past it is
+/// not followed into allocating the slots below the index.
+const MAX_TOOL_CALLS: usize = 64;
 
 #[derive(Default)]
 struct ToolCallAccumulator {
@@ -563,6 +574,9 @@ impl ToolCallAccumulator {
                 }
             }
         };
+        if idx >= MAX_TOOL_CALLS {
+            return;
+        }
         while self.entries.len() <= idx {
             self.entries.push(AccEntry::default());
         }
@@ -619,6 +633,31 @@ mod tests {
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].name, "search_cve");
         assert_eq!(calls[0].arguments["query"], "log4j");
+    }
+
+    #[test]
+    fn an_index_past_the_cap_is_ignored() {
+        let mut acc = ToolCallAccumulator::new();
+        acc.process_delta(Some(usize::MAX), Some("c"), Some("read_file"), Some("{}"));
+        assert!(acc.drain().is_empty());
+    }
+
+    #[test]
+    fn usage_is_read_only_from_an_object() {
+        assert!(frame_usage(&serde_json::json!({ "usage": null })).is_none());
+        assert!(frame_usage(&serde_json::json!({})).is_none());
+        let usage = frame_usage(&serde_json::json!({
+            "usage": { "prompt_tokens": 12, "completion_tokens": 3.5, "total_tokens": u64::MAX }
+        }))
+        .expect("a usage object reports usage");
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.total_tokens
+            ),
+            (12, 0, u32::MAX)
+        );
     }
 
     #[test]

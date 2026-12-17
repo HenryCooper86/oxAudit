@@ -11,6 +11,13 @@ import type {
 import { errorMessage } from "./commandError";
 import { newId } from "./ids";
 
+/**
+ * How long a run the backend reports as ended gets for its terminal event to
+ * arrive. The backend sends that event before it drops the registration, but
+ * the probe's answer travels on another connection and can overtake it.
+ */
+const LATE_TERMINAL_GRACE_MS = 500;
+
 export interface StreamHandlers {
   onStarted?: (runId: string) => void;
   onDelta?: (content: string) => void;
@@ -107,6 +114,51 @@ export function streamChat(req: ChatRequest, h: StreamHandlers): StreamHandle {
 
   const reportError = (error: unknown) => {
     settle(() => h.onError?.(errorMessage(error)));
+  };
+
+  let launched = false;
+  let reconciliation: Promise<void> | null = null;
+  let signalsWhileProbing = false;
+  /** A signal that landed before the run existed, when there was nothing to ask. */
+  let signalBeforeLaunch = false;
+
+  // The transport does not replay frames sent while it was down, so a
+  // reconnect or a lag drop can have swallowed the terminal event. The
+  // backend's registry is then the one remaining source: a run it no longer
+  // holds ended without its notice being seen, and the stream settles here.
+  const reconcileWithBackend = (): Promise<void> => {
+    if (disposed || settled) return Promise.resolve();
+    if (!launched) {
+      signalBeforeLaunch = true;
+      return Promise.resolve();
+    }
+    // A signal that lands while a probe is in flight asks again afterwards:
+    // the answer on its way was decided before this frame loss happened.
+    if (reconciliation) {
+      signalsWhileProbing = true;
+      return reconciliation;
+    }
+    reconciliation = (async () => {
+      try {
+        if (await api.chatRunActive(runId)) return;
+        await new Promise<void>((resolve) => setTimeout(resolve, LATE_TERMINAL_GRACE_MS));
+        settle(() =>
+          h.onError?.(
+            "the connection was lost before the run finished; the text shown is what arrived",
+          ),
+        );
+      } catch {
+        // A probe that could not be sent says nothing about the run: its
+        // events may still arrive, so the stream is left alone.
+      } finally {
+        reconciliation = null;
+        if (signalsWhileProbing) {
+          signalsWhileProbing = false;
+          void reconcileWithBackend();
+        }
+      }
+    })();
+    return reconciliation;
   };
 
   const dispatch = (callback: () => void) => {
@@ -229,11 +281,24 @@ export function streamChat(req: ChatRequest, h: StreamHandlers): StreamHandle {
         return;
       }
 
+      for (const event of ["transport://reconnected", "transport://lagged"]) {
+        if (!(await register<unknown>(event, () => void reconcileWithBackend()))) {
+          return;
+        }
+      }
+
       const started = await api.streamChat(req, runId);
       if (started.runId !== runId) {
         throw new Error("AI stream started with an unexpected run id");
       }
       ready = true;
+      launched = true;
+      // A frame the transport dropped while the run was starting can have
+      // been its last one, so the signal is asked about once there is a run.
+      if (signalBeforeLaunch) {
+        signalBeforeLaunch = false;
+        void reconcileWithBackend();
+      }
     } catch (error) {
       if (!disposed) reportError(error);
     } finally {

@@ -248,6 +248,69 @@ fn is_routable_v4(ip: Ipv4Addr) -> bool {
         || a >= 240) // 240/4 reserved, includes 255/8
 }
 
+/// An IPv4 address only a local network answers for: what a network-specific
+/// NAT64 prefix is taken seriously for.
+fn is_internal_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || a == 100 && (64..128).contains(&b)
+}
+
+/// The IPv4 addresses an IPv6 address carries, which a gateway, a relay or
+/// the local network's NAT64 turns back into one. The address carried is the
+/// one to judge. Empty when the address carries none.
+///
+/// * NAT64 well-known prefix `64:ff9b::/96` (RFC 6052): the last 32 bits.
+/// * NAT64 local-use prefix `64:ff9b:1::/48` (RFC 8215): the operator chooses
+///   the prefix length, so an address well formed for the `/48` layout (the
+///   `u` octet and the suffix are zero) is decoded from bits 48..64 and
+///   72..88, and any other from its last 32 bits (the `/96` layout).
+/// * 6to4 `2002::/16` (RFC 3056): bits 16..48.
+/// * A network-specific prefix is the operator's to choose, so it cannot be
+///   recognised by its bits. An address shaped like one of the RFC 6052
+///   section 2.2 layouts (zero `u` octet, zero suffix) counts as carrying
+///   what the layout says only when that is an address only a local network
+///   answers for; a `/96` network-specific prefix has neither mark and is
+///   left to the prefix discovery this does not do.
+pub(crate) fn embedded_ipv4(ip: IpAddr) -> Vec<Ipv4Addr> {
+    let IpAddr::V6(v6) = ip else {
+        return Vec::new();
+    };
+    let segments = v6.segments();
+    let o = v6.octets();
+    let at = |indices: [usize; 4]| {
+        Ipv4Addr::new(o[indices[0]], o[indices[1]], o[indices[2]], o[indices[3]])
+    };
+    if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return vec![at([12, 13, 14, 15])];
+    }
+    if segments[..3] == [0x0064, 0xff9b, 0x0001] {
+        return if o[8] == 0 && o[11..].iter().all(|byte| *byte == 0) {
+            vec![at([6, 7, 9, 10])]
+        } else {
+            vec![at([12, 13, 14, 15])]
+        };
+    }
+    if segments[0] == 0x2002 {
+        return vec![at([2, 3, 4, 5])];
+    }
+    if o[8] != 0 {
+        return Vec::new();
+    }
+    [
+        ([4, 5, 6, 7], 9),     // /32
+        ([5, 6, 7, 9], 10),    // /40
+        ([6, 7, 9, 10], 11),   // /48
+        ([7, 9, 10, 11], 12),  // /56
+        ([9, 10, 11, 12], 13), // /64
+    ]
+    .into_iter()
+    .filter(|&(indices, suffix)| {
+        o[suffix..].iter().all(|byte| *byte == 0) && is_internal_v4(at(indices))
+    })
+    .map(|(indices, _)| at(indices))
+    .collect()
+}
+
 fn is_routable_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
@@ -261,10 +324,18 @@ fn is_routable_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4() {
         return is_routable_v4(v4);
     }
+    let carried = embedded_ipv4(IpAddr::V6(ip));
+    if !carried.is_empty() {
+        return carried.iter().all(|v4| is_routable_v4(*v4));
+    }
     let unique_local = segments[0] & 0xfe00 == 0xfc00; // fc00::/7
     let link_local = segments[0] & 0xffc0 == 0xfe80; // fe80::/10
-    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8; // 2001:db8::/32
-    !(unique_local || link_local || documentation)
+    let site_local = segments[0] & 0xffc0 == 0xfec0; // fec0::/10, deprecated but still site-routed
+    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8 // 2001:db8::/32
+        || segments[0] == 0x3fff && segments[1] & 0xf000 == 0; // 3fff::/20
+    let discard_only = segments[..4] == [0x0100, 0, 0, 0]; // 100::/64
+    let benchmarking = segments[..3] == [0x2001, 0x0002, 0]; // 2001:2::/48
+    !(unique_local || link_local || site_local || documentation || discard_only || benchmarking)
 }
 
 /// Lower-case a host and drop the trailing dot of a fully-qualified name, so
@@ -539,7 +610,12 @@ mod tests {
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "fec0::1", // site-local
+            "feff::1", // the top of fec0::/10
             "2001:db8::1",
+            "3fff::1",
+            "100::1",
+            "2001:2::1",
             "ff02::1",
         ] {
             assert!(
@@ -558,8 +634,44 @@ mod tests {
     }
 
     #[test]
+    fn judges_the_v4_address_a_nat64_or_6to4_address_carries() {
+        for address in [
+            "64:ff9b::7f00:1",                    // NAT64 well-known prefix, 127.0.0.1
+            "64:ff9b::a9fe:a9fe",                 // the cloud metadata address
+            "64:ff9b:1::a00:1",                   // NAT64 local-use prefix, 10.0.0.1
+            "2002:7f00:0001::",                   // 6to4, 127.0.0.1
+            "2002:a9fe:a9fe::",                   // 6to4, the cloud metadata address
+            "2606:4700:a9fe:a9fe::", // network-specific /32, the cloud metadata address
+            "2606:4700:120a:0:1::",  // network-specific /40, 10.0.0.1
+            "2606:4700:1234:a9fe:a9:fe00::", // network-specific /48, the cloud metadata address
+            "2606:4700:1234:6a9:fe:a9fe::", // network-specific /56, the cloud metadata address
+            "2606:4700:1234:5678:a9:fea9:fe00::", // network-specific /64, the cloud metadata address
+        ] {
+            assert!(
+                check_address("h", v6(address)).is_err(),
+                "{address} must be refused"
+            );
+        }
+        for address in [
+            "64:ff9b::808:808",
+            "2002:0808:0808::",
+            // The `/48` layout of the local-use prefix is judged by what it
+            // carries, not refused for its zero tail: 8.8.8.8 split around
+            // the zero `u` octet.
+            "64:ff9b:1:808:8:800::",
+        ] {
+            assert!(
+                check_address("h", v6(address)).is_ok(),
+                "{address} should be reachable"
+            );
+        }
+    }
+
+    #[test]
     fn permits_ordinary_public_v6() {
         assert!(check_address("h", v6("2606:4700:4700::1111")).is_ok());
+        // `3fff::/20` is documentation; `3fff:ffff::` is past its end.
+        assert!(check_address("h", v6("3fff:ffff::1")).is_ok());
     }
 
     #[test]

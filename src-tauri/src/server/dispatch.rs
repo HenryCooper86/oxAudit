@@ -1238,6 +1238,17 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 &ctx.app, &a.run_id,
             ))
         }
+        "chat_run_active" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                run_id: String,
+            }
+            let a: Args = from_args(&args)?;
+            ok(crate::commands::assistant::chat_run_active_inner(
+                &ctx.app, &a.run_id,
+            ))
+        }
         "steer_chat" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]

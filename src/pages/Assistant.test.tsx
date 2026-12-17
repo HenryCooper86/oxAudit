@@ -264,6 +264,60 @@ describe("sending and streaming", () => {
     ]);
   });
 
+  test("a turn is sent only once it is saved to the conversation", async () => {
+    let saved!: () => void;
+    sessionAppend.mockImplementationOnce(
+      () => new Promise<SessionInfo>((resolve) => { saved = () => resolve(triage); }),
+    );
+    const user = await renderLoaded();
+
+    await user.type(composer(), "Which parameter is injectable?{Enter}");
+    await waitFor(() => expect(sessionAppend).toHaveBeenCalledTimes(1));
+    expect(streamChat).not.toHaveBeenCalled();
+
+    act(() => saved());
+    const runId = await runIdOf(0);
+    emitDone(runId, "The id parameter is injectable.");
+    await waitFor(() => expect(sessionAppend).toHaveBeenCalledTimes(2));
+    expect(
+      sessionAppend.mock.calls.map(([, message]) => [message.role, message.content]),
+    ).toEqual([
+      ["user", "Which parameter is injectable?"],
+      ["assistant", "The id parameter is injectable."],
+    ]);
+  });
+
+  test("a turn that cannot be saved is not sent, and its text returns to the composer", async () => {
+    sessionAppend.mockRejectedValueOnce(new Error("disk full"));
+    const user = await renderLoaded();
+
+    await user.type(composer(), "Draft the report{Enter}");
+    await waitFor(() =>
+      expect(toastMessages()).toEqual(["error: The message could not be saved to the conversation: disk full"]),
+    );
+    expect(streamChat).not.toHaveBeenCalled();
+    // The text is back in the composer, and only there: no turn was added.
+    expect(screen.queryAllByText("Draft the report")).toEqual([composer()]);
+    expect(screen.getByRole("button", { name: "Send message" })).toBeInTheDocument();
+  });
+
+  test("a turn is not sent once the page has gone while it was being saved", async () => {
+    let saved!: () => void;
+    sessionAppend.mockImplementationOnce(
+      () => new Promise<SessionInfo>((resolve) => { saved = () => resolve(triage); }),
+    );
+    const user = await renderLoaded();
+
+    await user.type(composer(), "Which parameter is injectable?{Enter}");
+    await waitFor(() => expect(sessionAppend).toHaveBeenCalledTimes(1));
+    cleanup();
+    await act(async () => {
+      saved();
+    });
+
+    expect(streamChat).not.toHaveBeenCalled();
+  });
+
   test("Shift+Enter adds a new line instead of sending", async () => {
     const user = await renderLoaded();
     await user.type(composer(), "line one{Shift>}{Enter}{/Shift}line two");
@@ -339,7 +393,33 @@ describe("sending and streaming", () => {
     const dialog = await screen.findByRole("dialog", { name: "Tool permission required" });
     await user.click(within(dialog).getByRole("button", { name: "Approve" }));
     expect(api.respondPermission).toHaveBeenCalledWith("perm-1", true);
-    expect(screen.queryByRole("dialog", { name: "Tool permission required" })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Tool permission required" })).not.toBeInTheDocument(),
+    );
+  });
+
+  test("a decision that cannot be delivered keeps the approval dialog open for another try", async () => {
+    vi.spyOn(api, "respondPermission").mockRejectedValueOnce(new Error("run is gone"));
+    const user = await renderLoaded();
+    const runId = await sendMessage(user, "Fetch the advisory");
+    emitEvent(runId, {
+      type: "permission_request",
+      requestId: "perm-1",
+      tool: "web_fetch",
+      arguments: '{"url":"https://example.test"}',
+    });
+    await user.click(await screen.findByRole("button", { name: "Deny" }));
+
+    await waitFor(() =>
+      expect(toastMessages()).toEqual(["error: The decision could not be delivered: run is gone"]),
+    );
+    expect(screen.getByRole("dialog", { name: "Tool permission required" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Deny" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Tool permission required" })).not.toBeInTheDocument(),
+    );
+    expect(api.respondPermission).toHaveBeenLastCalledWith("perm-1", false);
   });
 
   test("an ask_user request opens the question dialog, and the turn ending closes it", async () => {
@@ -395,6 +475,56 @@ describe("steering and follow-ups", () => {
       "Three findings.",
       "and rank them",
     ]);
+  });
+
+  test("a steer typed while the turn is being saved steers the run it starts", async () => {
+    let saved!: () => void;
+    sessionAppend.mockImplementationOnce(
+      () => new Promise<SessionInfo>((resolve) => { saved = () => resolve(triage); }),
+    );
+    const steerChat = vi.spyOn(api, "steerChat").mockResolvedValue(true);
+    const user = await renderLoaded();
+
+    await user.type(composer(), "Audit the uploads handler{Enter}");
+    await waitFor(() => expect(sessionAppend).toHaveBeenCalledTimes(1));
+    await user.type(composer(), "focus on path traversal{Enter}");
+    // The run does not exist yet: nothing was asked of it and nothing re-sent.
+    expect(steerChat).not.toHaveBeenCalled();
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(composer()).toHaveValue("");
+
+    act(() => saved());
+    const runId = await runIdOf(0);
+    await waitFor(() => expect(steerChat).toHaveBeenCalledWith(runId, "focus on path traversal"));
+    expect(await screen.findByRole("list", { name: "Queued messages" })).toBeInTheDocument();
+
+    emitDone(runId, "Done.");
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Cancel the running turn" })).not.toBeInTheDocument(),
+    );
+    expect(streamChat).toHaveBeenCalledTimes(1);
+  });
+
+  test("a steer typed while the turn is being saved returns with it when the save fails", async () => {
+    let failSave!: (error: Error) => void;
+    sessionAppend.mockImplementationOnce(
+      () => new Promise<SessionInfo>((_, reject) => { failSave = reject; }),
+    );
+    const steerChat = vi.spyOn(api, "steerChat").mockResolvedValue(true);
+    const user = await renderLoaded();
+
+    await user.type(composer(), "Audit the uploads handler{Enter}");
+    await waitFor(() => expect(sessionAppend).toHaveBeenCalledTimes(1));
+    await user.type(composer(), "focus on path traversal{Enter}");
+    act(() => failSave(new Error("disk full")));
+
+    await waitFor(() =>
+      expect(toastMessages()).toEqual(["error: The message could not be saved to the conversation: disk full"]),
+    );
+    // Both texts are back in the composer, and neither went anywhere.
+    expect(composer()).toHaveValue("Audit the uploads handler\n\nfocus on path traversal");
+    expect(steerChat).not.toHaveBeenCalled();
+    expect(streamChat).not.toHaveBeenCalled();
   });
 
   test("a steer that cannot be delivered returns the text to the composer", async () => {
@@ -600,6 +730,28 @@ describe("sessions", () => {
     expect(await screen.findByRole("heading", { name: "New conversation" })).toBeInTheDocument();
     expect(screen.queryByText("Yes, the answer depends on the driver.")).not.toBeInTheDocument();
     expect(within(sidebar()).queryByRole("button", { name: /^Triage chat/ })).not.toBeInTheDocument();
+  });
+
+  test("deleting a conversation switched away from mid-delete keeps the one now open", async () => {
+    let deleted!: () => void;
+    vi.spyOn(api, "sessionDelete").mockImplementation(
+      () => new Promise<void>((resolve) => { deleted = resolve; }),
+    );
+    const user = await renderLoaded();
+    await openConversations(user);
+    await user.click(within(sidebar()).getByRole("button", { name: "Delete Triage chat" }));
+    await user.click(within(sidebar()).getByRole("button", { name: "Yes" }));
+    expect(api.sessionDelete).toHaveBeenCalledWith("s1");
+
+    await user.click(within(sidebar()).getByRole("button", { name: /^Older chat/ }));
+    expect(await screen.findByText("The session cookie lacks HttpOnly.")).toBeInTheDocument();
+    act(() => deleted());
+
+    await waitFor(() =>
+      expect(within(sidebar()).queryByRole("button", { name: /^Triage chat/ })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("The session cookie lacks HttpOnly.")).toBeInTheDocument();
+    expect(sessionCreate).not.toHaveBeenCalled();
   });
 
   test("a failed delete keeps the session and reports why", async () => {

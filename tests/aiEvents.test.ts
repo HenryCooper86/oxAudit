@@ -20,6 +20,19 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+/** Let queued microtasks and I/O callbacks run, without waiting on the clock. */
+function turnOfTheEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Register the run: every listener is attached and the launch has resolved. */
+async function launch(handle: { runId: string }): Promise<void> {
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
+  harness.streamStart.resolve({ runId: handle.runId });
+  // The stream counts as launched a turn after the start resolves.
+  await turnOfTheEventLoop();
+}
+
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (predicate()) return;
@@ -38,6 +51,9 @@ class TauriEventHarness {
   streamStart = deferred<{ runId: string }>();
   delayFirstListener = false;
   cancelError: Error | null = null;
+  /** What `chat_run_active` answers; a run is alive until a test says otherwise. */
+  runActive = true;
+  probeError: Error | null = null;
   private firstListener = deferred<number>();
 
   install(): void {
@@ -74,6 +90,10 @@ class TauriEventHarness {
           return id;
         }
         if (command === "stream_chat") return this.streamStart.promise;
+        if (command === "chat_run_active") {
+          if (this.probeError) throw this.probeError;
+          return this.runActive;
+        }
         if (command === "cancel_chat" && this.cancelError) throw this.cancelError;
         return undefined;
       },
@@ -119,12 +139,12 @@ test("disposing after native launch requests backend cancellation and releases e
   const handle = streamChat({ messages: [], conversationId: "session-a" }, {});
   await waitFor(
     () =>
-      harness.commandCount("plugin:event|listen") === 4 &&
+      harness.commandCount("plugin:event|listen") === 6 &&
       harness.commandCount("stream_chat") === 1,
   );
 
   handle.dispose();
-  assert.equal(harness.unregistered.length, 4, "dispose must synchronously release listeners");
+  assert.equal(harness.unregistered.length, 6, "dispose must synchronously release listeners");
 
   harness.streamStart.resolve({ runId: handle.runId });
   await handle.finished;
@@ -153,7 +173,7 @@ test("explicit cancel before command acknowledgement reaches the matching native
     message: "AI request cancelled",
   });
   await handle.finished;
-  assert.equal(harness.unregistered.length, 4);
+  assert.equal(harness.unregistered.length, 6);
 });
 
 test("a listener that registers after disposal is immediately released and no run launches", async () => {
@@ -215,7 +235,7 @@ test("foreign run events are ignored and only the matching terminal event cleans
   await handle.finished;
 
   assert.equal(done, 1);
-  assert.equal(harness.unregistered.length, 4);
+  assert.equal(harness.unregistered.length, 6);
 });
 
 test("stream command rejection reports once and releases every listener", async () => {
@@ -230,7 +250,7 @@ test("stream command rejection reports once and releases every listener", async 
   await handle.finished;
 
   assert.deepEqual(errors, ["native invoke failed"]);
-  assert.equal(harness.unregistered.length, 4);
+  assert.equal(harness.unregistered.length, 6);
   assert.equal(harness.commandCount("cancel_chat"), 0);
 });
 
@@ -247,7 +267,125 @@ test("disposal settles cleanly even when native cancellation rejects", async () 
   await handle.finished;
 
   assert.equal(harness.commandCount("cancel_chat"), 1);
-  assert.equal(harness.unregistered.length, 4);
+  assert.equal(harness.unregistered.length, 6);
+});
+
+test("a terminal event lost across a transport reconnect settles once the backend reports the run ended", async (t) => {
+  const errors: string[] = [];
+  const handle = streamChat(
+    { messages: [], conversationId: "session-reconnect" },
+    { onError: (message) => errors.push(message) },
+  );
+  await launch(handle);
+
+  // A reconnect during a run that is still going must not cut it short.
+  harness.emit("transport://reconnected", {});
+  assert.equal(harness.commandCount("chat_run_active"), 1, "the probe is sent as the signal lands");
+  await turnOfTheEventLoop();
+  assert.deepEqual(errors, []);
+
+  // The run ended while its terminal frame was lost: the backend no longer
+  // holds it, so once a late notice has had its grace period the stream
+  // settles as interrupted.
+  harness.runActive = false;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  harness.emit("transport://lagged", {});
+  await turnOfTheEventLoop();
+  assert.equal(harness.commandCount("chat_run_active"), 2);
+  assert.deepEqual(errors, [], "the late notice gets its grace period first");
+  t.mock.timers.tick(60_000);
+  t.mock.timers.reset();
+  await handle.finished;
+
+  assert.deepEqual(errors, [
+    "the connection was lost before the run finished; the text shown is what arrived",
+  ]);
+  const probe = harness.commands.find((entry) => entry.command === "chat_run_active");
+  assert.deepEqual(probe?.args, { runId: handle.runId });
+  assert.equal(harness.unregistered.length, 6);
+});
+
+test("a frame loss that lands while a probe is in flight is asked about again", async (t) => {
+  const errors: string[] = [];
+  const handle = streamChat(
+    { messages: [], conversationId: "session-probe-race" },
+    { onError: (message) => errors.push(message) },
+  );
+  await launch(handle);
+
+  harness.emit("transport://reconnected", {});
+  // The run ends after the first probe left but before its answer arrives.
+  harness.runActive = false;
+  harness.emit("transport://lagged", {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await turnOfTheEventLoop();
+  assert.equal(harness.commandCount("chat_run_active"), 2, "the second signal is not swallowed");
+
+  t.mock.timers.tick(60_000);
+  t.mock.timers.reset();
+  await handle.finished;
+  assert.equal(errors.length, 1);
+});
+
+test("a terminal event that is merely late wins over the reconciliation", async (t) => {
+  const events: string[] = [];
+  const handle = streamChat(
+    { messages: [], conversationId: "session-late-notice" },
+    {
+      onDone: () => events.push("done"),
+      onError: (message) => events.push(`error: ${message}`),
+    },
+  );
+  await launch(handle);
+
+  harness.runActive = false;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  harness.emit("transport://reconnected", {});
+  // The probe is asked and answered; the notice itself arrives within the
+  // grace period and settles the stream as the completion it was.
+  assert.equal(harness.commandCount("chat_run_active"), 1);
+  harness.emit("ai://done", { runId: handle.runId, content: "complete", model: null, usage: null });
+  await handle.finished;
+  t.mock.timers.reset();
+
+  assert.deepEqual(events, ["done"]);
+});
+
+test("a reconnect before the run is registered is asked about once the run exists", async () => {
+  const handle = streamChat({ messages: [], conversationId: "session-unregistered" }, {});
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
+  harness.emit("transport://reconnected", {});
+  harness.emit("transport://lagged", {});
+  // Nothing is asked while the run is not started: the probe would name a
+  // run the backend has never heard of.
+  assert.equal(harness.commandCount("chat_run_active"), 0);
+
+  harness.streamStart.resolve({ runId: handle.runId });
+  await waitFor(() => harness.commandCount("stream_chat") === 1);
+  // The lost frame could have been the run's last one, so the signal is kept.
+  await waitFor(() => harness.commandCount("chat_run_active") === 1);
+  harness.emit("ai://done", { runId: handle.runId, content: "late start", model: null, usage: null });
+  await handle.finished;
+});
+
+test("a probe that cannot be sent leaves the stream to its events", async () => {
+  const events: string[] = [];
+  harness.probeError = new Error("probe transport failed");
+  const handle = streamChat(
+    { messages: [], conversationId: "session-probe-failed" },
+    {
+      onDone: () => events.push("done"),
+      onError: (message) => events.push(`error: ${message}`),
+    },
+  );
+  await launch(handle);
+
+  harness.emit("transport://reconnected", {});
+  assert.equal(harness.commandCount("chat_run_active"), 1);
+  // A later notice still settles it: a failed probe settled nothing.
+  harness.emit("ai://done", { runId: handle.runId, content: "still listening", model: null, usage: null });
+  await handle.finished;
+  assert.deepEqual(events, ["done"]);
 });
 
 test("a steer event is routed only to the run that owns it", async () => {
@@ -257,7 +395,7 @@ test("a steer event is routed only to the run that owns it", async () => {
   });
   await waitFor(() => harness.commandCount("stream_chat") === 1);
   harness.streamStart.resolve({ runId: handle.runId });
-  await waitFor(() => harness.commandCount("plugin:event|listen") === 4);
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
 
   harness.emit("ai://event", {
     runId: "some-other-run",
@@ -289,7 +427,7 @@ test("steer events stop being delivered once the run has settled", async () => {
   });
   await waitFor(() => harness.commandCount("stream_chat") === 1);
   harness.streamStart.resolve({ runId: handle.runId });
-  await waitFor(() => harness.commandCount("plugin:event|listen") === 4);
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
 
   harness.emit("ai://done", {
     runId: handle.runId,
@@ -315,7 +453,7 @@ test("a todos event carries the whole list so the panel never rebuilds state fro
   });
   await waitFor(() => harness.commandCount("stream_chat") === 1);
   harness.streamStart.resolve({ runId: handle.runId });
-  await waitFor(() => harness.commandCount("plugin:event|listen") === 4);
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
 
   harness.emit("ai://event", {
     runId: handle.runId,
@@ -353,7 +491,7 @@ test("a context compaction event is routed with its summary and folded count", a
   });
   await waitFor(() => harness.commandCount("stream_chat") === 1);
   harness.streamStart.resolve({ runId: handle.runId });
-  await waitFor(() => harness.commandCount("plugin:event|listen") === 4);
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
 
   harness.emit("ai://event", {
     runId: handle.runId,
@@ -384,7 +522,7 @@ test("context budget metadata is routed before a model turn", async () => {
   });
   await waitFor(() => harness.commandCount("stream_chat") === 1);
   harness.streamStart.resolve({ runId: handle.runId });
-  await waitFor(() => harness.commandCount("plugin:event|listen") === 4);
+  await waitFor(() => harness.commandCount("plugin:event|listen") === 6);
 
   harness.emit("ai://event", {
     runId: handle.runId,

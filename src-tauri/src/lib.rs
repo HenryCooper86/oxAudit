@@ -290,6 +290,7 @@ pub fn run() {
             commands::cve::osv_package_vulns,
             commands::assistant::stream_chat,
             commands::assistant::cancel_chat,
+            commands::assistant::chat_run_active,
             commands::assistant::steer_chat,
             commands::assistant::todo_list,
             commands::dependencies::binary_tool_status,

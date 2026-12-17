@@ -265,6 +265,8 @@ export const api = {
       ...(runId ? { runId } : {}),
     }),
   cancelChat: (runId: string) => invoke<void>("cancel_chat", { runId }),
+  /** Whether a streamed turn is still running; `false` once it has ended. */
+  chatRunActive: (runId: string) => invoke<boolean>("chat_run_active", { runId }),
   /** Queue a message for a run already in flight. `false` = run already ended. */
   steerChat: (runId: string, message: string) =>
     invoke<boolean>("steer_chat", { runId, message }),

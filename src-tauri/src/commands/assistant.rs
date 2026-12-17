@@ -175,6 +175,37 @@ pub(crate) fn cancel_chat_inner(state: &AppState, run_id: &str) -> Result<(), St
     Ok(())
 }
 
+/// Whether a streamed turn is still running. The event stream does not replay
+/// what it emitted while a client was disconnected, so a client that
+/// reconnects asks this to learn whether a turn that fell silent has ended.
+#[tauri::command]
+pub fn chat_run_active(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    Ok(chat_run_active_inner(&state, &run_id))
+}
+
+pub(crate) fn chat_run_active_inner(state: &AppState, run_id: &str) -> bool {
+    state.active_chats.lock().unwrap().contains_key(run_id)
+}
+
+#[cfg(test)]
+mod chat_run_active_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_is_active_for_exactly_as_long_as_its_turn_is_registered() {
+        let state = AppState::new();
+        assert!(!chat_run_active_inner(&state, "run-1"));
+        state.active_chats.lock().unwrap().insert(
+            "run-1".into(),
+            Arc::new(crate::agent::tool::RunCancellation::new()),
+        );
+        assert!(chat_run_active_inner(&state, "run-1"));
+        assert!(!chat_run_active_inner(&state, "run-2"));
+        state.active_chats.lock().unwrap().remove("run-1");
+        assert!(!chat_run_active_inner(&state, "run-1"));
+    }
+}
+
 /// The agent's todo list for one conversation.
 ///
 /// The live list arrives on the event stream while a turn runs; this is how the

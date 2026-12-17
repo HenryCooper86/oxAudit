@@ -256,6 +256,8 @@ export function AssistantPage() {
   const mountedRef = useRef(false);
   const sessionActivationPendingRef = useRef(false);
   const settledRef = useRef(false);
+  /** Steers typed while the turn was still being saved; delivered once its run exists. */
+  const startingSteersRef = useRef<string[]>([]);
   const turnToolsRef = useRef<Map<string, ToolRecord>>(new Map());
   const compactionRef = useRef<{ summarizedMessages: number; summary: string } | null>(
     null,
@@ -652,6 +654,21 @@ export function AssistantPage() {
     setToolRecords(Array.from(turnToolsRef.current.values()));
   };
 
+  /**
+   * Session writes run one at a time, in transcript order: two appends in
+   * flight together can be persisted the other way round, a reply ahead of
+   * the turn it answers. A write that fails is reported by its caller and
+   * does not hold up the writes behind it.
+   */
+  const sessionWritesRef = useRef<Promise<unknown>>(Promise.resolve());
+  const appendToSession = (sessionId: string, message: StoredMessage) => {
+    const write = sessionWritesRef.current.then(() =>
+      api.sessionAppend(sessionId, message),
+    );
+    sessionWritesRef.current = write.catch(() => undefined);
+    return write;
+  };
+
   const finalize = (
     content: string,
     modelName: string | null,
@@ -690,11 +707,30 @@ export function AssistantPage() {
     setToolRecords([]);
     turnToolsRef.current.clear();
     if (usage) refreshUsage();
-    if (activeSessionId) {
-      api
-        .sessionAppend(activeSessionId, stored)
+    const sessionId = activeSessionIdRef.current;
+    if (sessionId) {
+      void appendToSession(sessionId, stored)
         .then(updateSessionInfo)
-        .catch(() => undefined);
+        .catch((error) =>
+          push("error", `The reply could not be saved to the conversation: ${errorMessage(error)}`),
+        );
+    }
+  };
+
+  /** Hand a message to a running run; one the run declines becomes the next turn. */
+  const deliverSteer = async (handle: StreamHandle, content: string) => {
+    try {
+      if (await api.steerChat(handle.runId, content)) {
+        setPendingSteers((current) => [
+          ...current,
+          { id: newId(), text: content },
+        ]);
+      } else {
+        setFollowUp(content);
+      }
+    } catch (error) {
+      setInput(content);
+      push("error", `That message could not be sent: ${errorMessage(error)}`);
     }
   };
 
@@ -736,12 +772,25 @@ export function AssistantPage() {
     setCompaction(null);
     compactionRef.current = null;
 
-    if (activeSessionId) {
-      api
-        .sessionAppend(activeSessionId, stored)
-        .then(updateSessionInfo)
-        .catch(() => undefined);
+    const sessionId = activeSessionIdRef.current;
+    if (sessionId) {
+      try {
+        updateSessionInfo(await appendToSession(sessionId, stored));
+      } catch (error) {
+        // A turn that is not on disk is not asked: the reply would otherwise
+        // land in a transcript that never recorded the question.
+        settledRef.current = true;
+        setBusy(false);
+        setMessages((current) => current.filter((message) => message.id !== stored.id));
+        // A steer typed meanwhile was queued behind a turn that never
+        // started, so it returns with the question.
+        setInput([content, ...startingSteersRef.current].join("\n\n"));
+        startingSteersRef.current = [];
+        push("error", `The message could not be saved to the conversation: ${errorMessage(error)}`);
+        return;
+      }
     }
+    if (!mountedRef.current) return;
 
     const handle = streamChat(
       {
@@ -814,10 +863,11 @@ export function AssistantPage() {
           ]);
           const sessionId = activeSessionIdRef.current;
           if (sessionId) {
-            api
-              .sessionAppend(sessionId, stored)
+            void appendToSession(sessionId, stored)
               .then(updateSessionInfo)
-              .catch(() => undefined);
+              .catch((error) =>
+                push("error", `The message could not be saved to the conversation: ${errorMessage(error)}`),
+              );
           }
         },
         onTodos: (items) => setTodos(items),
@@ -857,6 +907,10 @@ export function AssistantPage() {
       },
     );
     streamHandleRef.current = handle;
+    // A message typed while the turn was being saved steers the run it starts.
+    for (const text of startingSteersRef.current.splice(0)) {
+      void deliverSteer(handle, text);
+    }
     await handle.finished;
     if (streamHandleRef.current === handle) streamHandleRef.current = null;
   };
@@ -971,24 +1025,14 @@ export function AssistantPage() {
    */
   const steer = async (content: string) => {
     const handle = streamHandleRef.current;
+    setInput("");
     if (!handle) {
-      setFollowUp(content);
+      // The turn is still being saved to the conversation, so its run does
+      // not exist yet: the message steers it as soon as it does.
+      startingSteersRef.current.push(content);
       return;
     }
-    setInput("");
-    try {
-      if (await api.steerChat(handle.runId, content)) {
-        setPendingSteers((current) => [
-          ...current,
-          { id: newId(), text: content },
-        ]);
-      } else {
-        setFollowUp(content);
-      }
-    } catch (error) {
-      setInput(content);
-      push("error", `That message could not be sent: ${errorMessage(error)}`);
-    }
+    await deliverSteer(handle, content);
   };
 
   const submit = async () => {
@@ -1840,7 +1884,9 @@ export function AssistantPage() {
                   setSessions((list) =>
                     list.filter((session) => session.id !== id),
                   );
-                  if (id === activeSessionId) {
+                  // Read after the await: the open conversation can have changed
+                  // while the delete was in flight.
+                  if (id === activeSessionIdRef.current) {
                     // Cleared first, so a failed replacement leaves no session to
                     // send to rather than one whose transcript is already gone.
                     clearActiveSession();
@@ -1868,10 +1914,14 @@ export function AssistantPage() {
           argumentsPreview={permission.arguments}
           onRestoreFocus={() => assistantFallbackRef.current?.focus()}
           onDecide={(approve) => {
-            api
+            void api
               .respondPermission(permission.requestId, approve)
-              .catch(() => undefined);
-            setPermission(null);
+              .then(() => setPermission(null))
+              .catch((error) =>
+                // The run is still waiting for its answer, so the dialog stays
+                // for another attempt rather than closing as if it was delivered.
+                push("error", `The decision could not be delivered: ${errorMessage(error)}`),
+              );
           }}
         />
       )}

@@ -41,6 +41,21 @@ pub struct UsageStore {
     pub conversations: HashMap<String, Vec<UsageRecord>>,
 }
 
+impl UsageSummary {
+    /// Totals saturate: a count too large to add is reported at the maximum
+    /// rather than wrapping around to a small one.
+    fn add(&mut self, record: &UsageRecord) {
+        self.turns = self.turns.saturating_add(1);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(record.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(record.completion_tokens);
+        self.cost_usd += record.cost_usd;
+        self.total_tokens = self.total_tokens.saturating_add(record.prompt_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(record.completion_tokens);
+    }
+}
+
 impl UsageStore {
     pub fn record(&mut self, conversation_id: &str, rec: UsageRecord) {
         let list = self
@@ -57,28 +72,20 @@ impl UsageStore {
     pub fn conversation_summary(&self, conversation_id: &str) -> UsageSummary {
         let mut s = UsageSummary::default();
         if let Some(records) = self.conversations.get(conversation_id) {
-            for r in records {
-                s.turns += 1;
-                s.prompt_tokens += r.prompt_tokens;
-                s.completion_tokens += r.completion_tokens;
-                s.cost_usd += r.cost_usd;
+            for record in records {
+                s.add(record);
             }
         }
-        s.total_tokens = s.prompt_tokens + s.completion_tokens;
         s
     }
 
     pub fn total(&self) -> UsageSummary {
         let mut s = UsageSummary::default();
         for records in self.conversations.values() {
-            for r in records {
-                s.turns += 1;
-                s.prompt_tokens += r.prompt_tokens;
-                s.completion_tokens += r.completion_tokens;
-                s.cost_usd += r.cost_usd;
+            for record in records {
+                s.add(record);
             }
         }
-        s.total_tokens = s.prompt_tokens + s.completion_tokens;
         s
     }
 

@@ -21,6 +21,10 @@ use rayon::prelude::*;
 use tauri::{Emitter, Manager};
 
 const MAX_ASSISTANT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// The most characters one tool result carries back to the model.
+const TOOL_OUTPUT_CAP: usize = 20_000;
+/// The schema's maximum for `grep_project`'s `context_lines`.
+const MAX_CONTEXT_LINES: u64 = 5;
 
 #[cfg(test)]
 #[path = "dependency_tool_tests.rs"]
@@ -443,6 +447,10 @@ fn read_file_window(
     let mut total_lines = 0usize;
     let mut selected = 0usize;
     let mut output = String::new();
+    let mut output_chars = 0usize;
+    // Set once a line did not fit in the output cap: the lines after it are
+    // still counted, so `total_lines` stays the file's, but not kept.
+    let mut cut = false;
 
     loop {
         let mut line = String::new();
@@ -460,15 +468,26 @@ fn read_file_window(
         }
         let index = total_lines;
         total_lines += 1;
-        if index < start_index || selected >= requested {
+        if index < start_index || selected >= requested || cut {
             continue;
         }
-        if include_numbers {
-            output.push_str(&format!("{:>6} │ {}\n", index + 1, line));
+        let rendered = if include_numbers {
+            format!("{:>6} │ {}\n", index + 1, line)
         } else {
-            output.push_str(&line);
-            output.push('\n');
+            format!("{line}\n")
+        };
+        let rendered_chars = rendered.chars().count();
+        if output_chars + rendered_chars > TOOL_OUTPUT_CAP {
+            cut = true;
+            if selected == 0 {
+                // A single line longer than the cap: its start is returned.
+                output = truncate(&rendered, TOOL_OUTPUT_CAP);
+                selected = 1;
+            }
+            continue;
         }
+        output_chars += rendered_chars;
+        output.push_str(&rendered);
         selected += 1;
     }
 
@@ -483,8 +502,8 @@ fn read_file_window(
         "line_offset": effective_start + 1,
         "line_count": selected,
         "total_lines": total_lines,
-        "has_more_lines": total_lines > effective_start.saturating_add(selected),
-        "content": truncate(&output, 20000),
+        "has_more_lines": cut || total_lines > effective_start.saturating_add(selected),
+        "content": output,
     }))
 }
 
@@ -534,7 +553,7 @@ pub fn builtins() -> Vec<Tool> {
                     "pattern": { "type": "string", "description": "Regular expression to search (Rust regex syntax)." },
                     "path": { "type": "string", "description": "Optional subdirectory or file to restrict the search to." },
                     "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content: matching lines; files_with_matches: file list; count: per-file counts." },
-                    "context_lines": { "type": "integer", "description": "Lines of context before/after each match.", "minimum": 0, "maximum": 5 },
+                    "context_lines": { "type": "integer", "description": "Lines of context before/after each match.", "minimum": 0, "maximum": MAX_CONTEXT_LINES },
                     "head_limit": { "type": "integer", "description": "Max matches to return.", "minimum": 1, "maximum": 250 }
                 },
                 "required": ["pattern"]
@@ -543,7 +562,7 @@ pub fn builtins() -> Vec<Tool> {
             |ctx, args| {
                 let pattern = arg_str(&args, "pattern")?;
                 let mode = arg_str_default(&args, "output_mode", "content");
-                let context = arg_u64_default(&args, "context_lines", 0) as usize;
+                let context = arg_u64_default(&args, "context_lines", 0).min(MAX_CONTEXT_LINES) as usize;
                 let head_limit = arg_u64_default(&args, "head_limit", 100).min(250) as usize;
                 let proj = project_root(&ctx)?;
                 let root = match arg_str_opt(&args, "path") {
@@ -880,7 +899,9 @@ pub fn builtins() -> Vec<Tool> {
 
                 let raw = String::from_utf8_lossy(&bytes);
                 let text = strip_html(&raw);
-                let text = crate::scanners::secrets::truncate(&text, 20000);
+                // The network cap and the text cap can each cut the answer.
+                let truncated = truncated || text.chars().count() > TOOL_OUTPUT_CAP;
+                let text = crate::scanners::secrets::truncate(&text, TOOL_OUTPUT_CAP);
                 Ok(json!({
                     "url": final_url.to_string(),
                     "content": text,
@@ -1221,7 +1242,7 @@ mod tests {
     use super::{
         build_pinned_http_client, collect_agent_files, collect_agent_lockfiles, glob_project_files,
         grep_project_files, read_file_window, read_response_limited, scan_agent_secret_files,
-        scan_agent_source_files, top_findings_json, GrepQuery,
+        scan_agent_source_files, top_findings_json, GrepQuery, TOOL_OUTPUT_CAP,
     };
     use crate::agent::tool::resolve_collection_root;
     use crate::models::ScanSettings;
@@ -1252,6 +1273,38 @@ mod tests {
         assert_eq!(window["total_lines"], 4);
         assert_eq!(window["has_more_lines"], true);
         assert_eq!(window["content"], "     2 │ two\n     3 │ three\n");
+    }
+
+    #[test]
+    fn assistant_file_read_cut_by_the_output_cap_reports_what_it_returned() {
+        let directory = tempfile::tempdir().expect("temporary source directory");
+        let path = directory.path().join("many.txt");
+        let line = "x".repeat(40);
+        fs::write(&path, format!("{line}\n").repeat(2000)).expect("many-line fixture");
+
+        let window = read_file_window(&path, 1, 2000, true, 1024 * 1024).expect("bounded read");
+
+        let content = window["content"].as_str().expect("content");
+        assert!(content.chars().count() <= TOOL_OUTPUT_CAP);
+        assert_eq!(
+            window["line_count"],
+            content.lines().count(),
+            "the count is the count of lines returned"
+        );
+        assert_eq!(
+            window["total_lines"], 2000,
+            "the file is still counted whole"
+        );
+        assert_eq!(window["has_more_lines"], true);
+
+        // One line longer than the cap still returns its start.
+        let path = directory.path().join("one-long-line.txt");
+        fs::write(&path, "y".repeat(TOOL_OUTPUT_CAP * 2)).expect("long-line fixture");
+        let window = read_file_window(&path, 1, 10, false, 1024 * 1024).expect("bounded read");
+        let content = window["content"].as_str().expect("content");
+        assert_eq!(content.chars().count(), TOOL_OUTPUT_CAP + 1);
+        assert_eq!(window["line_count"], 1);
+        assert_eq!(window["has_more_lines"], true);
     }
 
     #[test]

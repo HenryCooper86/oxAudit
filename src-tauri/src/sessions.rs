@@ -70,6 +70,12 @@ pub struct SessionStore {
 // which command instance initiated it.
 static SESSION_IO_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    /// One-shot fault for the index save, as a full disk would cause.
+    static FAIL_NEXT_INDEX_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn lock_session_io() -> Result<MutexGuard<'static, ()>, String> {
     SESSION_IO_LOCK
         .lock()
@@ -152,6 +158,10 @@ impl SessionStore {
     }
 
     fn save_index(&self, index: &[SessionInfo]) -> Result<(), String> {
+        #[cfg(test)]
+        if FAIL_NEXT_INDEX_SAVE.with(|flag| flag.replace(false)) {
+            return Err("cannot write index: injected fault".into());
+        }
         let content =
             oxaudit_parsers::stable_json::to_string_pretty(index).map_err(|e| e.to_string())?;
         crate::private_storage::atomic_write(&self.index_path(), content.as_bytes())
@@ -224,10 +234,18 @@ impl SessionStore {
             crate::private_storage::open_existing_private_append(&self.transcript_path(&id))
                 .map_err(|error| format!("cannot open transcript: {error}"))?;
         let line = oxaudit_parsers::stable_json::to_string(msg).map_err(|e| e.to_string())?;
+        let written_from = f
+            .metadata()
+            .map_err(|e| format!("cannot measure the transcript: {e}"))?
+            .len();
         // `open_private_append` returns a plain `File`: `writeln!` surfaces any
         // write error directly (File::flush is a no-op), so the index below is
-        // only advanced once the line is handed to the kernel.
-        writeln!(f, "{line}").map_err(|e| format!("cannot append: {e}"))?;
+        // only advanced once the line is handed to the kernel. A failed write
+        // may have left part of the line behind; that comes off too.
+        if let Err(e) = writeln!(f, "{line}") {
+            let _ = f.set_len(written_from);
+            return Err(format!("cannot append: {e}"));
+        }
 
         let mut info = index[pos].clone();
         info.updated_at = Self::now();
@@ -236,7 +254,13 @@ impl SessionStore {
             info.title = make_title(&msg.content);
         }
         index[pos] = info.clone();
-        self.save_index(&index)?;
+        if let Err(error) = self.save_index(&index) {
+            // A message is recorded only once its index entry is. Left in the
+            // transcript, the count would trail it for good and the next user
+            // message would take the title meant for this one.
+            let _ = f.set_len(written_from);
+            return Err(error);
+        }
         Ok(info)
     }
 
@@ -569,6 +593,31 @@ mod tests {
         // The transcript is not silently restarted with only the new message.
         assert!(!transcript.exists());
         assert_eq!(store.list().unwrap()[0].message_count, 1);
+    }
+
+    #[test]
+    fn a_failed_index_save_takes_the_message_back_out_of_the_transcript() {
+        let (store, _d) = temp_store();
+        let s = store.create(None, None).unwrap();
+        FAIL_NEXT_INDEX_SAVE.with(|flag| flag.set(true));
+        let error = store
+            .append(&s.id, &msg("1", "user", "lost"))
+            .expect_err("the injected index fault fails the append");
+        assert!(error.contains("cannot write index"), "{error}");
+        // Transcript and index still agree: neither holds the message.
+        assert!(store.get_messages(&s.id).unwrap().is_empty());
+        assert_eq!(store.list().unwrap()[0].message_count, 0);
+
+        // The next user message is the first one the session really keeps:
+        // it takes the title, and the count starts from it.
+        let info = store
+            .append(&s.id, &msg("2", "user", "real first turn"))
+            .unwrap();
+        assert_eq!(info.message_count, 1);
+        let messages = store.get_messages(&s.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "2");
+        assert!(info.title.contains("real first turn"), "{}", info.title);
     }
 
     #[cfg(unix)]
