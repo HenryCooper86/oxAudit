@@ -5,9 +5,10 @@
 //! each member a full advisory record. Ingestion streams a member at a time
 //! under explicit budgets, refuses malformed records by name rather than
 //! skipping them (a half-populated database must not be presented as
-//! coverage), and advances the coverage list only after every requested
-//! ecosystem ingested completely — a failed update leaves already-downloaded
-//! rows inert but never widens what queries are allowed to answer.
+//! coverage). Each dump is staged apart from the corpus, and only once every
+//! requested ecosystem ingested completely do the dumps replace the rows that
+//! were there, in one transaction: a failed update changes nothing a query
+//! can see, and coverage never widens on a failed update.
 
 use std::io::Read;
 
@@ -238,45 +239,48 @@ where
                 archive.len()
             ));
         }
-        let mut records = 0usize;
-        for index in 0..archive.len() {
-            let mut member = archive.by_index(index).map_err(|error| {
-                format!("the {ecosystem} dump member {index} is unreadable: {error}")
-            })?;
-            let name = member
-                .name()
-                .map_err(|error| {
-                    format!("the {ecosystem} dump member {index} has an unreadable name: {error}")
-                })?
-                .into_owned();
-            let mut bytes = Vec::new();
-            member
-                .by_ref()
-                .take(MAX_RECORD_BYTES)
-                .read_to_end(&mut bytes)
-                .map_err(|error| {
-                    format!("the {ecosystem} dump member {name:?} is unreadable: {error}")
+        let records = db.stage_dump(ecosystem, |staged| {
+            for index in 0..archive.len() {
+                let mut member = archive.by_index(index).map_err(|error| {
+                    format!("the {ecosystem} dump member {index} is unreadable: {error}")
                 })?;
-            if bytes.len() as u64 >= MAX_RECORD_BYTES {
-                return Err(format!(
-                    "resource limit: dump member {name:?} exceeds {} bytes",
-                    MAX_RECORD_BYTES
-                ));
+                let name = member
+                    .name()
+                    .map_err(|error| {
+                        format!(
+                            "the {ecosystem} dump member {index} has an unreadable name: {error}"
+                        )
+                    })?
+                    .into_owned();
+                let mut bytes = Vec::new();
+                member
+                    .by_ref()
+                    .take(MAX_RECORD_BYTES)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| {
+                        format!("the {ecosystem} dump member {name:?} is unreadable: {error}")
+                    })?;
+                if bytes.len() as u64 >= MAX_RECORD_BYTES {
+                    return Err(format!(
+                        "resource limit: dump member {name:?} exceeds {} bytes",
+                        MAX_RECORD_BYTES
+                    ));
+                }
+                let member = parse_member(&name, &bytes)?;
+                if member.packages.is_empty() {
+                    // A record that affects no named package can never be
+                    // returned by a package query; index nothing for it.
+                    continue;
+                }
+                staged.push(
+                    &member.id,
+                    member.modified.as_deref(),
+                    &member.record,
+                    &member.packages,
+                )?;
             }
-            let member = parse_member(&name, &bytes)?;
-            if member.packages.is_empty() {
-                // A record that affects no named package can never be
-                // returned by a package query; index nothing for it.
-                continue;
-            }
-            db.insert_record(
-                &member.id,
-                member.modified.as_deref(),
-                &member.record,
-                &member.packages,
-            )?;
-            records += 1;
-        }
+            Ok(())
+        })?;
         note(format!(
             "{ecosystem}: {records} advisories from {} MiB of dump",
             zip_len / (1024 * 1024)
@@ -292,7 +296,7 @@ where
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    db.finish_update(ecosystems, now, now)?;
+    db.promote(ecosystems, now, now)?;
     let (total_advisories, total_packages) = db.counts()?;
     Ok(UpdateReport {
         ecosystems: reports,
@@ -518,8 +522,127 @@ mod tests {
             db.ecosystems().unwrap().is_empty(),
             "a failed update must not advance coverage"
         );
-        // The rows are inert extras: present, but unusable for coverage.
-        assert_eq!(db.records_for("npm", "lodash").unwrap().len(), 1);
+        // npm's dump was staged, not ingested: nothing of it is in the corpus.
+        assert!(db.records_for("npm", "lodash").unwrap().is_empty());
+        assert_eq!(db.counts().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_update_leaves_the_corpus_it_was_built_on() {
+        let mut db = AdvisoryDb::open_in_memory().unwrap();
+        let first = dump_zip(&[(
+            "GHSA-a.json".to_string(),
+            advisory_json("GHSA-a", "npm", "lodash"),
+        )]);
+        let mut fetcher = FixtureFetcher {
+            dumps: std::collections::HashMap::from([("npm".to_string(), first)]),
+        };
+        futures_block_on(update(&mut db, &["npm".to_string()], &mut fetcher, |_| {})).unwrap();
+
+        // npm now lists another advisory instead, and PyPI's download fails.
+        let second = dump_zip(&[(
+            "GHSA-b.json".to_string(),
+            advisory_json("GHSA-b", "npm", "lodash"),
+        )]);
+        let mut fetcher = FixtureFetcher {
+            dumps: std::collections::HashMap::from([("npm".to_string(), second)]),
+        };
+        futures_block_on(update(
+            &mut db,
+            &["npm".to_string(), "PyPI".to_string()],
+            &mut fetcher,
+            |_| {},
+        ))
+        .unwrap_err();
+
+        assert_eq!(db.ecosystems().unwrap(), vec!["npm"]);
+        let rows = db.records_for("npm", "lodash").unwrap();
+        assert_eq!(rows.len(), 1, "npm's staged rows must not have gone in");
+        assert_eq!(rows[0].record["id"], "GHSA-a");
+    }
+
+    #[test]
+    fn an_advisory_a_new_dump_no_longer_lists_leaves_the_corpus() {
+        let mut db = AdvisoryDb::open_in_memory().unwrap();
+        let fetcher = |records: Vec<(String, String)>| FixtureFetcher {
+            dumps: std::collections::HashMap::from([("npm".to_string(), dump_zip(&records))]),
+        };
+        let first = vec![
+            (
+                "GHSA-a.json".to_string(),
+                advisory_json("GHSA-a", "npm", "lodash"),
+            ),
+            (
+                "GHSA-b.json".to_string(),
+                advisory_json("GHSA-b", "npm", "lodash"),
+            ),
+        ];
+        futures_block_on(update(
+            &mut db,
+            &["npm".to_string()],
+            &mut fetcher(first),
+            |_| {},
+        ))
+        .unwrap();
+        let second = vec![(
+            "GHSA-a.json".to_string(),
+            advisory_json("GHSA-a", "npm", "chalk"),
+        )];
+        let report = futures_block_on(update(
+            &mut db,
+            &["npm".to_string()],
+            &mut fetcher(second),
+            |_| {},
+        ))
+        .unwrap();
+
+        // GHSA-b left with the dump that dropped it, and GHSA-a no longer
+        // lists lodash: neither answers from the rows they replaced.
+        assert!(
+            db.records_for("npm", "lodash").unwrap().is_empty(),
+            "GHSA-b was withdrawn from the dump"
+        );
+        let chalk = db.records_for("npm", "chalk").unwrap();
+        assert_eq!(chalk.len(), 1);
+        assert_eq!(chalk[0].record["id"], "GHSA-a");
+        assert_eq!(report.total_advisories, 1);
+        assert_eq!(report.total_packages, 1);
+    }
+
+    #[test]
+    fn updating_one_ecosystem_leaves_the_others_clock_behind() {
+        let mut db = AdvisoryDb::open_in_memory().unwrap();
+        let mut fetcher = FixtureFetcher {
+            dumps: std::collections::HashMap::from([
+                (
+                    "npm".to_string(),
+                    dump_zip(&[(
+                        "GHSA-a.json".to_string(),
+                        advisory_json("GHSA-a", "npm", "lodash"),
+                    )]),
+                ),
+                (
+                    "PyPI".to_string(),
+                    dump_zip(&[(
+                        "GHSA-p.json".to_string(),
+                        advisory_json("GHSA-p", "PyPI", "django"),
+                    )]),
+                ),
+            ]),
+        };
+        futures_block_on(update(&mut db, &["npm".to_string()], &mut fetcher, |_| {})).unwrap();
+        let npm_taken_at = db.built_at_ms().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let report =
+            futures_block_on(update(&mut db, &["PyPI".to_string()], &mut fetcher, |_| {})).unwrap();
+
+        assert_eq!(db.ecosystems().unwrap(), vec!["PyPI", "npm"]);
+        assert_eq!(
+            db.built_at_ms(),
+            Some(npm_taken_at),
+            "the corpus is as old as npm's dump, not as new as PyPI's"
+        );
+        assert!(report.built_at_ms > npm_taken_at);
     }
 
     #[test]

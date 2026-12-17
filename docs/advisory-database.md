@@ -27,10 +27,13 @@ oxaudit-cli advisory-db status --db ~/.oxaudit/advisories.sqlite3
 The dump source is OSV's published bucket
 (`osv-vulnerabilities.storage.googleapis.com`); `--source` points at a mirror
 when the bucket is unreachable. The database file sits in a directory created
-owner-only. Re-running `update` re-downloads and replaces rows idempotently;
-the coverage list only advances after **every** requested ecosystem ingested
-completely, so a failed update can leave inert extra rows but never widens
-what queries are allowed to answer.
+owner-only. Re-running `update` re-downloads each dump and replaces every row
+its ecosystem held, so an advisory the new dump no longer lists stops
+answering. Nothing an update downloads answers a query until **every**
+requested ecosystem has ingested completely: a failed update leaves the
+database as it was, and never widens what queries are allowed to answer. Each
+ecosystem keeps its own build time, and `status` and the scans report the
+oldest of them.
 
 Downloads and ingestion are bounded: 2 GiB per ecosystem dump, 16 MiB per
 advisory record, 300,000 records per ecosystem. A malformed record fails the
@@ -46,11 +49,12 @@ oxaudit-cli deps . --advisory-db ~/.oxaudit/advisories.sqlite3 --offline
 ```
 
 The summary reports `advisorySource: "local-db"` with
-`advisoryFetchedAtMs` set to the database's build time — the answer is exactly
-as fresh as the dump it was built from, and the Dependencies page shows the
-same staleness warning as cached receipts. Every answer is persisted as an
-immutable provider snapshot (`local-advisory-db`), so advisory evidence keeps
-the same auditability online and offline.
+`advisoryFetchedAtMs` set to the database's build time — the oldest of its
+ecosystems' — so the answer is never called fresher than the dump it was
+built from, and the Dependencies page shows the same staleness warning as
+cached receipts. Every answer is persisted as an immutable provider snapshot
+(`local-advisory-db`), so advisory evidence keeps the same auditability online
+and offline.
 
 The desktop app does the same without the CLI: the Dependencies page's
 **Local advisory database** switch answers that scan from a database file
@@ -110,7 +114,10 @@ Coverage is per ecosystem: a query for an ecosystem whose dump was not
 downloaded fails the scan as an **incomplete advisory coverage** error naming
 the ecosystems, never a clean result. A record from the npm dump that also
 lists a PyPI package is indexed under both names, but until the PyPI dump has
-been downloaded, PyPI queries still fail as uncovered.
+been downloaded, PyPI queries still fail as uncovered. The dump promoted most
+recently decides a record that two dumps share: promoting an ecosystem's own
+dump replaces every row that ecosystem held, rows other dumps wrote for it
+included.
 
 ## Matching rules and stated limits
 

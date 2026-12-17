@@ -1504,7 +1504,7 @@ async fn unnamed_workspace_v2_v3_persists_actual_package_name_without_registry_q
 
 fn advisory_db_with(records: Vec<(String, String)>) -> crate::advisories::store::AdvisoryDb {
     // (id, package) advisory records affecting the package at <2.0.0
-    let mut db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+    let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
     for (id, package) in records {
         let record = serde_json::json!({
             "id": id,
@@ -1597,7 +1597,7 @@ async fn local_advisory_db_surfaces_undetermined_notes() {
     let root = directory.path();
     project(root);
     let repo = FindingsRepository::open_in_memory().unwrap();
-    let mut db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+    let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
     let record = serde_json::json!({
         "id": "GHSA-undecidable",
         "affected": [{
@@ -1932,7 +1932,7 @@ async fn a_dotnet_project_is_parsed_with_its_central_versions_in_a_scan() {
         r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Newtonsoft.Json" /></ItemGroup></Project>"#,
     )
     .unwrap();
-    let mut db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+    let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
     let record = serde_json::json!({
         "id": "GHSA-nuget-fixture", "summary": "fixture",
         "affected": [{ "package": { "ecosystem": "NuGet", "name": "Newtonsoft.Json" },

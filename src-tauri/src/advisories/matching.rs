@@ -781,7 +781,7 @@ mod tests {
     }
 
     fn distro_db() -> crate::advisories::store::AdvisoryDb {
-        let mut db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+        let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
         let record = serde_json::json!({
             "id": "DEBIAN-CVE-2024-0001",
             "affected": [{

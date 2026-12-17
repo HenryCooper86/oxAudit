@@ -4680,7 +4680,7 @@ mod tests {
 
     #[test]
     fn maven_artifacts_are_answered_from_the_local_database() {
-        let mut db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+        let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
         let record = serde_json::json!({
             "id": "CVE-2099-3333",
             "severity": [{ "type": "CVSS_V3",
