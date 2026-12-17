@@ -12,7 +12,7 @@
  * with `@v4` because that is what the documentation shows, in a file where
  * every other line is a SHA.
  */
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const WORKFLOWS = ".github/workflows";
@@ -22,10 +22,14 @@ const problems = [];
 let checked = 0;
 
 // The composite action runs in other people's workflows with their tokens, so
-// the actions it calls are held to the same rule.
+// the actions it calls are held to the same rule. GitHub accepts either
+// spelling of both file names, so a check that reads one leaves the other
+// unchecked.
 const files = [
-  ...readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml")).map((file) => join(WORKFLOWS, file)),
-  "action/action.yml",
+  ...readdirSync(WORKFLOWS)
+    .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+    .map((file) => join(WORKFLOWS, file)),
+  ...["action/action.yml", "action/action.yaml"].filter((manifest) => existsSync(manifest)),
 ];
 
 for (const path of files) {
