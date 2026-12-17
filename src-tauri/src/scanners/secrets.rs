@@ -740,13 +740,22 @@ pub(super) fn scan_content(content: &str) -> Vec<SecretHit> {
     scan_content_bounded(content, usize::MAX).0
 }
 
-pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHit>, bool) {
-    let mut hits: Vec<SecretHit> = Vec::new();
-    // The credential span (start, end) of each hit, so rules that matched the
-    // same value are merged and the limit counts credentials, not rules.
-    let mut by_span: HashMap<(usize, usize), usize> = HashMap::new();
-    for (i, rule) in SECRET_RULES.iter().enumerate() {
-        for caps in rule.regex.captures_iter(content) {
+/// One rule match that has passed that rule's own checks, before matches on
+/// the same credential are merged.
+struct RawMatch<'a> {
+    rule_index: usize,
+    offset: usize,
+    secret_offset: usize,
+    match_text: &'a str,
+    secret_value: &'a str,
+    entropy: f32,
+}
+
+/// Every match of every rule, in rule order: what the detectors see before one
+/// credential is narrowed to one finding.
+fn raw_matches(content: &str) -> impl Iterator<Item = RawMatch<'_>> {
+    SECRET_RULES.iter().enumerate().flat_map(move |(i, rule)| {
+        rule.regex.captures_iter(content).filter_map(move |caps| {
             let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let secret = caps
                 .get(rule.secret_group)
@@ -760,16 +769,19 @@ pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHi
                 is_placeholder(secret)
             };
             if placeholder || (rule.id == "bearer-token" && is_type_name(secret)) {
-                continue;
+                return None;
             }
-            if rule.min_entropy > 0.0 {
+            let e = if rule.min_entropy > 0.0 {
                 let e = shannon_entropy(secret);
                 if e < rule.min_entropy {
-                    continue;
+                    return None;
                 }
-            }
-            // Keyword prefilter: the keyword must appear in the line containing
-            // the match (cheap safeguard for broad rules).
+                e
+            } else {
+                0.0
+            };
+            // Keyword prefilter: the keyword must appear in the line
+            // containing the match (cheap safeguard for broad rules).
             if !rule.keywords.is_empty() {
                 let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
                 let line_start = content[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -779,45 +791,66 @@ pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHi
                     .unwrap_or(content.len());
                 let line_lower = content[line_start..line_end].to_ascii_lowercase();
                 if !rule.keywords.iter().any(|k| line_lower.contains(k)) {
-                    continue;
+                    return None;
                 }
             }
-            let e = if rule.min_entropy > 0.0 {
-                shannon_entropy(secret)
-            } else {
-                0.0
-            };
             let off = caps.get(0).map(|m| m.start()).unwrap_or(0);
             let secret_offset = caps
                 .get(rule.secret_group)
                 .or_else(|| caps.get(0))
                 .map_or(off, |secret| secret.start());
-            let span = (secret_offset, secret_offset + secret.len());
-            if let Some(&index) = by_span.get(&span) {
-                let kept = &mut hits[index];
-                kept.entropy = kept.entropy.max(e);
-                kept.severity = higher_severity(kept.severity, rule.severity);
-                if specificity(rule.id) < specificity(SECRET_RULES[kept.rule_index].id) {
-                    kept.rule_index = i;
-                    kept.offset = off;
-                    kept.match_text = whole.to_string();
-                }
-                continue;
-            }
-            if hits.len() >= limit {
-                return (hits, true);
-            }
-            by_span.insert(span, hits.len());
-            hits.push(SecretHit {
+            Some(RawMatch {
                 rule_index: i,
                 offset: off,
                 secret_offset,
-                match_text: whole.to_string(),
-                secret_value: secret.to_string(),
+                match_text: whole,
+                secret_value: secret,
                 entropy: e,
-                severity: rule.severity,
-            });
+            })
+        })
+    })
+}
+
+pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHit>, bool) {
+    let mut hits: Vec<SecretHit> = Vec::new();
+    // The credential span (start, end) of each hit, so rules that matched the
+    // same value are merged and the limit counts credentials, not rules.
+    let mut by_span: HashMap<(usize, usize), usize> = HashMap::new();
+    for raw in raw_matches(content) {
+        let RawMatch {
+            rule_index: i,
+            offset: off,
+            secret_offset,
+            match_text: whole,
+            secret_value: secret,
+            entropy: e,
+        } = raw;
+        let rule = &SECRET_RULES[i];
+        let span = (secret_offset, secret_offset + secret.len());
+        if let Some(&index) = by_span.get(&span) {
+            let kept = &mut hits[index];
+            kept.entropy = kept.entropy.max(e);
+            kept.severity = higher_severity(kept.severity, rule.severity);
+            if specificity(rule.id) < specificity(SECRET_RULES[kept.rule_index].id) {
+                kept.rule_index = i;
+                kept.offset = off;
+                kept.match_text = whole.to_string();
+            }
+            continue;
         }
+        if hits.len() >= limit {
+            return (hits, true);
+        }
+        by_span.insert(span, hits.len());
+        hits.push(SecretHit {
+            rule_index: i,
+            offset: off,
+            secret_offset,
+            match_text: whole.to_string(),
+            secret_value: secret.to_string(),
+            entropy: e,
+            severity: rule.severity,
+        });
     }
     (hits, false)
 }
@@ -1183,6 +1216,112 @@ mod tests {
         assert_eq!(SECRET_RULES[hits[0].rule_index].id, "jwt-token");
         assert_eq!(hits[0].severity, "high");
         assert_eq!(hits[0].secret_value, jwt);
+    }
+
+    /// The corpus expects one finding per credential, so it cannot show that
+    /// the generic detectors still fire on a value a provider-specific rule
+    /// names. These nine fixtures were authored for exactly that overlap.
+    #[test]
+    fn generic_detectors_still_match_what_a_provider_rule_names() {
+        let cases: [(&str, &str, &str, &str); 9] = [
+            (
+                "datadog-api-key",
+                "generic-api-key",
+                "datadog-api-key__positive__agent.yaml",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/datadog-api-key__positive__agent.yaml"
+                ),
+            ),
+            (
+                "figma-token",
+                "generic-api-key",
+                "figma-token__positive__export.js",
+                include_str!("../../../benchmarks/corpus/secrets/figma-token__positive__export.js"),
+            ),
+            (
+                "grafana-service-account-token",
+                "generic-api-key",
+                "grafana-service-account-token__positive__dashboard.yaml",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/grafana-service-account-token__positive__dashboard.yaml"
+                ),
+            ),
+            (
+                "linear-api-key",
+                "generic-api-key",
+                "linear-api-key__positive__sync.py",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/linear-api-key__positive__sync.py"
+                ),
+            ),
+            (
+                "newrelic-api-key",
+                "generic-api-key",
+                "newrelic-api-key__positive__collector.yaml",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/newrelic-api-key__positive__collector.yaml"
+                ),
+            ),
+            (
+                "plaid-api-key",
+                "generic-password",
+                "plaid-api-key__positive__bank_sync.py",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/plaid-api-key__positive__bank_sync.py"
+                ),
+            ),
+            (
+                "postman-api-key",
+                "generic-api-key",
+                "postman-api-key__positive__collection.js",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/postman-api-key__positive__collection.js"
+                ),
+            ),
+            (
+                "sentry-token",
+                "generic-api-key",
+                "sentry-token__positive__client.js",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/sentry-token__positive__client.js"
+                ),
+            ),
+            (
+                "square-access-token",
+                "generic-api-key",
+                "square-access-token__positive__checkout.js",
+                include_str!(
+                    "../../../benchmarks/corpus/secrets/square-access-token__positive__checkout.js"
+                ),
+            ),
+        ];
+        for (provider, generic, fixture, content) in cases {
+            // Every rule each credential matched, before one of them wins.
+            let mut rules_per_credential: HashMap<(usize, usize), Vec<&str>> = HashMap::new();
+            for raw in raw_matches(content) {
+                rules_per_credential
+                    .entry((
+                        raw.secret_offset,
+                        raw.secret_offset + raw.secret_value.len(),
+                    ))
+                    .or_default()
+                    .push(SECRET_RULES[raw.rule_index].id);
+            }
+            assert!(
+                rules_per_credential
+                    .values()
+                    .any(|ids| ids.contains(&provider) && ids.contains(&generic)),
+                "{fixture}: no credential is matched by both {provider} and {generic}; saw {rules_per_credential:?}"
+            );
+            // That credential is reported once, by the rule that names it.
+            let ids = rule_ids(content);
+            assert_eq!(
+                ids.iter().filter(|id| **id == provider).count(),
+                1,
+                "{fixture}: {ids:?}"
+            );
+            assert!(!ids.contains(&generic), "{fixture}: {ids:?}");
+        }
     }
 
     #[test]
