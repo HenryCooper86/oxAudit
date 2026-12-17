@@ -218,8 +218,11 @@ async fn a_reset_connection_is_not_evaluated_as_an_empty_answer() {
         .expect("a not-evaluated row");
     assert_eq!(row.target, target);
     assert_eq!(row.protocol, Some(Protocol::Tcp));
+    // The OS words the reset its own way ("Connection reset by peer",
+    // "forcibly closed by the remote host"); what is the engine's is that the
+    // read failed and the check was not evaluated for it.
     assert!(
-        row.reason.contains("exchange failed: read failed") && row.reason.contains("reset"),
+        row.reason.contains("exchange failed: read failed"),
         "{}",
         row.reason
     );
