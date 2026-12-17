@@ -20,6 +20,12 @@ pub struct SessionInfo {
     pub updated_at: String,
     pub message_count: usize,
     pub project_path: Option<String>,
+    /// Where the indexed messages end, in bytes. An append cuts the transcript
+    /// back to it first, so a line a failed append could not take back, or a
+    /// crash left half-written, cannot take the next message with it. `None`
+    /// in an index written before the length was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_len: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -74,6 +80,31 @@ static SESSION_IO_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     /// One-shot fault for the index save, as a full disk would cause.
     static FAIL_NEXT_INDEX_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// One-shot fault for the transcript sync, as a failing disk would cause.
+    static FAIL_NEXT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// One-shot fault for cutting the transcript back, as a failing disk would.
+    static FAIL_NEXT_TAKE_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Hand an appended line to the disk. The index may only claim a message
+/// once it survives a crash, which a line in the page cache does not.
+fn sync_appended(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_SYNC.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::other("injected fault"));
+    }
+    file.sync_data()
+}
+
+/// Take back a line the index does not hold, and make that durable before
+/// anything is written after it: a crash in between must not bring it back.
+fn take_back(file: &fs::File, written_from: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_TAKE_BACK.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::other("injected fault"));
+    }
+    file.set_len(written_from)?;
+    file.sync_data()
 }
 
 fn lock_session_io() -> Result<MutexGuard<'static, ()>, String> {
@@ -134,19 +165,25 @@ impl SessionStore {
             .ok_or_else(|| "session not found".to_string())
     }
 
+    /// A transcript read whole. A missing transcript for an indexed session is
+    /// corruption, not an empty conversation: fail loudly so the UI cannot
+    /// present it as a fresh chat while the index still reports
+    /// message_count > 0.
+    fn read_transcript(&self, id: &uuid::Uuid) -> Result<String, String> {
+        crate::private_storage::read_to_string(&self.transcript_path(id))
+            .map_err(|error| format!("cannot read transcript: {error}"))
+    }
+
+    /// The well-formed lines of a transcript; a corrupt line is skipped.
+    fn parse_messages(content: &str) -> Vec<StoredMessage> {
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str::<StoredMessage>(line).ok())
+            .collect()
+    }
+
     fn read_messages(&self, id: &uuid::Uuid) -> Result<Vec<StoredMessage>, String> {
-        // A missing transcript for an indexed session is corruption, not an
-        // empty conversation: fail loudly so the UI cannot present it as a
-        // fresh chat while the index still reports message_count > 0.
-        let content = crate::private_storage::read_to_string(&self.transcript_path(id))
-            .map_err(|error| format!("cannot read transcript: {error}"))?;
-        let mut out = Vec::new();
-        for line in content.lines() {
-            if let Ok(message) = serde_json::from_str::<StoredMessage>(line) {
-                out.push(message);
-            }
-        }
-        Ok(out)
+        Ok(Self::parse_messages(&self.read_transcript(id)?))
     }
 
     fn load_index(&self) -> Result<Vec<SessionInfo>, String> {
@@ -197,6 +234,7 @@ impl SessionStore {
             updated_at: Self::now(),
             message_count: 0,
             project_path,
+            transcript_len: Some(0),
         };
         let mut index = self.load_index()?;
         // Create the transcript before publishing the index entry so a failure
@@ -234,22 +272,57 @@ impl SessionStore {
             crate::private_storage::open_existing_private_append(&self.transcript_path(&id))
                 .map_err(|error| format!("cannot open transcript: {error}"))?;
         let line = oxaudit_parsers::stable_json::to_string(msg).map_err(|e| e.to_string())?;
-        let written_from = f
+        let mut written_from = f
             .seek(SeekFrom::End(0))
             .map_err(|e| format!("cannot measure the transcript: {e}"))?;
+        // The indexed messages end where the index says. Anything after that
+        // is a line an append could not take back, or one a crash left
+        // half-written. Left in place, the next message would join it on the
+        // same line and be skipped with it as corrupt, so it comes off before
+        // anything is written after it. An index written before the length
+        // was kept says `None`, and there is nothing to check. A transcript
+        // shorter than the index counts for has lost messages; extending it
+        // would not bring them back.
+        if let Some(indexed_len) = index[pos].transcript_len {
+            if indexed_len < written_from {
+                take_back(&f, indexed_len).map_err(|error| {
+                    format!(
+                        "cannot append: the transcript could not be cut back from {written_from} \
+                         to the {indexed_len} byte(s) the index counts for: {error}"
+                    )
+                })?;
+                // The handle is not in append mode: it writes where it is
+                // positioned, so it goes back to the new end of the file.
+                f.seek(SeekFrom::Start(indexed_len))
+                    .map_err(|e| format!("cannot measure the transcript: {e}"))?;
+                written_from = indexed_len;
+            }
+        }
         // The handle is a plain read-write `File` at the end of the transcript:
         // `writeln!` surfaces any write error directly (File::flush is a no-op),
-        // so the index below is only advanced once the line is handed to the
-        // kernel. A failed write may have left part of the line behind; that
-        // comes off too, on every platform, because the handle can truncate.
-        if let Err(e) = writeln!(f, "{line}") {
-            let _ = f.set_len(written_from);
-            return Err(format!("cannot append: {e}"));
+        // and the line is synced before the index below is advanced, so the
+        // index never claims a message a crash could take from the file. A
+        // failed write or sync may have left part of the line behind; that
+        // comes off too, on every platform, because the handle can truncate,
+        // and the truncation is synced like the line was. A rollback that
+        // fails is said, and does no lasting harm: the index still ends where
+        // it did, so the next append takes the line off first.
+        if let Err(e) = writeln!(f, "{line}").and_then(|()| sync_appended(&f)) {
+            return Err(match take_back(&f, written_from) {
+                Ok(()) => format!("cannot append: {e}"),
+                Err(rollback) => {
+                    format!("cannot append: {e}; the line could not be taken back: {rollback}")
+                }
+            });
         }
+        let written_to = f
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("cannot measure the transcript: {e}"))?;
 
         let mut info = index[pos].clone();
         info.updated_at = Self::now();
         info.message_count += 1;
+        info.transcript_len = Some(written_to);
         if info.auto_title && msg.role == "user" && info.message_count == 1 {
             info.title = make_title(&msg.content);
         }
@@ -258,8 +331,10 @@ impl SessionStore {
             // A message is recorded only once its index entry is. Left in the
             // transcript, the count would trail it for good and the next user
             // message would take the title meant for this one.
-            let _ = f.set_len(written_from);
-            return Err(error);
+            return Err(match take_back(&f, written_from) {
+                Ok(()) => error,
+                Err(rollback) => format!("{error}; the line could not be taken back: {rollback}"),
+            });
         }
         Ok(info)
     }
@@ -303,10 +378,12 @@ impl SessionStore {
         let id = Self::parse_session_id(id)?;
         let mut index = self.load_index()?;
         let pos = Self::indexed_position(&index, &id)?;
-        let messages = self.read_messages(&id)?;
+        let path = self.transcript_path(&id);
+        // The transcript as it stands, to put back if the index cannot be saved.
+        let original = self.read_transcript(&id)?;
+        let messages = Self::parse_messages(&original);
         let kept: Vec<&StoredMessage> = messages.iter().take(keep).collect();
         let kept_len = kept.len();
-        let path = self.transcript_path(&id);
         let mut content = String::new();
         for m in &kept {
             content
@@ -318,7 +395,20 @@ impl SessionStore {
         let info = &mut index[pos];
         info.message_count = kept_len;
         info.updated_at = Self::now();
-        self.save_index(&index)
+        info.transcript_len = Some(content.len() as u64);
+        if let Err(error) = self.save_index(&index) {
+            // As for an append: the transcript and its index move together.
+            // Left cut, the file would hold fewer messages than the index
+            // counts for good; if it cannot be put back either, the index
+            // error alone would hide that they now disagree.
+            return match crate::private_storage::atomic_write(&path, original.as_bytes()) {
+                Ok(()) => Err(error),
+                Err(restore_error) => Err(format!(
+                    "{error}; the transcript could not be restored: {restore_error}"
+                )),
+            };
+        }
+        Ok(())
     }
 }
 
@@ -344,6 +434,96 @@ mod tests {
             dir: dir.path().to_path_buf(),
         };
         (store, dir)
+    }
+
+    fn transcript_text(store: &SessionStore, id: &str) -> String {
+        let path = store.transcript_path(&uuid::Uuid::parse_str(id).expect("session id"));
+        fs::read_to_string(path).expect("transcript readable")
+    }
+
+    #[test]
+    fn a_line_a_failed_rollback_left_behind_does_not_take_the_next_message() {
+        let (store, _dir) = temp_store();
+        let s = store.create(None, None).expect("session");
+        // The append's sync fails, and so does the rollback: the line stays.
+        FAIL_NEXT_SYNC.with(|flag| flag.set(true));
+        FAIL_NEXT_TAKE_BACK.with(|flag| flag.set(true));
+        let error = store
+            .append(&s.id, &msg("1", "user", "lost"))
+            .expect_err("the injected sync fault fails the append");
+        assert!(error.contains("could not be taken back"), "{error}");
+        assert!(transcript_text(&store, &s.id).contains("\"lost\""));
+
+        // The index still ends where it did. The next append takes the line
+        // off first, so the message it adds is not joined to it on one
+        // corrupt line and skipped with it.
+        let info = store
+            .append(&s.id, &msg("2", "user", "kept"))
+            .expect("append");
+        assert_eq!(info.message_count, 1);
+        assert_eq!(info.title, "kept");
+        let messages = store.get_messages(&s.id).expect("messages");
+        assert_eq!(
+            messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["2"]
+        );
+        assert!(!transcript_text(&store, &s.id).contains("\"lost\""));
+    }
+
+    #[test]
+    fn a_half_written_line_left_by_a_crash_is_taken_off_before_the_next_append() {
+        let (store, _dir) = temp_store();
+        let s = store.create(None, None).expect("session");
+        store
+            .append(&s.id, &msg("1", "user", "first"))
+            .expect("append");
+        // As a crash mid-write leaves it: not JSON, and no newline at the end.
+        let path = store.transcript_path(&uuid::Uuid::parse_str(&s.id).expect("session id"));
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("transcript writable");
+        f.write_all(b"{\"id\":\"2\",\"role\":\"assistant\",\"conte")
+            .expect("fragment written");
+
+        let info = store
+            .append(&s.id, &msg("2", "assistant", "answer"))
+            .expect("append");
+        assert_eq!(info.message_count, 2);
+        let messages = store.get_messages(&s.id).expect("messages");
+        assert_eq!(
+            messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert_eq!(transcript_text(&store, &s.id).lines().count(), 2);
+    }
+
+    #[test]
+    fn an_index_written_before_the_transcript_length_was_kept_still_appends() {
+        let (store, _dir) = temp_store();
+        let s = store.create(None, None).expect("session");
+        let mut index: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(store.index_path()).expect("index"))
+                .expect("index JSON");
+        index[0]
+            .as_object_mut()
+            .expect("session object")
+            .remove("transcriptLen");
+        fs::write(
+            store.index_path(),
+            serde_json::to_vec(&index).expect("index JSON"),
+        )
+        .expect("index rewritten");
+        assert_eq!(store.list().expect("list")[0].transcript_len, None);
+
+        store
+            .append(&s.id, &msg("1", "user", "hello"))
+            .expect("append");
+        let len =
+            fs::metadata(store.transcript_path(&uuid::Uuid::parse_str(&s.id).expect("session id")))
+                .expect("transcript")
+                .len();
+        assert_eq!(store.list().expect("list")[0].transcript_len, Some(len));
     }
 
     fn msg(id: &str, role: &str, content: &str) -> StoredMessage {
@@ -618,6 +798,50 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, "2");
         assert!(info.title.contains("real first turn"), "{}", info.title);
+    }
+
+    #[test]
+    fn a_failed_sync_takes_the_message_back_out_of_the_transcript() {
+        let (store, _d) = temp_store();
+        let s = store.create(None, None).unwrap();
+        FAIL_NEXT_SYNC.with(|flag| flag.set(true));
+        let error = store
+            .append(&s.id, &msg("1", "user", "lost"))
+            .expect_err("the injected sync fault fails the append");
+        assert!(error.contains("cannot append"), "{error}");
+        assert!(store.get_messages(&s.id).unwrap().is_empty());
+        assert_eq!(store.list().unwrap()[0].message_count, 0);
+
+        let info = store.append(&s.id, &msg("2", "user", "kept")).unwrap();
+        assert_eq!(info.message_count, 1);
+        assert_eq!(store.get_messages(&s.id).unwrap()[0].id, "2");
+    }
+
+    #[test]
+    fn a_failed_index_save_after_truncate_puts_the_transcript_back() {
+        let (store, _d) = temp_store();
+        let s = store.create(None, None).unwrap();
+        for (id, role) in [("1", "user"), ("2", "assistant"), ("3", "user")] {
+            store.append(&s.id, &msg(id, role, id)).unwrap();
+        }
+        let path = store.transcript_path(&uuid::Uuid::parse_str(&s.id).unwrap());
+        let before = fs::read_to_string(&path).unwrap();
+        FAIL_NEXT_INDEX_SAVE.with(|flag| flag.set(true));
+        let error = store
+            .truncate(&s.id, 1)
+            .expect_err("the injected index fault fails the truncate");
+        assert!(error.contains("cannot write index"), "{error}");
+        // Transcript and index still agree: both hold all three messages.
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(store.list().unwrap()[0].message_count, 3);
+        assert_eq!(store.get_messages(&s.id).unwrap().len(), 3);
+
+        // Once the index can be saved again, the rewind goes through.
+        store.truncate(&s.id, 1).unwrap();
+        assert_eq!(store.list().unwrap()[0].message_count, 1);
+        let messages = store.get_messages(&s.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "1");
     }
 
     #[cfg(unix)]

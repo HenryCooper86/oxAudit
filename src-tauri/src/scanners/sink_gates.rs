@@ -168,14 +168,10 @@ impl<'tree> Judge<'_, 'tree> {
 
     /// Request text that a browser would read as a page.
     fn page_text(&self, value: Node<'tree>) -> Option<Taint> {
-        // Express serializes an object as JSON: `res.send(req.body)`.
-        let whole = self.text(value);
-        if [
-            ".body", ".query", ".params", ".headers", ".cookies", ".json", ".args", ".form",
-        ]
-        .iter()
-        .any(|object| whole.ends_with(object))
-        {
+        // Express serializes an object as JSON: `res.send(req.body)`, however
+        // the access is written. A bare name is not an object: `body` holds
+        // whatever it was bound to.
+        if dataflow::is_whole_request_object(value, self.content) {
             return None;
         }
         self.request_text(value)
@@ -521,5 +517,88 @@ impl<'tree> Judge<'_, 'tree> {
         stored
             .is_match(&self.content[call.end_byte()..self.function.end_byte()])
             .then_some(Taint::Unknown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the page gate proved about the value `res.send` was given.
+    fn page_gate(source: &str) -> Option<Taint> {
+        page_gate_in(source, "javascript")
+    }
+
+    fn page_gate_in(source: &str, language: &str) -> Option<Taint> {
+        let offset = source.find("res.send(").expect("sink present in fixture");
+        crate::scanners::syntax::parse(source, language)
+            .gate_at(source, offset, Gate::RequestTextInPage, None)
+            .expect("the page gate was asked")
+    }
+
+    #[test]
+    fn a_cast_does_not_hide_a_request_value() {
+        // `(req.query as any).name` is request text rendered as a page. The
+        // chain stopped at the cast the classifier reads through, so it was
+        // not recognised as request input and the page was not reported.
+        let source = "app.get('/', (req: Request, res: Response) => { res.send((req.query as any).name); });\n";
+        assert!(matches!(
+            page_gate_in(source, "typescript"),
+            Some(Taint::Tainted {
+                origin: dataflow::Origin::External
+            })
+        ));
+
+        // The whole object under a cast is still the whole object.
+        let source =
+            "app.get('/', (req: Request, res: Response) => { res.send(req.body as any); });\n";
+        assert_eq!(page_gate_in(source, "typescript"), None);
+    }
+
+    #[test]
+    fn a_whole_request_object_is_not_a_page_however_it_is_written() {
+        // Express serializes an object as JSON. Only the dotted, unbracketed
+        // spelling of `req.body` was recognised as one, so the same access in
+        // brackets or parentheses was reported as reflected request text.
+        for value in [
+            "req.body",
+            "req[\"body\"]",
+            "req['body']",
+            "(req.body)",
+            "await req.body",
+            "req?.body",
+            "req.query",
+            "req['params']",
+            "ctx.request.body",
+            "ctx['request']['query']",
+        ] {
+            let source = format!("app.get('/', async (req, res) => {{ res.send({value}); }});\n");
+            assert_eq!(page_gate(&source), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_request_value_is_a_page_however_it_is_written() {
+        // A member named like a request's own object is still one value of
+        // it: `req.query.body` is whatever the query holds under `body`.
+        for value in [
+            "req.query.name",
+            "req['query']['name']",
+            "(req.query.name)",
+            "req.query.body",
+            "req['query']['body']",
+            "req.body[key]",
+        ] {
+            let source = format!("app.get('/', (req, res) => {{ res.send({value}); }});\n");
+            assert!(
+                matches!(
+                    page_gate(&source),
+                    Some(Taint::Tainted {
+                        origin: dataflow::Origin::External
+                    })
+                ),
+                "{value}"
+            );
+        }
     }
 }

@@ -110,3 +110,34 @@ test('the Docker-runtime hint opens Settings on the Binary scanner section', asy
   expect(useAppStore.getState().page).toBe('settings');
   expect(useAppStore.getState().settingsSection).toBe('binary-scanner');
 });
+
+test('a failed saved-history load is named with a retry that re-requests it, and a fresh scan still records results', async () => {
+  const historyUnavailable = { code: 'persistenceUnavailable', message: 'Run history is unavailable', detail: null, retryable: true };
+  vi.mocked(api.listCanonicalRuns).mockRejectedValueOnce(historyUnavailable).mockResolvedValue([]);
+  const scan = vi.spyOn(api, 'scanBinaries').mockResolvedValue(result);
+  render(<BinaryScanPage />);
+  expect(await screen.findByText('Saved binary results could not be loaded.')).toBeInTheDocument();
+  expect(screen.getByText('Run history is unavailable A fresh binary scan can still record new results.')).toBeInTheDocument();
+  expect(screen.queryByText(/object Object/)).not.toBeInTheDocument();
+  expect(screen.queryByText('Binary scan failed')).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Retry loading saved results' }));
+  await waitFor(() => expect(api.listCanonicalRuns).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(screen.queryByText('Saved binary results could not be loaded.')).not.toBeInTheDocument());
+  expect(api.loadCanonicalProjectionMetadata).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Run scan' }));
+  expect(await screen.findByText('0 components · 0 CVEs')).toBeInTheDocument();
+  expect(screen.queryByText('Saved binary results could not be loaded.')).not.toBeInTheDocument();
+  expect(scan).toHaveBeenCalledTimes(1);
+});
+
+test('a successful saved-result restore shows no history error', async () => {
+  vi.mocked(api.listCanonicalRuns).mockResolvedValue([{ id: 'saved-binary', kind: 'binary', targetLabel: '/project', state: 'completed', attempt: 1, createdAtMs: 1, updatedAtMs: 2, engineIds: [], rulePackIds: [], providerSnapshotIds: [], warnings: [] }]);
+  vi.spyOn(api, 'loadCanonicalProjection').mockResolvedValue(result);
+  render(<BinaryScanPage />);
+  expect(await screen.findByText('0 components · 0 CVEs')).toBeInTheDocument();
+  expect(api.loadCanonicalProjectionMetadata).toHaveBeenCalledWith('saved-binary');
+  expect(screen.queryByText('Saved binary results could not be loaded.')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Retry loading saved results' })).not.toBeInTheDocument();
+});

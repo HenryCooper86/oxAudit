@@ -84,6 +84,10 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
     let mut manifest_digests: Vec<String> = Vec::new();
     for entry in entries {
         let Some(digest) = entry_digest(entry)? else {
+            notes.push(format!(
+                "manifest entry skipped: {}",
+                unusable_digest(entry)
+            ));
             continue;
         };
         let media_type = entry
@@ -110,8 +114,12 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
                 ));
             }
             for nested_entry in nested_entries {
-                if let Some(nested_digest) = entry_digest(nested_entry)? {
-                    manifest_digests.push(nested_digest);
+                match entry_digest(nested_entry)? {
+                    Some(nested_digest) => manifest_digests.push(nested_digest),
+                    None => notes.push(format!(
+                        "manifest entry of the image index {digest} skipped: {}",
+                        unusable_digest(nested_entry)
+                    )),
                 }
             }
         } else {
@@ -226,6 +234,19 @@ pub fn read_layout(root: &Path) -> Result<OciLayout, String> {
         images,
         notes,
     })
+}
+
+/// Why a manifest entry names no blob. An index may list descriptors this
+/// reader cannot resolve, but dropping one silently would present the images
+/// that do resolve as everything the layout holds.
+fn unusable_digest(entry: &serde_json::Value) -> String {
+    match entry.get("digest").and_then(|value| value.as_str()) {
+        Some(digest) => format!(
+            "its digest {:?} is not a supported sha256 digest",
+            digest.chars().take(80).collect::<String>()
+        ),
+        None => "it names no digest".into(),
+    }
 }
 
 /// `sha256:<64 hex>` → the `sha256/<64 hex>` relative blob path, or None for
@@ -375,6 +396,49 @@ mod tests {
         assert!(layout.notes.is_empty());
     }
 
+    #[test]
+    fn a_manifest_entry_without_a_usable_digest_is_reported_not_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("mixed");
+        std::fs::create_dir_all(&root).unwrap();
+        write_layout(&root);
+        let index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("index.json")).unwrap())
+                .unwrap();
+        let valid = index["manifests"][0]["digest"].as_str().unwrap();
+        let nested = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"sha256:abc"}},{{"digest":"{valid}"}}]}}"#
+        );
+        let nested_digest = sha256_hex(nested.as_bytes());
+        std::fs::write(root.join(format!("blobs/sha256/{nested_digest}")), &nested).unwrap();
+        std::fs::write(
+            root.join("index.json"),
+            format!(
+                r#"{{"schemaVersion":2,"manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json"}},{{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:{nested_digest}"}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let layout = read_layout(&root).expect("the resolvable image still reads");
+        assert_eq!(layout.images.len(), 1);
+        assert_eq!(layout.notes.len(), 2, "{:?}", layout.notes);
+        assert!(
+            layout
+                .notes
+                .iter()
+                .any(|note| note.starts_with("manifest entry skipped: it names no digest")),
+            "{:?}",
+            layout.notes
+        );
+        assert!(
+            layout
+                .notes
+                .iter()
+                .any(|note| note.contains("image index") && note.contains("sha256:abc")),
+            "{:?}",
+            layout.notes
+        );
+    }
     #[test]
     fn a_blob_that_does_not_hash_to_its_name_is_skipped_with_its_reason() {
         let directory = tempfile::tempdir().unwrap();

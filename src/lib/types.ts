@@ -83,6 +83,7 @@ export interface ImageScanOutcome {
   layers: Array<{ name: string; digest: string; sizeBytes: number; mediaType: string | null }>;
   offline: boolean;
   advisoryDbPath?: string | null;
+  /** `null` for registry targets, which have no local evidence to snapshot. */
   localEvidence?: {
     kind: "file" | "oci-layout" | "directory" | "unavailable";
     complete: boolean;
@@ -94,7 +95,7 @@ export interface ImageScanOutcome {
     };
     oci?: { indexSha256: string | null; indexes?: unknown[]; manifests?: unknown[] };
     notes: string[];
-  };
+  } | null;
   /** Canonical terminal state when loading saved evidence. */
   state?: CanonicalRunState;
 }
@@ -1409,6 +1410,8 @@ export interface SessionInfo {
   updatedAt: string;
   messageCount: number;
   projectPath: string | null;
+  /** Byte length of the transcript the index counts for; absent in an older index. */
+  transcriptLen?: number;
 }
 
 export interface StoredMessage {

@@ -763,6 +763,7 @@ async fn run_http(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
                 for warning in &outcome.warnings {
                     state.template_warning(lt, warning);
                 }
+                let mut accepted = false;
                 if outcome.matched {
                     if let Some(m) = run.matches().last().cloned() {
                         let suppressed_soft_404 = if let Some(ref body_bytes) = resp_body_snapshot {
@@ -781,12 +782,16 @@ async fn run_http(state: &State<'_>, net: &Net, ti: usize, lt: &LiveTemplate) {
                                 "{} ({}): suppressed likely soft-404 match at {} (response matches catch-all nonexistent path baseline)",
                                 lt.template.id, lt.file, m.matched_at
                             ));
+                            run.withhold_last_match();
                         } else {
                             state.add_match(lt, target, Protocol::Http, m, request, response);
+                            accepted = true;
                         }
                     }
                 }
-                if outcome.stop {
+                // A match withheld as a soft 404 is no match: stop-at-first-
+                // match must not end the requests that could still find one.
+                if outcome.stop && accepted {
                     stopped = true;
                     break;
                 }

@@ -133,6 +133,14 @@ pub(crate) struct FileMatches {
     pub matches: Vec<RuleMatch>,
 }
 
+/// An archive whose nested content was only partly examined. `rel` is the
+/// archive's path relative to the target; `reason` says what was not scanned.
+#[derive(Debug)]
+pub(crate) struct ArchiveGap {
+    pub rel: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ScanOutput {
     pub files_scanned: u64,
@@ -144,6 +152,10 @@ pub(crate) struct ScanOutput {
     pub cancelled: bool,
     /// The most file bytes held in memory at once by the workers.
     pub peak_read_bytes: u64,
+    /// Archives whose members were not all examined, in walk order. Their raw
+    /// bytes were scanned and their matches are in `matched`; what stayed
+    /// inside was only partly examined, so "no match" says nothing about it.
+    pub archive_gaps: Vec<ArchiveGap>,
 }
 
 pub(crate) struct ScanLimits {
@@ -168,11 +180,63 @@ enum Outcome {
     Scanned {
         bytes: u64,
         matched: Vec<FileMatches>,
+        /// Set when the file is an archive whose nested content was only
+        /// partly examined: what was not scanned.
+        archive_gap: Option<String>,
     },
     Skipped(String),
     TimedOut,
     EngineError(String),
     Cancelled,
+}
+
+/// Member scans that produced no verdict, so the member is not evaluated.
+#[derive(Default)]
+struct FailedMembers {
+    timed_out: u64,
+    engine_errors: u64,
+    first_error: Option<String>,
+}
+
+/// What one archive's extraction left unexamined, or `None` when every member
+/// was scanned. Markers (directories, links, devices) carry no content and
+/// are not a gap.
+fn archive_gap(
+    stats: &oxaudit_archive::extract::ExtractStats,
+    failed: &FailedMembers,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if stats.skipped_unreadable > 0 {
+        parts.push(format!(
+            "{} member(s) or stream(s) could not be read and were not scanned",
+            stats.skipped_unreadable
+        ));
+    }
+    if stats.skipped_oversized > 0 {
+        parts.push(format!(
+            "{} member(s) were over the per-member extraction cap and were not scanned",
+            stats.skipped_oversized
+        ));
+    }
+    if failed.timed_out > 0 {
+        parts.push(format!(
+            "{} member(s) timed out and were not fully evaluated",
+            failed.timed_out
+        ));
+    }
+    if failed.engine_errors > 0 {
+        parts.push(format!(
+            "{} member(s) could not be scanned by the YARA engine (first: {})",
+            failed.engine_errors,
+            failed.first_error.as_deref().unwrap_or("unknown error")
+        ));
+    }
+    if let Some(reason) = &stats.stopped {
+        parts.push(format!(
+            "extraction stopped early ({reason}), so later members were not scanned"
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -219,6 +283,7 @@ fn scan_one(
         };
     let mut found: Vec<FileMatches> = Vec::new();
     let mut total_scanned_bytes = bytes.len() as u64;
+    let mut gap = None;
     match scanner.scan(&bytes, limits.timeout) {
         Ok(mut matches) => {
             mask_sensitive(&mut matches);
@@ -240,6 +305,9 @@ fn scan_one(
     // (ZIP, APK, JAR, TAR, GZ, XZ, ZSTD, BZIP2, AR/DEB, RPM, SquashFS, CramFS),
     // also scan extracted members with bounded depth/bytes so payloads nested
     // inside archives or APKs are detected rather than hidden behind compression.
+    // Members the extraction skipped, never reached, or failed to scan are
+    // recorded as a gap: the archive's raw bytes were scanned, but "no match"
+    // says nothing about the content that stayed inside.
     if matches!(
         oxaudit_archive::filetype::classify(&bytes),
         oxaudit_archive::filetype::Classification::Archive(_)
@@ -253,6 +321,7 @@ fn scan_one(
                 .saturating_mul(4)
                 .min(256 * 1024 * 1024),
         };
+        let mut failed_members = FailedMembers::default();
         let mut visitor = |member: oxaudit_archive::extract::ExtractedMember| {
             if cancel.load(Ordering::Relaxed) {
                 return false;
@@ -260,33 +329,46 @@ fn scan_one(
             if member.bytes.is_empty() {
                 return true;
             }
-            total_scanned_bytes = total_scanned_bytes.saturating_add(member.bytes.len() as u64);
-            if let Ok(mut member_matches) = scanner.scan(&member.bytes, limits.timeout) {
-                mask_sensitive(&mut member_matches);
-                if !member_matches.is_empty() {
-                    found.push(FileMatches {
-                        abs: file.abs.clone(),
-                        rel: member.path.clone(),
-                        sha256: hex::encode(Sha256::digest(&member.bytes)),
-                        size: member.bytes.len() as u64,
-                        matches: member_matches,
-                    });
+            match scanner.scan(&member.bytes, limits.timeout) {
+                Ok(mut member_matches) => {
+                    total_scanned_bytes =
+                        total_scanned_bytes.saturating_add(member.bytes.len() as u64);
+                    mask_sensitive(&mut member_matches);
+                    if !member_matches.is_empty() {
+                        found.push(FileMatches {
+                            abs: file.abs.clone(),
+                            rel: member.path.clone(),
+                            sha256: hex::encode(Sha256::digest(&member.bytes)),
+                            size: member.bytes.len() as u64,
+                            matches: member_matches,
+                        });
+                    }
+                }
+                Err(oxaudit_yara::ScanError::Timeout) => failed_members.timed_out += 1,
+                Err(oxaudit_yara::ScanError::Engine(message)) => {
+                    failed_members.engine_errors += 1;
+                    failed_members.first_error.get_or_insert(message);
                 }
             }
             !cancel.load(Ordering::Relaxed)
         };
-        let _stats = oxaudit_archive::extract::extract_visit_cancellable(
+        let stats = oxaudit_archive::extract::extract_visit_cancellable(
             &file.rel,
             &bytes,
             &archive_budget,
             cancel,
             &mut visitor,
         );
+        // A cancelled run is discarded by the caller; its stops are not gaps.
+        if !cancel.load(Ordering::Relaxed) {
+            gap = archive_gap(&stats, &failed_members);
+        }
     }
 
     Outcome::Scanned {
         bytes: total_scanned_bytes,
         matched: found,
+        archive_gap: gap,
     }
 }
 
@@ -340,10 +422,20 @@ pub(crate) fn scan_files(
     let mut out = ScanOutput::default();
     for (file, outcome) in files.iter().zip(outcomes) {
         match outcome {
-            Outcome::Scanned { bytes, matched } => {
+            Outcome::Scanned {
+                bytes,
+                matched,
+                archive_gap,
+            } => {
                 out.files_scanned += 1;
                 out.bytes_scanned += bytes;
                 out.matched.extend(matched);
+                if let Some(reason) = archive_gap {
+                    out.archive_gaps.push(ArchiveGap {
+                        rel: file.rel.clone(),
+                        reason,
+                    });
+                }
             }
             Outcome::Skipped(reason) => out.skipped.push(file.rel.clone(), reason),
             Outcome::TimedOut => {
@@ -431,5 +523,74 @@ mod tests {
         let error = super::super::max_file_bytes(&request(1025)).unwrap_err();
         assert!(error.contains("between 1 and 1024"), "{error}");
         assert!(error.contains("read into memory"), "{error}");
+    }
+
+    /// A zip whose members are deflated, so their content is not in the
+    /// archive's own bytes.
+    fn zip_with(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in members {
+            writer
+                .start_file(
+                    (*name).to_string(),
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .expect("start zip member");
+            std::io::Write::write_all(&mut writer, bytes).expect("zip write");
+        }
+        writer.finish().expect("zip finish").into_inner()
+    }
+
+    #[test]
+    fn a_member_scan_that_times_out_leaves_the_archive_partly_examined() {
+        // The loop's range is empty unless the marker is present, so the
+        // compressed archive bytes scan instantly while the member, which
+        // does contain the marker, runs past the timeout.
+        let dir = tempfile::tempdir().unwrap();
+        let zip = zip_with(&[("member.txt", b"xx-OXAUDIT-SLOW-MEMBER-yy")]);
+        assert!(!zip
+            .windows(b"OXAUDIT-SLOW-MEMBER".len())
+            .any(|w| w == b"OXAUDIT-SLOW-MEMBER"));
+        std::fs::write(dir.path().join("slow.zip"), &zip).unwrap();
+        let compiled = compile(&[PackInput {
+            id: "p".into(),
+            files: vec![PackFile {
+                path: "r.yar".into(),
+                text: r#"
+                    rule slow_member {
+                        strings:
+                            $a = "OXAUDIT-SLOW-MEMBER"
+                        condition:
+                            for any i in (0..#a * 1000000000) : ( uint8(i) == 0xCC )
+                    }"#
+                .into(),
+            }],
+        }])
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let walked = walk(dir.path(), &cancel).unwrap();
+        // Two ticks of YARA-X's one-second timeout clock: the member cannot
+        // finish its billion iterations before them, and the instant raw scan
+        // cannot straddle both.
+        let limits = ScanLimits {
+            max_file_bytes: 1024 * 1024,
+            timeout: Duration::from_secs(2),
+            read_budget_bytes: 2 * 1024 * 1024,
+        };
+        let out = scan_files(
+            &compiled.set,
+            &walked.files,
+            &limits,
+            &cancel,
+            &|_, _, _| {},
+        );
+        assert_eq!(out.files_scanned, 1, "the archive's raw bytes were scanned");
+        assert_eq!(out.timed_out, 0);
+        assert!(out.matched.is_empty());
+        assert_eq!(out.archive_gaps.len(), 1, "{:?}", out.archive_gaps);
+        assert_eq!(out.archive_gaps[0].rel, "slow.zip");
+        let reason = &out.archive_gaps[0].reason;
+        assert!(reason.contains("1 member(s) timed out"), "{reason}");
     }
 }

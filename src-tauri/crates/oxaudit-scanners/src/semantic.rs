@@ -94,15 +94,23 @@ impl SemanticAnalyzer for BoundedObjectAnalyzer {
             ArtifactId::parse(input.artifact_id).map_err(|error| error.to_string())?;
         let file = object::File::parse(input.bytes.as_slice())
             .map_err(|error| format!("unsupported object file: {error}"))?;
-        let mut functions = file
+        let mut functions = Vec::new();
+        let mut text_symbols = 0_usize;
+        for symbol in file
             .symbols()
             .filter(|symbol| symbol.kind() == SymbolKind::Text && symbol.address() > 0)
-            .filter_map(|symbol| {
-                let name = symbol.name().ok()?.to_owned();
-                Some((symbol.address(), symbol.size().max(1), name))
-            })
-            .take(input.limits.max_functions as usize)
-            .collect::<Vec<_>>();
+        {
+            if started.elapsed() > deadline {
+                return Err("semantic analysis exceeded its time budget".into());
+            }
+            let Ok(name) = symbol.name() else {
+                continue;
+            };
+            text_symbols += 1;
+            if functions.len() < input.limits.max_functions as usize {
+                functions.push((symbol.address(), symbol.size().max(1), name.to_owned()));
+            }
+        }
         functions.sort_by_key(|(address, _, _)| *address);
         let dangerous = [
             ("system", "semantic.call.system"),
@@ -114,12 +122,16 @@ impl SemanticAnalyzer for BoundedObjectAnalyzer {
         let mut findings = Vec::new();
         let mut call_edges = 0_u32;
         let mut unresolved_edges = 0_u32;
+        let mut edges_capped = false;
         'sections: for section in file.sections() {
             for (offset, relocation) in section.relocations() {
                 if started.elapsed() > deadline {
                     return Err("semantic analysis exceeded its time budget".into());
                 }
                 if call_edges >= input.limits.max_basic_blocks {
+                    // Only reached with a relocation still waiting, so the
+                    // report can say that something was left unexamined.
+                    edges_capped = true;
                     break 'sections;
                 }
                 let RelocationTarget::Symbol(index) = relocation.target() else {
@@ -182,6 +194,23 @@ impl SemanticAnalyzer for BoundedObjectAnalyzer {
                 }
             }
         }
+        // A cap that stopped the analysis early has to be read off the
+        // report: what was never examined cannot look like "nothing found".
+        let mut limitations = self.descriptor().limitations;
+        if text_symbols > functions.len() {
+            limitations.push(format!(
+                "Only the first {} of {} functions were analysed; calls from the other {} were not attributed.",
+                functions.len(),
+                text_symbols,
+                text_symbols - functions.len()
+            ));
+        }
+        if edges_capped {
+            limitations.push(format!(
+                "Relocation analysis stopped after {} call edges, its limit; later relocations were not examined.",
+                call_edges
+            ));
+        }
         Ok(SemanticAnalysisReport {
             architecture: if input.architecture.trim().is_empty() {
                 format!("{:?}", file.architecture())
@@ -192,7 +221,7 @@ impl SemanticAnalyzer for BoundedObjectAnalyzer {
             call_edges,
             unresolved_edges,
             findings,
-            limitations: self.descriptor().limitations,
+            limitations,
         })
     }
 }
@@ -457,5 +486,73 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.contains("byte budget"));
+    }
+
+    #[test]
+    fn a_cap_that_cuts_the_analysis_short_is_stated_in_the_report() {
+        // worker_fn owns the relocation at 16 and helper_fn the one at 48,
+        // both to `system`.
+        let bytes = object_file(
+            &[
+                Reloc {
+                    offset: 16,
+                    symbol: 3,
+                },
+                Reloc {
+                    offset: 48,
+                    symbol: 3,
+                },
+            ],
+            &[
+                ("worker_fn", Some(8), 32),
+                ("helper_fn", Some(40), 24),
+                ("system", None, 0),
+            ],
+        );
+        let analyze = |limits| {
+            BoundedObjectAnalyzer
+                .analyze(SemanticInput {
+                    artifact_id: ArtifactId::new().to_string(),
+                    architecture: String::new(),
+                    bytes: bytes.clone(),
+                    limits,
+                })
+                .expect("analysis")
+        };
+
+        let mut one_function = limits();
+        one_function.max_functions = 1;
+        let report = analyze(one_function);
+        assert_eq!(report.functions_analyzed, 1);
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|note| note.contains("first 1 of 2 functions")),
+            "the dropped function must be disclosed: {:?}",
+            report.limitations
+        );
+
+        let mut one_edge = limits();
+        one_edge.max_basic_blocks = 1;
+        let report = analyze(one_edge);
+        assert_eq!(report.findings.len(), 1, "the first call is still reported");
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|note| note.contains("stopped after 1 call edges")),
+            "the relocations past the cap must be disclosed: {:?}",
+            report.limitations
+        );
+
+        let report = analyze(limits());
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(
+            report.limitations.len(),
+            2,
+            "no cap reached, no truncation note: {:?}",
+            report.limitations
+        );
     }
 }

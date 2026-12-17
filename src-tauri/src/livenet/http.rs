@@ -183,6 +183,14 @@ fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// The headers that carry credentials; a redirect to another origin drops
+/// them together.
+fn is_credential_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
 /// The run's HTTP executor.
 pub(crate) struct HttpExecutor {
     client: reqwest::Client,
@@ -253,6 +261,10 @@ impl HttpExecutor {
             .clamp(1, net.limits.max_response_bytes);
         let mut origin: Option<HostId> = None;
         let mut last: Option<HttpResponseData> = None;
+        // Set once a redirect left its origin. The template's credentials
+        // were dropped there, and the scan-level ones stay behind with them
+        // instead of being added again on every later hop.
+        let mut credentials_dropped = false;
 
         for hop in 0..=max_hops {
             // `host-redirects` (same host only): a hop to another host is
@@ -295,24 +307,35 @@ impl HttpExecutor {
                 }
             }
 
-            // Headers: the template's, then defaults, then the jar.
+            // Headers: the template's, then defaults, then the jar. Both lists
+            // pass the same refusals: a Host that lies about the URL while a
+            // proxy is in use, and the credentials a redirect already dropped.
+            let lying_host = |k: &str, v: &str| {
+                k.eq_ignore_ascii_case("host") && {
+                    let url_authority = url_authority(&url);
+                    !v.trim().eq_ignore_ascii_case(&url_authority)
+                        && !v.trim().eq_ignore_ascii_case(&host.url_host())
+                }
+            };
+            let refused = |k: &str, v: &str| {
+                (credentials_dropped && is_credential_header(k))
+                    || (self.proxied && lying_host(k, v))
+            };
+            if self.proxied
+                && headers
+                    .iter()
+                    .chain(net.limits.extra_headers.iter())
+                    .any(|(k, v)| lying_host(k, v))
+            {
+                ex.notes.push(
+                    "a Host header that differs from the URL host was dropped because a proxy is in use".into(),
+                );
+            }
             let mut sent_headers: Vec<(String, String)> = Vec::new();
             for (k, v) in &headers {
-                if k.eq_ignore_ascii_case("content-length") {
-                    continue;
+                if !k.eq_ignore_ascii_case("content-length") && !refused(k, v) {
+                    sent_headers.push((k.clone(), v.clone()));
                 }
-                if k.eq_ignore_ascii_case("host") && self.proxied {
-                    let url_authority = url_authority(&url);
-                    if !v.trim().eq_ignore_ascii_case(&url_authority)
-                        && !v.trim().eq_ignore_ascii_case(&host.url_host())
-                    {
-                        ex.notes.push(
-                            "a Host header that differs from the URL host was dropped because a proxy is in use".into(),
-                        );
-                        continue;
-                    }
-                }
-                sent_headers.push((k.clone(), v.clone()));
             }
             let has = |name: &str, hs: &[(String, String)]| {
                 hs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -320,7 +343,7 @@ impl HttpExecutor {
             // Scan-level custom headers (e.g. auth tokens/cookies) apply unless
             // the template explicitly sets the same header name.
             for (k, v) in &net.limits.extra_headers {
-                if !has(k, &sent_headers) {
+                if !has(k, &sent_headers) && !refused(k, v) {
                     sent_headers.push((k.clone(), v.clone()));
                 }
             }
@@ -465,11 +488,9 @@ impl HttpExecutor {
             let other_host = HostId::from_url_host(&next).as_ref() != Some(&host);
             if other_host || !same_origin(&url, &next) {
                 headers.retain(|(k, _)| {
-                    !(other_host && k.eq_ignore_ascii_case("host"))
-                        && !k.eq_ignore_ascii_case("authorization")
-                        && !k.eq_ignore_ascii_case("cookie")
-                        && !k.eq_ignore_ascii_case("proxy-authorization")
+                    !(other_host && k.eq_ignore_ascii_case("host")) && !is_credential_header(k)
                 });
+                credentials_dropped = true;
             }
             url = next;
             last = Some(resp);

@@ -24,7 +24,10 @@ use crate::models::{Dependency, DependencyScanResult};
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 /// Provider identity of stored release-fact receipts.
 pub const RELEASE_PROVIDER_ID: &str = "deps-dev-releases";
-const RELEASE_RECEIPT_SCHEMA_VERSION: u64 = 1;
+/// Version 1 receipts recorded neither whether the lookup was complete nor
+/// its notes, so an offline read could not tell a partial lookup from a whole
+/// one. They are refused rather than believed, and the facts fetched again.
+const RELEASE_RECEIPT_SCHEMA_VERSION: u64 = 2;
 
 /// Where the component policy comes from.
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +181,8 @@ pub enum ReleaseMode<'a> {
 #[derive(Debug, Default)]
 pub struct ReleaseFacts {
     pub releases: Vec<ReleaseInfo>,
-    /// `collected`, `partial`, `cached` or `notCollected`.
+    /// `collected`, `partial` or `notCollected`. A stored receipt reports what
+    /// its lookup was, so an offline report does not call a partial one whole.
     pub status: &'static str,
     pub fetched_at_ms: Option<u64>,
     pub notes: Vec<String>,
@@ -206,9 +210,18 @@ fn receipt_hash(payload: &serde_json::Value) -> Result<String, String> {
     Ok(hex::encode(sha2::Sha256::digest(bytes)))
 }
 
+/// A release-fact receipt as stored, with how complete its lookup was.
+struct StoredReceipt {
+    releases: Vec<ReleaseInfo>,
+    /// Whether the lookup answered every package it was asked about.
+    complete: bool,
+    notes: Vec<String>,
+}
+
 /// Read a stored receipt back, refusing one that fails its integrity check
-/// or is not in the expected shape.
-fn load_receipt(snapshot: &ProviderSnapshotRecord) -> Result<Vec<ReleaseInfo>, String> {
+/// or is not in the expected shape. Anything but a recorded `collected` is
+/// read as partial.
+fn load_receipt(snapshot: &ProviderSnapshotRecord) -> Result<StoredReceipt, String> {
     if receipt_hash(&snapshot.payload)? != snapshot.content_sha256 {
         return Err("stored release receipt failed its integrity check".into());
     }
@@ -220,14 +233,35 @@ fn load_receipt(snapshot: &ProviderSnapshotRecord) -> Result<Vec<ReleaseInfo>, S
     {
         return Err("stored release receipt has an unsupported schema".into());
     }
-    serde_json::from_value(
+    let releases = serde_json::from_value(
         snapshot
             .payload
             .get("releases")
             .cloned()
             .ok_or("stored release receipt has no releases")?,
     )
-    .map_err(|error| format!("stored release receipt is invalid: {error}"))
+    .map_err(|error| format!("stored release receipt is invalid: {error}"))?;
+    let notes = snapshot
+        .payload
+        .get("notes")
+        .and_then(serde_json::Value::as_array)
+        .map(|notes| {
+            notes
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(StoredReceipt {
+        releases,
+        complete: snapshot
+            .payload
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            == Some("collected"),
+        notes,
+    })
 }
 
 fn cached_releases(repository: &FindingsRepository, keys: &[String]) -> ReleaseFacts {
@@ -247,10 +281,11 @@ fn cached_releases(repository: &FindingsRepository, keys: &[String]) -> ReleaseF
         }
     };
     match load_receipt(&snapshot) {
-        Ok(releases) => {
+        Ok(receipt) => {
             let wanted: std::collections::BTreeSet<&String> = keys.iter().collect();
             ReleaseFacts {
-                releases: releases
+                releases: receipt
+                    .releases
                     .into_iter()
                     .filter(|release| {
                         wanted.contains(&format!(
@@ -259,9 +294,15 @@ fn cached_releases(repository: &FindingsRepository, keys: &[String]) -> ReleaseF
                         ))
                     })
                     .collect(),
-                status: "cached",
+                // The receipt is read back as the lookup that wrote it was:
+                // a partial one stays partial, with the notes that say why.
+                status: if receipt.complete {
+                    "collected"
+                } else {
+                    "partial"
+                },
                 fetched_at_ms: Some(snapshot.fetched_at_ms),
-                notes: Vec::new(),
+                notes: receipt.notes,
             }
         }
         Err(error) => not_collected(Some(format!(
@@ -289,9 +330,14 @@ pub async fn collect_releases(
             let mut notes = fetched.notes;
             let complete =
                 fetched.failed == 0 && fetched.skipped_no_source == 0 && notes.is_empty();
+            let status = if complete { "collected" } else { "partial" };
+            // The receipt carries what the lookup was, so a later offline
+            // read reports the same status and notes as this one.
             let payload = serde_json::json!({
                 "schemaVersion": RELEASE_RECEIPT_SCHEMA_VERSION,
                 "queryKeys": keys,
+                "status": status,
+                "notes": notes,
                 "releases": fetched.releases,
             });
             // The receipt lets an offline run and the portfolio reuse these
@@ -314,7 +360,7 @@ pub async fn collect_releases(
             }
             ReleaseFacts {
                 releases: fetched.releases,
-                status: if complete { "collected" } else { "partial" },
+                status,
                 fetched_at_ms: Some(fetched_at_ms),
                 notes,
             }

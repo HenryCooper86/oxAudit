@@ -23,6 +23,17 @@ pub(crate) fn completion_payload(
         }
         _ => None,
     };
+    // A saved run can carry a maintenance note, one per line: retention or
+    // policy state that could not be dealt with, or a schedule whose start
+    // could not be recorded.
+    let warnings: Vec<&str> = match result {
+        Ok(detail) if error.is_none() => detail
+            .maintenance_warning
+            .iter()
+            .flat_map(|warning| warning.lines())
+            .collect(),
+        _ => Vec::new(),
+    };
     serde_json::json!({
         "projectId": project_id,
         "canonicalPath": canonical_path,
@@ -30,8 +41,15 @@ pub(crate) fn completion_payload(
         "runId": result.as_ref().ok().map(|detail| detail.run_id.clone()),
         "findings": result.as_ref().ok().map(|detail| detail.summary.total_findings),
         "error": error,
+        "warnings": warnings,
     })
 }
+
+/// What a completed scheduled scan says when its start could not be recorded
+/// even on a second attempt: the stamp stays old, so the schedule fires again
+/// on the next tick.
+const CADENCE_WARNING: &str =
+    "Run saved, but the schedule's start could not be recorded, so the scan may run again.";
 
 /// Record a launch only after the scan acquired its project and started a run.
 /// A rejected target, policy, or colliding scan cannot advance the cadence.
@@ -39,18 +57,57 @@ struct ScheduledEvents<'a> {
     events: &'a dyn ScanEventSink,
     target: ScheduledScanTarget<'a>,
     started: AtomicBool,
+    /// The start time whose cadence write failed at launch, to write again
+    /// once the scan finishes.
+    unrecorded_start: Mutex<Option<String>>,
 }
 
 impl ScanEventSink for ScheduledEvents<'_> {
     fn emit(&self, event: &str, payload: Value) -> Result<(), CommandError> {
         if event == "scan://progress" && !self.started.swap(true, Ordering::SeqCst) {
+            // Scan now is also available to projects without a schedule.
             if let Some(store) = self.target.schedules {
-                // Scan now is also available to projects without a schedule.
-                let _ =
-                    store.mark_started(self.target.project_id, &chrono::Utc::now().to_rfc3339());
+                let started_at = chrono::Utc::now().to_rfc3339();
+                if store
+                    .mark_started(self.target.project_id, &started_at)
+                    .is_err()
+                {
+                    *self.unrecorded_start.lock().unwrap() = Some(started_at);
+                }
             }
         }
         self.events.emit(event, payload)
+    }
+}
+
+impl ScheduledEvents<'_> {
+    /// Write again a start the launch could not record. A failure that stays
+    /// is reported with the run as a maintenance note; the run itself keeps
+    /// its own outcome.
+    fn settle_cadence(&self, result: &mut Result<ScanRunDetail, CommandError>) {
+        let Some(store) = self.target.schedules else {
+            return;
+        };
+        let Some(started_at) = self.unrecorded_start.lock().unwrap().take() else {
+            return;
+        };
+        if let Err(error) = store.mark_started(self.target.project_id, &started_at) {
+            tracing::warn!(
+                project = self.target.project_id,
+                reason = %error,
+                "the schedule's start could not be recorded; the scan may run again"
+            );
+            if let Ok(detail) = result {
+                if detail.status == crate::findings::domain::RunStatus::Completed
+                    && detail.persistence == crate::findings::domain::RunPersistence::Saved
+                {
+                    detail.maintenance_warning = Some(match detail.maintenance_warning.take() {
+                        Some(current) => format!("{current}\n{CADENCE_WARNING}"),
+                        None => CADENCE_WARNING.to_owned(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -63,19 +120,29 @@ pub struct ScanScheduleStatus {
     pub next_due_at: Option<String>,
 }
 
-#[tauri::command]
-pub fn list_scan_schedules(
-    schedules: State<'_, crate::schedule_store::ScheduleState>,
+/// Every schedule with its next fire time, as the Portfolio shows it, read
+/// once for either transport.
+pub(crate) fn scan_schedule_statuses(
+    schedules: &crate::schedule_store::ScheduleState,
 ) -> Result<Vec<ScanScheduleStatus>, String> {
+    let now = chrono::Utc::now();
     Ok(schedules
         .store()?
         .list()?
         .into_iter()
         .map(|record| ScanScheduleStatus {
-            next_due_at: crate::schedule_store::next_due(&record).map(|when| when.to_rfc3339()),
+            next_due_at: crate::schedule_store::next_due(&record, now)
+                .map(|when| when.to_rfc3339()),
             record,
         })
         .collect())
+}
+
+#[tauri::command]
+pub fn list_scan_schedules(
+    schedules: State<'_, crate::schedule_store::ScheduleState>,
+) -> Result<Vec<ScanScheduleStatus>, String> {
+    scan_schedule_statuses(schedules.inner())
 }
 
 #[tauri::command]
@@ -228,6 +295,7 @@ pub(crate) async fn run_scheduled_scan_engine(
         events: &work,
         target,
         started: AtomicBool::new(false),
+        unrecorded_start: Mutex::new(None),
     };
 
     let result = if !options.scan_secrets && !options.scan_vulnerabilities {
@@ -252,6 +320,10 @@ pub(crate) async fn run_scheduled_scan_engine(
             Err(error) => Err(error),
         }
     };
+    // Before the work guard is finished with: the cadence note belongs to the
+    // result the completion publishes.
+    let mut result = result;
+    events.settle_cadence(&mut result);
     if let Ok(run) = &result {
         work.finish(
             if run.status == crate::findings::domain::RunStatus::Completed
@@ -497,6 +569,156 @@ mod tests {
             store.list().unwrap()[0].last_started_at.as_deref(),
             Some("2026-10-01T00:00:00Z")
         );
+    }
+
+    /// A scheduled project with a scan to run, stamped once already.
+    fn scheduled_project(
+        directory: &tempfile::TempDir,
+    ) -> (
+        crate::schedule_store::ScheduleStore,
+        std::path::PathBuf,
+        AppState,
+    ) {
+        let path = directory.path().join("schedules.sqlite3");
+        let store = crate::schedule_store::ScheduleStore::open(&path).unwrap();
+        store
+            .upsert(
+                "p1",
+                directory.path().to_str().unwrap(),
+                "project",
+                24,
+                true,
+            )
+            .unwrap();
+        store.mark_started("p1", "2026-10-01T00:00:00Z").unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("app.js"), "eval(input);\n").unwrap();
+        let app = AppState::new();
+        app.settings.lock().unwrap().scan.scan_secrets = false;
+        (store, project, app)
+    }
+
+    /// Run the fixture project as the scheduler would and collect the
+    /// `schedule://completed` payload it publishes.
+    async fn scheduled_scan(
+        directory: &tempfile::TempDir,
+        app: &AppState,
+        store: &crate::schedule_store::ScheduleStore,
+        project: &std::path::Path,
+        project_id: &str,
+    ) -> (Result<ScanRunDetail, CommandError>, Vec<Value>) {
+        let findings =
+            crate::initialize_findings_state(&directory.path().join("data"), chrono::Utc::now());
+        let cve = CveState::new(app.http.clone());
+        *cve.kev.lock().unwrap() = Some((std::time::Instant::now(), Default::default()));
+        let published = Mutex::new(Vec::new());
+        let result = run_scheduled_scan_engine(
+            app,
+            &findings,
+            &cve,
+            None,
+            &NoEvents,
+            &|result| {
+                published.lock().unwrap().push(completion_payload(
+                    project_id,
+                    project.to_str().unwrap(),
+                    result,
+                ))
+            },
+            ScheduledScanTarget {
+                canonical_path: project.to_str().unwrap(),
+                project_id,
+                schedules: Some(store),
+            },
+        )
+        .await;
+        (result, published.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_start_the_launch_could_not_record_is_written_again_when_the_scan_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, project, app) = scheduled_project(&directory);
+        // The first write of the stamp is refused; the one after it goes
+        // through. RAISE(FAIL) keeps the trigger's own count of attempts.
+        let fixture =
+            rusqlite::Connection::open(directory.path().join("schedules.sqlite3")).unwrap();
+        fixture
+            .execute_batch(
+                "CREATE TABLE stamp_attempts (n INTEGER);
+                 CREATE TRIGGER refuse_first_stamp
+                 BEFORE UPDATE OF last_started_at ON scan_schedules
+                 WHEN (SELECT COUNT(*) FROM stamp_attempts) = 0
+                 BEGIN
+                     INSERT INTO stamp_attempts VALUES (1);
+                     SELECT RAISE(FAIL, 'fixture');
+                 END;",
+            )
+            .unwrap();
+
+        let (result, published) = scheduled_scan(&directory, &app, &store, &project, "p1").await;
+
+        let detail = result.expect("a cadence write never fails the scan");
+        assert_eq!(detail.maintenance_warning, None);
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0]["ok"], true);
+        assert_eq!(published[0]["warnings"], json!([]));
+        // The stamp is the scan's own start: neither the old one nor lost.
+        let stamped = store.list().unwrap()[0].last_started_at.clone();
+        assert_ne!(stamped.as_deref(), Some("2026-10-01T00:00:00Z"));
+        assert!(chrono::DateTime::parse_from_rfc3339(stamped.as_deref().unwrap()).is_ok());
+        assert!(store
+            .current_due("p1", chrono::Utc::now())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_stays_unrecorded_is_reported_with_the_completed_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, project, app) = scheduled_project(&directory);
+        let fixture =
+            rusqlite::Connection::open(directory.path().join("schedules.sqlite3")).unwrap();
+        fixture
+            .execute_batch(
+                "CREATE TRIGGER refuse_every_stamp
+                 BEFORE UPDATE OF last_started_at ON scan_schedules
+                 BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            )
+            .unwrap();
+
+        let (result, published) = scheduled_scan(&directory, &app, &store, &project, "p1").await;
+
+        // The scan is not failed; the note rides on its completed result.
+        let detail = result.expect("a cadence write never fails the scan");
+        assert_eq!(detail.status, crate::findings::domain::RunStatus::Completed);
+        assert_eq!(detail.maintenance_warning.as_deref(), Some(CADENCE_WARNING));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0]["ok"], true);
+        assert_eq!(published[0]["error"], Value::Null);
+        assert_eq!(published[0]["warnings"], json!([CADENCE_WARNING]));
+        // The stamp stays old, which is why the scan may run again.
+        assert_eq!(
+            store.list().unwrap()[0].last_started_at.as_deref(),
+            Some("2026-10-01T00:00:00Z")
+        );
+        assert!(store
+            .current_due("p1", chrono::Utc::now())
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_project_without_a_schedule_reports_no_cadence_problem() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, project, app) = scheduled_project(&directory);
+
+        let (result, published) =
+            scheduled_scan(&directory, &app, &store, &project, "unscheduled").await;
+
+        assert_eq!(result.unwrap().maintenance_warning, None);
+        assert_eq!(published[0]["warnings"], json!([]));
     }
 
     #[tokio::test]

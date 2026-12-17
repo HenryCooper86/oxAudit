@@ -616,6 +616,26 @@ fn stop_at_first_match() {
 }
 
 #[test]
+fn a_withheld_match_gives_the_requests_still_to_come_back() {
+    // stop-at-first-match stops on a match that counts. The caller withholds
+    // one: the run goes on, and only a later match that stands stops it.
+    let stopping = load_supported(&header(
+        "  - path: ['{{BaseURL}}/a', '{{BaseURL}}/b', '{{BaseURL}}/c']\n    stop-at-first-match: true\n    matchers:\n      - type: status\n        status: [200]\n",
+    ));
+    let mut r = run(&stopping, "http://h.test");
+    r.next_request().expect("first").expect("spec");
+    assert!(r.on_response(resp(200, &[], "")).stop);
+    r.withhold_last_match();
+    assert!(r.matches().is_empty());
+    r.next_request().expect("second").expect("spec");
+    assert!(!r.on_response(resp(404, &[], "")).stop);
+    r.next_request().expect("third").expect("spec");
+    assert!(r.on_response(resp(200, &[], "")).stop);
+    assert!(r.next_request().is_none());
+    assert_eq!(r.matches().len(), 1);
+}
+
+#[test]
 fn redirect_and_cookie_settings() {
     let policy = |extra: &str| {
         let t = load_supported(&header(&format!("  - path: ['{{{{BaseURL}}}}']\n    {extra}\n    matchers:\n      - type: status\n        status: [200]\n")));

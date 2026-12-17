@@ -728,6 +728,73 @@ async fn credentials_do_not_follow_a_redirect_to_another_port_on_the_same_host()
     assert_eq!(seen[0].header("x-kept"), Some("yes"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_level_credentials_do_not_follow_a_redirect_to_another_origin_either() {
+    let b = serve(|_| Reply::now(response(200, &[], b"b"))).await;
+    let b_port = b.port();
+    let a = serve(move |_| {
+        Reply::now(response(
+            302,
+            &[("Location", &format!("http://app.test:{b_port}/b"))],
+            b"",
+        ))
+    })
+    .await;
+    let targets = [
+        format!("http://app.test:{}", a.port()),
+        format!("http://app.test:{b_port}"),
+    ];
+    let resolver = StubResolver::with(&[("app.test", LOOPBACK)]);
+    let (mut net, http) = executor(&targets, fast_limits(), &resolver).await;
+    net.limits.extra_headers = vec![
+        ("Authorization".into(), "Bearer SCANBEARER".into()),
+        ("Cookie".into(), "scan=SCANCOOKIE".into()),
+        ("X-Scan".into(), "yes".into()),
+    ];
+    let mut go = spec(format!("http://app.test:{}/a", a.port()));
+    go.follow_redirects = RedirectPolicy {
+        mode: RedirectMode::Any,
+        max: 3,
+    };
+    let r = http.execute(&net, &go, &mut CookieJar::default()).await;
+    assert!(r.outcome.is_ok(), "{:?}", r.outcome);
+    let first = a.requests();
+    assert_eq!(first[0].header("authorization"), Some("Bearer SCANBEARER"));
+    assert_eq!(first[0].header("cookie"), Some("scan=SCANCOOKIE"));
+    let seen = b.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("authorization"), None, "{seen:?}");
+    assert_eq!(seen[0].header("cookie"), None);
+    assert_eq!(seen[0].header("x-scan"), Some("yes"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_level_host_that_lies_about_the_url_is_dropped_under_a_proxy() {
+    let a = serve(|_| Reply::now(response(200, &[], b"a"))).await;
+    let targets = [format!("http://app.test:{}", a.port())];
+    let resolver = StubResolver::with(&[("app.test", LOOPBACK)]);
+    let (mut net, _) = executor(&targets, fast_limits(), &resolver).await;
+    net.limits.extra_headers = vec![
+        ("Host".into(), "internal.example".into()),
+        ("X-Scan".into(), "yes".into()),
+    ];
+    let client = build_client(net.pinned.clone(), &net.limits).expect("client");
+    let http = HttpExecutor::new(client, "9.9.9-test", true);
+    let go = spec(format!("http://app.test:{}/a", a.port()));
+    let r = http.execute(&net, &go, &mut CookieJar::default()).await;
+    assert!(r.outcome.is_ok(), "{:?}", r.outcome);
+    assert!(
+        r.notes.iter().any(|note| note.contains("Host header")),
+        "{:?}",
+        r.notes
+    );
+    let seen = a.requests();
+    assert_eq!(seen.len(), 1);
+    let host = seen[0].header("host").expect("the URL's own Host");
+    assert!(host.starts_with("app.test"), "{seen:?}");
+    assert_eq!(seen[0].header("x-scan"), Some("yes"));
+}
+
 #[test]
 fn the_cookie_jar_never_sends_secure_or_https_cookies_over_http() {
     let host = crate::livenet::scope::HostId::parse("app.test").expect("host");

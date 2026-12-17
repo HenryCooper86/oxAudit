@@ -91,3 +91,41 @@ async fn progress_is_reported() {
     let last = seen.last().expect("progress");
     assert_eq!((last.pairs_total, last.pairs_done, last.matches), (3, 3, 3));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_match_withheld_as_a_soft_404_does_not_stop_at_the_requests_still_to_come() {
+    // Every path answers the same page, so the first request's status match
+    // is the catch-all the calibration probe describes. The second request
+    // answers differently: it is the real match stop-at-first-match must wait
+    // for.
+    let soft = template(
+        "spa",
+        "stop-at-first-match: true\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}/first\"\n    matchers:\n      - type: status\n        status: [200]\n  - method: GET\n    path:\n      - \"{{BaseURL}}/real\"\n    matchers:\n      - type: word\n        words: [\"REAL-MARKER\"]\n",
+    );
+    let server = serve(|req| {
+        if req.path == "/real" {
+            Reply::now(response(200, &[], b"REAL-MARKER"))
+        } else {
+            Reply::now(response(200, &[], b"spa shell"))
+        }
+    })
+    .await;
+    let out = run(
+        &[soft],
+        &[format!("http://127.0.0.1:{}", server.port())],
+        crate::livenet::LiveLimits {
+            soft_404_calibration: true,
+            ..fast_limits()
+        },
+        plain_deps(),
+    )
+    .await;
+    assert_eq!(out.matches.len(), 1, "{:?}", out.matches);
+    assert!(out.matches[0].matched.matched_at.contains("/real"));
+    let seen = server.requests();
+    let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
+    assert!(
+        paths.contains(&"/first") && paths.contains(&"/real"),
+        "{paths:?}"
+    );
+}

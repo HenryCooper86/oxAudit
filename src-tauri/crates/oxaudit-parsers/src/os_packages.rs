@@ -322,6 +322,23 @@ pub struct OsPackage {
     pub source_version: Option<String>,
 }
 
+/// What one package database yielded. A record that names an installed
+/// package but carries no usable name or version is left out of `packages`
+/// and counted in `unreadable`, so an inventory never looks complete while a
+/// package went unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OsPackageInventory {
+    pub packages: Vec<OsPackage>,
+    /// Records naming an installed package that could not be read (no usable name or version).
+    pub unreadable: usize,
+}
+
+/// A `Key:` value that names something. A blank one names no package or
+/// version, so the record it belongs to is one that could not be read.
+fn named(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
 /// Why an OS package database could not be read. A database that cannot be
 /// read is an error; it never passes for one that lists no packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,11 +388,13 @@ impl<'a> Iterator for Records<'a> {
 /// `/var/lib/dpkg/status`: Debian control stanzas. Only packages whose
 /// Status says `install ok installed` are installed; `deinstall ok
 /// config-files` is a leftover, not inventory. `Source:` is either `name` or
-/// `name (version)`; absent, the source is the package itself. A member that
-/// is not text is an error, never an empty inventory.
-pub fn parse_dpkg_status(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseError> {
+/// `name (version)`; absent, the source is the package itself. An installed
+/// stanza with no usable name or version is counted as unreadable, never
+/// passed over. A member that is not text is an error, never an empty
+/// inventory.
+pub fn parse_dpkg_status(bytes: &[u8]) -> Result<OsPackageInventory, OsPackageParseError> {
     let text = std::str::from_utf8(bytes).map_err(OsPackageParseError::NotUtf8)?;
-    let mut packages = Vec::new();
+    let mut inventory = OsPackageInventory::default();
     for stanza in Records(text.lines()) {
         let mut name = None;
         let mut version = None;
@@ -392,22 +411,25 @@ pub fn parse_dpkg_status(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseE
                 installed = rest.trim() == "install ok installed";
             }
         }
-        if let (Some(name), Some(version)) = (name, version) {
-            if installed && !name.is_empty() && !version.is_empty() {
-                let (source_name, source_version) = source.unzip();
-                packages.push(OsPackage {
-                    name,
-                    version,
-                    source_name,
-                    source_version: source_version.flatten(),
-                });
+        if installed {
+            match (named(name), named(version)) {
+                (Some(name), Some(version)) => {
+                    let (source_name, source_version) = source.unzip();
+                    inventory.packages.push(OsPackage {
+                        name,
+                        version,
+                        source_name,
+                        source_version: source_version.flatten(),
+                    });
+                }
+                _ => inventory.unreadable += 1,
             }
         }
-        if packages.len() >= MAX_PACKAGES_PER_DATABASE {
+        if inventory.packages.len() >= MAX_PACKAGES_PER_DATABASE {
             break;
         }
     }
-    Ok(packages)
+    Ok(inventory)
 }
 
 /// `glibc` or `glibc (2.36-9+deb12u4)`. A malformed value names no source,
@@ -431,11 +453,12 @@ fn dpkg_source(value: &str) -> Option<(String, Option<String>)> {
 
 /// `/lib/apk/db/installed`: one blank-line-separated block per package with
 /// single-letter keys — `P:` is the name, `V:` the version, `o:` the origin
-/// (source) package. A member that is not text is an error, never an empty
-/// inventory.
-pub fn parse_apk_installed(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseError> {
+/// (source) package. Every block is an installed package: one with no usable
+/// name or version is counted as unreadable, never passed over. A member that
+/// is not text is an error, never an empty inventory.
+pub fn parse_apk_installed(bytes: &[u8]) -> Result<OsPackageInventory, OsPackageParseError> {
     let text = std::str::from_utf8(bytes).map_err(OsPackageParseError::NotUtf8)?;
-    let mut packages = Vec::new();
+    let mut inventory = OsPackageInventory::default();
     for block in Records(text.lines()) {
         let mut name = None;
         let mut version = None;
@@ -449,21 +472,22 @@ pub fn parse_apk_installed(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackagePars
                 origin = Some(rest.trim().to_string()).filter(|origin| !origin.is_empty());
             }
         }
-        if let (Some(name), Some(version)) = (name, version) {
-            if !name.is_empty() && !version.is_empty() {
-                packages.push(OsPackage {
+        match (named(name), named(version)) {
+            (Some(name), Some(version)) => {
+                inventory.packages.push(OsPackage {
                     name,
                     version,
                     source_name: origin,
                     source_version: None,
                 });
-                if packages.len() >= MAX_PACKAGES_PER_DATABASE {
+                if inventory.packages.len() >= MAX_PACKAGES_PER_DATABASE {
                     break;
                 }
             }
+            _ => inventory.unreadable += 1,
         }
     }
-    Ok(packages)
+    Ok(inventory)
 }
 
 /// True when `path` names an Azure Linux / CBL-Mariner distroless RPM container
@@ -479,47 +503,65 @@ pub fn is_rpm_container_manifest_path(path: &str) -> bool {
 }
 
 /// Parse an Azure Linux / CBL-Mariner distroless `container-manifest-2` file.
-/// Each line is tab-separated: `<name>\t<version-release>\t<installtime>\t<buildtime>\t<srpm>\t...`.
-pub fn parse_rpm_container_manifest(bytes: &[u8]) -> Result<Vec<OsPackage>, OsPackageParseError> {
+/// Each line is one installed package, tab-separated, in this order: NAME,
+/// VERSION-RELEASE, INSTALLTIME, BUILDTIME, VENDOR, EPOCH, SIZE, ARCH,
+/// EPOCHNUM, SOURCERPM. The source package comes from SOURCERPM, the last
+/// column (see [`manifest_source_name`]); VENDOR, the fifth, is a company
+/// name and never names a source. Every line that is neither blank nor a
+/// comment is an installed package: one with no usable name or version is
+/// counted as unreadable, never passed over.
+pub fn parse_rpm_container_manifest(
+    bytes: &[u8],
+) -> Result<OsPackageInventory, OsPackageParseError> {
     let text = std::str::from_utf8(bytes).map_err(OsPackageParseError::NotUtf8)?;
-    let mut packages = Vec::new();
+    let mut inventory = OsPackageInventory::default();
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        // Only the end is trimmed: a leading tab is an empty NAME column,
+        // and stripping it would move the version into the name.
+        let line = line.trim_end();
+        let first = line.trim_start();
+        if first.is_empty() || first.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let name = cols[0].trim();
-        let version = cols[1].trim();
+        let cols: Vec<&str> = line.split('\t').collect();
+        let column = |index: usize| cols.get(index).map(|col| col.trim()).unwrap_or_default();
+        let name = column(0);
+        let version = column(1);
         if name.is_empty() || version.is_empty() {
+            inventory.unreadable += 1;
             continue;
         }
-        let source_name = cols
-            .get(4)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && *s != "(none)")
-            .and_then(|srpm| {
-                let base = srpm.strip_suffix(".src.rpm").unwrap_or(srpm);
-                let mut parts = base.rsplitn(3, '-');
-                let _rel = parts.next()?;
-                let _ver = parts.next()?;
-                let pkg = parts.next()?;
-                (!pkg.is_empty()).then(|| pkg.to_string())
-            });
-        packages.push(OsPackage {
+        let source_name = cols.get(9).and_then(|srpm| manifest_source_name(srpm));
+        inventory.packages.push(OsPackage {
             name: name.to_string(),
             version: version.to_string(),
             source_name,
             source_version: None,
         });
-        if packages.len() >= MAX_PACKAGES_PER_DATABASE {
+        if inventory.packages.len() >= MAX_PACKAGES_PER_DATABASE {
             break;
         }
     }
-    Ok(packages)
+    Ok(inventory)
+}
+
+/// The source package a `container-manifest-2` SOURCERPM column names:
+/// `name-version-release.src.rpm` gives `name`. Version and release are the
+/// last two dash-separated fields (neither may contain a dash), so the name
+/// is everything before them and may itself carry dashes
+/// (`crypto-policies-20220428-1.azl3`). Anything else — `(none)`, a vendor
+/// string, a value without its release — names no source, and the package is
+/// its own.
+fn manifest_source_name(srpm: &str) -> Option<String> {
+    let srpm = srpm.trim();
+    let nvra = srpm
+        .strip_suffix(".src.rpm")
+        .or_else(|| srpm.strip_suffix(".nosrc.rpm"))?;
+    let mut parts = nvra.rsplitn(3, '-');
+    let release = parts.next()?;
+    let version = parts.next()?;
+    let name = parts.next()?;
+    (!name.is_empty() && !version.is_empty() && !release.is_empty()).then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -786,8 +828,28 @@ mod tests {
     #[test]
     fn dpkg_status_yields_only_installed_packages() {
         let status = b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\nArchitecture: amd64\n\nPackage: leftbehind\nVersion: 1.0-1\nStatus: deinstall ok config-files\n\nPackage: noversion\nStatus: install ok installed\n";
-        let packages = parse_dpkg_status(status).unwrap();
+        let packages = parse_dpkg_status(status).unwrap().packages;
         assert_eq!(packages, vec![pkg("libc6", "2.36-9+deb12u3", None, None)]);
+    }
+
+    #[test]
+    fn dpkg_installed_stanzas_without_a_usable_name_or_version_are_counted() {
+        // A leftover is not inventory, but an installed stanza with nothing
+        // to name or version it is a package that went unread, not a stanza
+        // to pass over.
+        let status = "Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n\n\
+                      Package: noversion\nStatus: install ok installed\n\n\
+                      Package:\nVersion: 1.0-1\nStatus: install ok installed\n\n\
+                      Package: blank\nVersion:   \nStatus: install ok installed\n\n\
+                      Status: install ok installed\n\n\
+                      Package: leftbehind\nVersion: 1.0-1\nStatus: deinstall ok config-files\n\n\
+                      Package: unconfigured\nVersion: 1.0-1\nStatus: install ok unpacked\n";
+        let inventory = parse_dpkg_status(status.as_bytes()).unwrap();
+        assert_eq!(
+            inventory.packages,
+            vec![pkg("libc6", "2.36-9+deb12u3", None, None)]
+        );
+        assert_eq!(inventory.unreadable, 4);
     }
 
     fn pkg(
@@ -810,7 +872,7 @@ mod tests {
         // rebuild gives the binary a version the source never had.
         let status = b"Package: libc6\nSource: glibc (2.36-9+deb12u4)\nVersion: 2.36-9+deb12u4+b1\nStatus: install ok installed\n\nPackage: libssl3\nStatus: install ok installed\nSource: openssl\nVersion: 3.0.11-1~deb12u2\n\nPackage: bash\nVersion: 5.2.15-2+b2\nStatus: install ok installed\n";
         assert_eq!(
-            parse_dpkg_status(status).unwrap(),
+            parse_dpkg_status(status).unwrap().packages,
             vec![
                 pkg(
                     "libc6",
@@ -828,7 +890,7 @@ mod tests {
     fn apk_installed_reads_origins() {
         let db = b"P:libcrypto3\nV:3.1.4-r5\no:openssl\n\nP:musl\nV:1.2.5-r0\no:musl\n\nP:busybox\nV:1.36.1-r7\n";
         assert_eq!(
-            parse_apk_installed(db).unwrap(),
+            parse_apk_installed(db).unwrap().packages,
             vec![
                 pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None),
                 pkg("musl", "1.2.5-r0", Some("musl"), None),
@@ -840,7 +902,7 @@ mod tests {
     #[test]
     fn apk_installed_yields_name_version_pairs() {
         let db = b"P:musl\nV:1.2.5-r0\nI:1048576\nT:the musl c library\n\nP:busybox\nV:1.36.1-r7\n\nP:noversion\n";
-        let packages = parse_apk_installed(db).unwrap();
+        let packages = parse_apk_installed(db).unwrap().packages;
         assert_eq!(
             packages,
             vec![
@@ -851,16 +913,113 @@ mod tests {
     }
 
     #[test]
+    fn apk_blocks_without_a_usable_name_or_version_are_counted() {
+        // Every block of `installed` is an installed package, so one with
+        // nothing to name or version it is a package that went unread.
+        let db = "P:libcrypto3\nV:3.1.4-r5\no:openssl\n\n\
+                  P:noversion\n\n\
+                  P:\nV:1.0-r0\n\n\
+                  V:1.0-r0\n\n\
+                  P:blank\nV:  \n";
+        let inventory = parse_apk_installed(db.as_bytes()).unwrap();
+        assert_eq!(
+            inventory.packages,
+            vec![pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None)]
+        );
+        assert_eq!(inventory.unreadable, 4);
+    }
+
+    #[test]
+    fn rpm_manifest_lines_without_a_usable_version_are_counted() {
+        // One record per line; a `\` continuation would strip the tab the
+        // nameless record starts with.
+        let manifest = concat!(
+            "openssl\t3.0.13-1.azl3\t1234\t1700000000\tMicrosoft Corporation\t(none)\t4000000\tx86_64\t0\topenssl-3.0.13-1.azl3.src.rpm\n",
+            "glibc\n",
+            "curl\t\tx86_64\n",
+            "busybox\t   \tx86_64\t1\t1\n",
+            "\t1.0-1\t1234\t1700000000\tVendor\t(none)\t1\tx86_64\t0\t\n",
+            "# a comment is not a record\n",
+            "\n",
+        );
+        let inventory = parse_rpm_container_manifest(manifest.as_bytes()).unwrap();
+        assert_eq!(
+            inventory.packages,
+            vec![pkg("openssl", "3.0.13-1.azl3", Some("openssl"), None)]
+        );
+        // A leading tab is an empty NAME column: a record without a name,
+        // not a package named after its version.
+        assert_eq!(inventory.unreadable, 4);
+    }
+
+    #[test]
+    fn rpm_manifest_source_packages_come_from_the_source_rpm_column() {
+        // Real lines: NAME, VERSION-RELEASE, INSTALLTIME, BUILDTIME, VENDOR,
+        // EPOCH, SIZE, ARCH, EPOCHNUM, SOURCERPM. The vendor is where an
+        // earlier reader took the source package from, which made every
+        // package's source "Microsoft Corporation".
+        let line = |name: &str, evr: &str, srpm: &str| {
+            format!(
+                "{name}\t{evr}\t1653816591\t1653628955\tMicrosoft Corporation\t(none)\t10855265\tx86_64\t0\t{srpm}\n"
+            )
+        };
+        let manifest = [
+            line("glibc", "2.35-2.cm2", "glibc-2.35-2.cm2.src.rpm"),
+            line(
+                "openssl-libs",
+                "1.1.1k-15.cm2",
+                "openssl-1.1.1k-15.cm2.src.rpm",
+            ),
+            line(
+                "crypto-policies",
+                "20220428-1.azl3",
+                "crypto-policies-20220428-1.azl3.src.rpm",
+            ),
+            line("mariner-release", "2.0-12.cm2", "(none)"),
+            // No release, and no version or release: not an NVRA.
+            line("busybox", "1.36.1-1.azl3", "busybox-1.36.1.src.rpm"),
+            line("curl", "8.6.0-1.azl3", "curl.src.rpm"),
+            // A package built without source files files under `.nosrc`.
+            line("openblas", "0.3.26-1.el9", "openblas-0.3.26-1.el9.nosrc.rpm"),
+        ]
+        .concat();
+        let inventory = parse_rpm_container_manifest(manifest.as_bytes()).unwrap();
+        assert_eq!(inventory.unreadable, 0);
+        assert_eq!(
+            inventory.packages,
+            vec![
+                pkg("glibc", "2.35-2.cm2", Some("glibc"), None),
+                // A binary built from a differently named source keeps the
+                // source: that is what Azure Linux files advisories under.
+                pkg("openssl-libs", "1.1.1k-15.cm2", Some("openssl"), None),
+                pkg(
+                    "crypto-policies",
+                    "20220428-1.azl3",
+                    Some("crypto-policies"),
+                    None
+                ),
+                pkg("mariner-release", "2.0-12.cm2", None, None),
+                pkg("busybox", "1.36.1-1.azl3", None, None),
+                pkg("curl", "8.6.0-1.azl3", None, None),
+                pkg("openblas", "0.3.26-1.el9", Some("openblas"), None),
+            ]
+        );
+    }
+
+    #[test]
     fn package_databases_are_bounded() {
         let stanza = "Package: p\nVersion: 1\nStatus: install ok installed\n\n";
         let huge = stanza.repeat(MAX_PACKAGES_PER_DATABASE + 50);
         assert_eq!(
-            parse_dpkg_status(huge.as_bytes()).unwrap().len(),
+            parse_dpkg_status(huge.as_bytes()).unwrap().packages.len(),
             MAX_PACKAGES_PER_DATABASE
         );
         let installed = "P:p\nV:1\n\n".repeat(MAX_PACKAGES_PER_DATABASE + 50);
         assert_eq!(
-            parse_apk_installed(installed.as_bytes()).unwrap().len(),
+            parse_apk_installed(installed.as_bytes())
+                .unwrap()
+                .packages
+                .len(),
             MAX_PACKAGES_PER_DATABASE
         );
     }
@@ -887,15 +1046,15 @@ mod tests {
         // empty inventory.
         let leftover =
             b"Package: leftbehind\nVersion: 1.0-1\nStatus: deinstall ok config-files\n\n";
-        assert_eq!(parse_dpkg_status(leftover).unwrap(), Vec::new());
-        assert_eq!(parse_apk_installed(b"").unwrap(), Vec::new());
+        assert_eq!(parse_dpkg_status(leftover).unwrap().packages, Vec::new());
+        assert_eq!(parse_apk_installed(b"").unwrap().packages, Vec::new());
     }
 
     #[test]
     fn dpkg_status_separates_crlf_records() {
         let status = "Package: libc6\r\nVersion: 2.36-9+deb12u3\r\nStatus: install ok installed\r\n\r\nPackage: bash\r\nVersion: 5.2.15-2+b2\r\nStatus: install ok installed\r\n";
         assert_eq!(
-            parse_dpkg_status(status.as_bytes()).unwrap(),
+            parse_dpkg_status(status.as_bytes()).unwrap().packages,
             vec![
                 pkg("libc6", "2.36-9+deb12u3", None, None),
                 pkg("bash", "5.2.15-2+b2", None, None)
@@ -908,7 +1067,7 @@ mod tests {
         let installed =
             "P:libcrypto3\r\nV:3.1.4-r5\r\no:openssl\r\n\r\nP:musl\r\nV:1.2.5-r0\r\no:musl\r\n";
         assert_eq!(
-            parse_apk_installed(installed.as_bytes()).unwrap(),
+            parse_apk_installed(installed.as_bytes()).unwrap().packages,
             vec![
                 pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None),
                 pkg("musl", "1.2.5-r0", Some("musl"), None)
@@ -929,7 +1088,7 @@ mod tests {
             let separator = format!("{eol}{between}");
             let status = format!("{separator}Package: libc6{eol}Version: 2.36-9+deb12u3{eol}Status: install ok installed{separator}Package: bash{eol}Version: 5.2.15-2+b2{eol}Status: install ok installed{separator}");
             assert_eq!(
-                parse_dpkg_status(status.as_bytes()).unwrap(),
+                parse_dpkg_status(status.as_bytes()).unwrap().packages,
                 vec![
                     pkg("libc6", "2.36-9+deb12u3", None, None),
                     pkg("bash", "5.2.15-2+b2", None, None)
@@ -938,7 +1097,7 @@ mod tests {
             );
             let installed = format!("{separator}P:libcrypto3{eol}V:3.1.4-r5{eol}o:openssl{separator}P:musl{eol}V:1.2.5-r0{separator}");
             assert_eq!(
-                parse_apk_installed(installed.as_bytes()).unwrap(),
+                parse_apk_installed(installed.as_bytes()).unwrap().packages,
                 vec![
                     pkg("libcrypto3", "3.1.4-r5", Some("openssl"), None),
                     pkg("musl", "1.2.5-r0", None, None)

@@ -115,6 +115,81 @@ lists what each release ships.
 - A binary scan counts an RPM whose payload cannot be opened as not read, and
   reports one whose payload ends before its archive trailer as cut short. The
   dependency report lists a component's lockfiles in a fixed order.
+- A binary scan names a package database it could not read, could read only up
+  to the file cap, or that hit its package limit, and counts the inventory as
+  partial. An unreadable database used to pass for a system without packages
+  and the scan for complete. A database that meets several of these limits
+  counts once.
+- Package records without a usable name or version (a dpkg stanza, an APK
+  block, an RPM manifest line, a cargo-auditable entry) are counted in the
+  coverage note instead of being dropped, and a cargo-auditable payload over
+  its cap is an error rather than a shorter list. An RPM manifest's
+  `.nosrc.rpm` source packages are read like `.src.rpm` ones.
+- An archive layer with a cycle in its CramFS directory graph is walked once;
+  it used to be walked again until the extraction budget was spent. An OCI
+  manifest entry without a usable digest is reported instead of skipped.
+  gzip and RPM payloads are checked against their size budget before they are
+  allocated.
+- A YARA scan reports an archive whose extraction failed or stopped at a
+  budget as incomplete, names the archives with unscanned content and keeps
+  the matches found in the file's raw bytes. It reported the scan complete.
+- A live template scan treats a connection reset during a TCP probe as a
+  failed session, not as an evaluated empty answer. A request whose match was
+  withheld as a soft 404 no longer withholds the requests after it. Credential
+  headers given at the scan level are dropped on a redirect to another origin,
+  as request-level ones were, and a scan-level `host` that disagrees with the
+  URL is dropped when a proxy is set.
+- Without `--allow-live-targets`, the headless server also refuses an image
+  scan that would pull from a registry and an advisory update that names a
+  source: each sends traffic to a destination the token holder names. Its
+  report writers refuse to write into the server's own directories.
+- A source scan reads request input from the syntax tree. Bracket access
+  (`req['query']['name']`, and `req.query[key]`) is judged like dotted access,
+  and a parenthesised or awaited request object is still the request's. Only
+  the request's own parsed object (`req.body`, `req.query`, `ctx.request.body`)
+  is kept out of page-text sinks; `req.query.body` and `req.body[key]` are
+  single values and are reported, and a member reached through a cast
+  (`(req.query as any).name`) is judged like the dotted access. In PHP, a
+  closure's parameter no longer shadows an outer binding, so a parameter that
+  reaches a shell sink is reported.
+- With secret scanning off, a file holding more credentials than the budget
+  keeps its vulnerability findings. The warning that evidence may hold a
+  credential is given only when the file has values the bounded read did not
+  reach, and it says how many were redacted.
+- `oxaudit-cli scan --staged` honours `--ignore-dir`: the ignored paths are
+  left out of the index and counted as skipped.
+- A local advisory lookup decides each record of an advisory once, however
+  many release rows and dumps carry it, and a matching release row is no
+  longer shadowed by a bare one that says otherwise.
+- Retention removes a pruned run's whole canonical graph and the verification
+  records of its findings; it left both behind, and the records went on
+  answering for findings that no longer existed.
+- Scheduled scans: a start recorded ahead of the clock counts as due once the
+  clock is corrected, instead of keeping the schedule silent for as long as it
+  had been ahead. Opening the schedule store waits for a concurrent holder
+  instead of failing as locked. A start the launch could not record is
+  reported with the completed scan and written when the scan finishes. The
+  Portfolio says a due schedule runs on the next scheduler tick instead of
+  showing a time in the past.
+- The composition-analysis report reads a stored release-fact receipt as the
+  lookup that wrote it: a partial lookup stays partial, with its notes. Every
+  stored receipt used to be reported as a whole lookup.
+- A message to the Assistant that could not be synced to the conversation, or
+  whose index entry could not be saved, is taken back out of the transcript
+  and that is made durable, so the next message is recorded as the first one
+  and takes the title. A line that could not be taken back either, or that a
+  crash left half-written, is removed before the next message is recorded, so
+  it cannot take that message with it; a line that cannot be taken back is
+  reported as such.
+- Semantic analysis of a binary keeps its time budget while it enumerates
+  symbols, not only while it reads relocations.
+- In the workbench, a run history cut at the widest window is shown as
+  truncated rather than empty (Dependencies), a saved binary result that
+  cannot be loaded is reported instead of reading as none, a VEX trust run
+  list that cannot be read is named with a retry instead of disabling
+  Suggest without a word, and a scheduled scan's maintenance warning (such as
+  a start that could not be recorded) is shown as an error that stays until
+  dismissed.
 
 ## [0.4.0] - 2026-12-14
 

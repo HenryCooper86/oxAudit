@@ -3095,6 +3095,317 @@ fn retention_deletes_only_completed_run_evidence() {
     assert_eq!(reviews, 1);
 }
 
+/// A source scan's canonical graph as the scan files it: under the id of its
+/// legacy row, with an artifact, a component, an advisory observation (which
+/// carries a finding and an inventory row) and a paged projection.
+fn store_canonical_graph(repository: &FindingsRepository, run_id: &str) {
+    let mut run = oxaudit_domain::Run::queued(oxaudit_domain::RunKind::Source, "/project", 1);
+    run.id = oxaudit_domain::RunId::parse(run_id).expect("fixture run id");
+    run.state = oxaudit_domain::RunState::Completed;
+    repository
+        .canonical_create_run(&run)
+        .expect("create canonical run");
+    let artifact_id = format!("artifact_{run_id}");
+    let artifact = serde_json::from_value(serde_json::json!({
+        "id": artifact_id, "kind": "source_file",
+        "location": {"normalizedPath": "src/a.rs", "canonicalPath": null, "parentId": null},
+        "sizeBytes": 42, "mediaType": null, "contentSha256": null
+    }))
+    .expect("fixture artifact");
+    repository
+        .canonical_append_artifact(&run.id, &artifact)
+        .expect("append artifact");
+    let component = serde_json::from_value(serde_json::json!({
+        "id": format!("component_{run_id}"), "name": "left-pad", "version": "1.0",
+        "supplier": null, "ecosystem": "npm", "purl": "pkg:npm/left-pad@1.0",
+        "cpes": [], "aliases": [],
+        "identities": [{"method": "package_metadata", "value": "declared version", "confidence": 1.0,
+            "sourceArtifactId": artifact_id}]
+    }))
+    .expect("fixture component");
+    repository
+        .canonical_append_components(&run.id, &[component])
+        .expect("append component");
+    let observation = serde_json::from_value(serde_json::json!({
+        "id": format!("observation_{run_id}"), "runId": run.id, "artifactId": artifact_id,
+        "kind": "advisory_match", "detectorId": "fixture", "detectorVersion": "1", "ruleId": null,
+        "title": "Advisory match", "summary": "Fixture evidence",
+        "evidenceIds": [format!("evidence_{run_id}")]
+    }))
+    .expect("fixture observation");
+    let evidence = serde_json::from_value(serde_json::json!([{
+        "id": format!("evidence_{run_id}"),
+        "evidence": {"kind": "advisory_match", "details": {
+            "componentId": format!("component_{run_id}"), "providerSnapshotId": "provider_fixture",
+            "advisoryId": "GHSA-fixture", "affected": true, "rationale": "Fixture match"}}
+    }]))
+    .expect("fixture evidence");
+    repository
+        .canonical_append_observations(
+            &run.id,
+            &[oxaudit_application::ObservationRecord {
+                observation,
+                evidence,
+            }],
+        )
+        .expect("append observation");
+    // Any paged projection: what matters is that its index leaves with the run.
+    repository
+        .canonical_save_projection(
+            &run.id,
+            "history",
+            1,
+            &serde_json::json!({
+                "findings": [{"id": "history-finding", "ruleName": "secret",
+                              "filePath": "src/config.rs", "severity": "high"}],
+                "blobs": [{"oid": "blob-1"}],
+                "findingBlobIds": {"history-finding": "blob-1"}
+            }),
+        )
+        .expect("save projection");
+}
+
+/// How many rows a run holds in every table keyed by a run (`run_id`, or
+/// `id` for the two run tables), so a new table cannot quietly keep rows.
+fn rows_keyed_by_run(repository: &FindingsRepository, run_id: &str) -> Vec<(String, i64)> {
+    let connection = repository.connection.lock().expect("lock connection");
+    let tables: Vec<String> = {
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .expect("prepare table list");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("list tables");
+        rows.collect::<Result<Vec<_>, _>>().expect("collect tables")
+    };
+    let mut out = Vec::new();
+    for table in tables {
+        let columns: Vec<String> = {
+            let mut statement = connection
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .expect("prepare table_info");
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("list columns");
+            rows.collect::<Result<Vec<_>, _>>()
+                .expect("collect columns")
+        };
+        let column = if columns.iter().any(|column| column == "run_id") {
+            "run_id"
+        } else if matches!(table.as_str(), "canonical_runs" | "scan_runs") {
+            "id"
+        } else {
+            continue;
+        };
+        let count: i64 = connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+                [run_id],
+                |row| row.get(0),
+            )
+            .expect("count rows");
+        out.push((table, count));
+    }
+    out
+}
+
+#[test]
+fn retention_removes_a_pruned_runs_canonical_graph_and_leaves_the_kept_run_whole() {
+    let repository = FindingsRepository::open_in_memory().expect("open repository");
+    let coverage = CoverageManifest::from_entries([("src/a.rs", ["vulnerability"])]);
+    for (run_id, completed_at) in [
+        ("pruned-run", "2026-08-01T10:00:00Z"),
+        ("kept-run", "2026-08-20T10:00:00Z"),
+    ] {
+        complete_project_run(
+            &repository,
+            "project-1",
+            "/project",
+            run_id,
+            completed_at,
+            Vec::new(),
+            &coverage,
+        );
+        store_canonical_graph(&repository, run_id);
+    }
+    let count_for = |rows: &[(String, i64)], table: &str| {
+        rows.iter()
+            .find(|(name, _)| name == table)
+            .map(|(_, count)| *count)
+    };
+    let kept_before = rows_keyed_by_run(&repository, "kept-run");
+    // The projection's two sections each index one item.
+    let expected = [
+        ("scan_runs", 1),
+        ("canonical_runs", 1),
+        ("canonical_artifacts", 1),
+        ("canonical_components", 1),
+        ("canonical_observations", 1),
+        ("canonical_findings", 1),
+        ("canonical_projections", 1),
+        ("canonical_projection_metadata", 1),
+        ("canonical_projection_items", 2),
+        ("canonical_history_blob_links", 1),
+        ("inventory_component_search", 1),
+        ("inventory_advisories", 1),
+    ];
+    let pruned_before = rows_keyed_by_run(&repository, "pruned-run");
+    for (table, rows) in expected {
+        assert_eq!(count_for(&kept_before, table), Some(rows), "{table}");
+        assert_eq!(count_for(&pruned_before, table), Some(rows), "{table}");
+    }
+
+    let deleted = repository
+        .apply_retention(
+            DateTime::parse_from_rfc3339("2026-08-20T12:00:00Z")
+                .expect("parse retention time")
+                .with_timezone(&Utc),
+            RetentionPolicy {
+                max_completed_runs_per_project: 1,
+                max_age_days: 90,
+            },
+        )
+        .expect("apply retention");
+
+    assert_eq!(deleted, 1);
+    assert!(
+        rows_keyed_by_run(&repository, "pruned-run")
+            .iter()
+            .all(|(_, count)| *count == 0),
+        "the pruned run keeps no row anywhere"
+    );
+    assert_eq!(rows_keyed_by_run(&repository, "kept-run"), kept_before);
+    assert_eq!(
+        repository
+            .list_runs("project-1", 10)
+            .expect("list runs")
+            .iter()
+            .map(|run| run.run_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["kept-run"]
+    );
+    // The kept run still reads whole, the pruned one is gone.
+    let kept = oxaudit_domain::RunId::parse("kept-run").expect("kept run id");
+    let pruned = oxaudit_domain::RunId::parse("pruned-run").expect("pruned run id");
+    let (artifacts, components, observations) = repository
+        .canonical_load_report_graph(&kept)
+        .expect("kept graph");
+    assert_eq!(
+        (artifacts.len(), components.len(), observations.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        repository
+            .canonical_list_findings(Some(&kept))
+            .expect("kept findings")
+            .len(),
+        1
+    );
+    assert_eq!(
+        repository
+            .canonical_projection_page(
+                &kept,
+                "findings",
+                &crate::findings::domain::ResultPageQuery::default(),
+            )
+            .expect("kept projection page")
+            .total,
+        1
+    );
+    assert!(repository
+        .canonical_load_run(&kept)
+        .expect("kept run")
+        .is_some());
+    assert!(repository
+        .canonical_load_run(&pruned)
+        .expect("pruned run")
+        .is_none());
+}
+
+#[test]
+fn retention_removes_a_pruned_runs_verification_records_and_spares_the_kept_runs() {
+    let repository = FindingsRepository::open_in_memory().expect("open repository");
+    let coverage = CoverageManifest::from_entries([("src/a.rs", ["vulnerability"])]);
+    for (run_id, completed_at) in [
+        ("pruned-run", "2026-08-01T10:00:00Z"),
+        ("kept-run", "2026-08-20T10:00:00Z"),
+    ] {
+        complete_project_run(
+            &repository,
+            "project-1",
+            "/project",
+            run_id,
+            completed_at,
+            Vec::new(),
+            &coverage,
+        );
+        store_canonical_graph(&repository, run_id);
+    }
+    let finding_of = |run_id: &str| {
+        repository
+            .connection
+            .lock()
+            .expect("lock connection")
+            .query_row(
+                "SELECT id FROM canonical_findings WHERE run_id = ?1",
+                [run_id],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("the advisory observation's finding")
+    };
+    let pruned_finding = finding_of("pruned-run");
+    let kept_finding = finding_of("kept-run");
+    for finding_id in [&pruned_finding, &kept_finding] {
+        repository
+            .verification_save(&oxaudit_domain::Verification {
+                id: oxaudit_domain::VerificationId::new(),
+                finding_id: oxaudit_domain::FindingId::parse(finding_id).expect("finding id"),
+                producer_id: "native-source".into(),
+                verifier: oxaudit_domain::VerifierIdentity {
+                    kind: "detector".into(),
+                    id: "fixture-verifier".into(),
+                    version: "1".into(),
+                },
+                input_snapshot_sha256: "a".repeat(64),
+                result: oxaudit_domain::VerificationResult::Supported,
+                evidence_delta: Vec::new(),
+                limitations: Vec::new(),
+                verified_at_ms: 1,
+            })
+            .expect("save verification");
+    }
+
+    let deleted = repository
+        .apply_retention(
+            DateTime::parse_from_rfc3339("2026-08-20T12:00:00Z")
+                .expect("parse retention time")
+                .with_timezone(&Utc),
+            RetentionPolicy {
+                max_completed_runs_per_project: 1,
+                max_age_days: 90,
+            },
+        )
+        .expect("apply retention");
+
+    assert_eq!(deleted, 1);
+    let connection = repository.connection.lock().expect("lock connection");
+    let records_for = |finding_id: &str| {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM verification_records WHERE finding_id = ?1",
+                [finding_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count verification records")
+    };
+    assert_eq!(
+        records_for(&pruned_finding),
+        0,
+        "the pruned run's own finding"
+    );
+    assert_eq!(records_for(&kept_finding), 1, "the kept run's finding");
+}
+
 #[cfg(unix)]
 #[test]
 fn missing_database_parent_is_created_owner_only() {

@@ -440,10 +440,23 @@ fn scan_reader_in_context(
 /// Read an ordinary file under the shared payload allowance and the per-file
 /// cap, saying so when it could not be read at all.
 fn read_for_scan(
-    mut reader: impl std::io::Read,
+    reader: impl std::io::Read,
     display: &str,
     notes: &mut ScanNotes,
     cancel: &AtomicBool,
+) -> Option<strings::Capped> {
+    read_for_scan_with(reader, notes, cancel, |notes, error| {
+        notes.cannot_read(display, error)
+    })
+}
+
+/// [`read_for_scan`] where the caller records a read that failed itself: a
+/// package database is a partial inventory, not ordinary unread content.
+fn read_for_scan_with(
+    mut reader: impl std::io::Read,
+    notes: &mut ScanNotes,
+    cancel: &AtomicBool,
+    cannot_read: impl FnOnce(&mut ScanNotes, &std::io::Error),
 ) -> Option<strings::Capped> {
     let _reservation =
         match native_allowance().acquire(3 * (strings::MAX_FILE_BYTES + 1) + 1024 * 1024, cancel) {
@@ -456,7 +469,7 @@ fn read_for_scan(
     match strings::read_capped_cancellable(&mut reader, cancel) {
         Ok(extracted) => Some(extracted),
         Err(error) => {
-            notes.cannot_read(display, &error);
+            cannot_read(notes, &error);
             None
         }
     }
@@ -840,14 +853,22 @@ fn cargo_auditable_detections(
         ));
         return Vec::new();
     }
-    let crates = match oxaudit_parsers::binary_meta::parse_cargo_auditable_json(&json_bytes) {
-        Ok(crates) => crates,
+    let inventory = match oxaudit_parsers::binary_meta::parse_cargo_auditable_json(&json_bytes) {
+        Ok(inventory) => inventory,
         Err(reason) => {
             notes.coverage.partial_inventories += 1;
             notes.push(format!("{display}: {reason}"));
             return Vec::new();
         }
     };
+    if inventory.unreadable > 0 {
+        notes.coverage.partial_inventories += 1;
+        notes.push(format!(
+            "{display}: cargo-auditable payload has {} package record(s) with no usable name or version; they are not reported",
+            inventory.unreadable
+        ));
+    }
+    let crates = inventory.crates;
     crates
         .into_iter()
         .filter(|c| c.source == "crates.io")
@@ -1183,7 +1204,7 @@ fn scan_member(
 ) {
     notes.layers.record(&member.path);
     notes.layers.root_entry(&member.path, &member.bytes);
-    if scan_os_metadata(&member.path, &member.bytes, notes, distro, detections) {
+    if scan_os_metadata(&member.path, &member.bytes, true, notes, distro, detections) {
         return;
     }
     if is_manifest_path(&member.path) {
@@ -1385,6 +1406,7 @@ fn read_os_release(path: &str, bytes: &[u8], notes: &mut ScanNotes) -> os_packag
 fn scan_os_metadata(
     path: &str,
     bytes: &[u8],
+    read_in_full: bool,
     notes: &mut ScanNotes,
     distro: &mut Option<DistroIdentity>,
     detections: &mut Vec<Detection>,
@@ -1422,15 +1444,17 @@ fn scan_os_metadata(
     if let Some(read) = rpm_database {
         match read {
             Ok(database) => {
-                if database.unreadable > 0 {
+                // One inventory, counted once however many limits it met.
+                if !read_in_full || database.unreadable > 0 || database.truncated {
                     notes.coverage.partial_inventories += 1;
+                }
+                if database.unreadable > 0 {
                     notes.push(format!(
                         "rpm database at {}: {} package header(s) could not be decoded and are not reported",
                         path, database.unreadable
                     ));
                 }
                 if database.truncated {
-                    notes.coverage.partial_inventories += 1;
                     notes.push(format!(
                         "package database {path} is bounded at {} packages; later entries are not reported",
                         os_packages::MAX_PACKAGES_PER_DATABASE
@@ -1473,9 +1497,21 @@ fn scan_os_metadata(
     };
     if let Some(parsed) = package_list {
         match parsed {
-            Ok(packages) => {
-                if packages.len() >= os_packages::MAX_PACKAGES_PER_DATABASE {
+            Ok(inventory) => {
+                // One inventory, counted once however many limits it met.
+                if !read_in_full
+                    || inventory.unreadable > 0
+                    || inventory.packages.len() >= os_packages::MAX_PACKAGES_PER_DATABASE
+                {
                     notes.coverage.partial_inventories += 1;
+                }
+                if inventory.unreadable > 0 {
+                    notes.push(format!(
+                        "package database {path}: {} package record(s) have no usable name or version and are not reported",
+                        inventory.unreadable
+                    ));
+                }
+                if inventory.packages.len() >= os_packages::MAX_PACKAGES_PER_DATABASE {
                     notes.push(format!(
                         "package database {path} is bounded at {} packages; later entries are not reported",
                         os_packages::MAX_PACKAGES_PER_DATABASE
@@ -1484,7 +1520,7 @@ fn scan_os_metadata(
                 let ecosystem = distro
                     .as_ref()
                     .map(|identity| identity.osv_ecosystem.clone());
-                for package in packages {
+                for package in inventory.packages {
                     // OSV is asked about the source package at the source version —
                     // that is what Debian, Ubuntu and Alpine file advisories under —
                     // while the component keeps the installed binary's identity.
@@ -2769,14 +2805,27 @@ fn scan_tree_database(
 ) -> Vec<Detection> {
     let mut detections = Vec::new();
     let display = path.to_string_lossy().into_owned();
-    let Ok(file) = std::fs::File::open(path) else {
-        return detections;
-    };
-    let Some(capped) = read_for_scan(file, &display, notes, cancel) else {
-        return detections;
-    };
-    if capped.truncated {
+    // A database that cannot be opened or read is not a system without
+    // packages: it is one inventory read only in part, and named.
+    let could_not_read = |notes: &mut ScanNotes, error: &std::io::Error| {
         notes.coverage.partial_inventories += 1;
+        notes.push(format!(
+            "package database {display} could not be read: {error}"
+        ));
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            could_not_read(notes, &error);
+            return detections;
+        }
+    };
+    let Some(capped) = read_for_scan_with(file, notes, cancel, could_not_read) else {
+        return detections;
+    };
+    // The first part of a database is one inventory read in part, counted
+    // where the database's own limits are.
+    if capped.truncated {
         notes.push(format!(
             "{display}: package database is larger than the {}-byte read cap; only its first part was read",
             strings::MAX_FILE_BYTES
@@ -2788,6 +2837,7 @@ fn scan_tree_database(
     scan_os_metadata(
         &tree_rule_path(path),
         &capped.bytes,
+        !capped.truncated,
         notes,
         distro,
         &mut detections,
@@ -5143,6 +5193,182 @@ mod tests {
             "{:?}",
             scanned.notes
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_tree_database_is_a_partial_inventory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("var/lib/dpkg")).unwrap();
+        let status = dir.path().join("var/lib/dpkg/status");
+        std::fs::write(
+            &status,
+            b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            std::fs::read(&status).is_err(),
+            "the fixture needs mode bits that deny the read"
+        );
+        let scanned = scan_dir(dir.path());
+        // Not a system without packages: the tree has a package database
+        // nobody read, so the inventory is partial and the scan incomplete.
+        assert!(scanned.result.components.is_empty());
+        assert!(
+            scanned.notes.iter().any(|note| {
+                note.contains("var/lib/dpkg/status") && note.contains("could not be read")
+            }),
+            "{:?}",
+            scanned.notes
+        );
+        assert!(
+            scanned.coverage.partial_inventories > 0,
+            "{:?}",
+            scanned.notes
+        );
+        assert!(!scanned.coverage.is_complete(), "{:?}", scanned.notes);
+    }
+
+    #[test]
+    fn a_bounded_database_with_unreadable_records_is_one_partial_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("var/lib/dpkg")).unwrap();
+        // A record nobody could read, then as many as the bound holds: two
+        // limits met by one database, which is one inventory read in part.
+        let mut status = String::from("Package: noversion\nStatus: install ok installed\n\n");
+        for n in 0..os_packages::MAX_PACKAGES_PER_DATABASE {
+            status.push_str(&format!(
+                "Package: p{n}\nVersion: 1.0\nStatus: install ok installed\n\n"
+            ));
+        }
+        std::fs::write(dir.path().join("var/lib/dpkg/status"), status).unwrap();
+        let scanned = scan_dir(dir.path());
+        for said in [
+            "1 package record(s) have no usable name or version",
+            "is bounded at 10000 packages",
+        ] {
+            assert!(
+                scanned.notes.iter().any(|note| note.contains(said)),
+                "{said}: {:?}",
+                scanned.notes
+            );
+        }
+        assert_eq!(
+            scanned.coverage.partial_inventories, 1,
+            "{:?}",
+            scanned.notes
+        );
+    }
+
+    #[test]
+    fn an_installed_package_without_a_version_makes_the_inventory_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("var/lib/dpkg")).unwrap();
+        std::fs::write(
+            dir.path().join("var/lib/dpkg/status"),
+            b"Package: libc6\nVersion: 2.36-9+deb12u3\nStatus: install ok installed\n\nPackage: noversion\nStatus: install ok installed\n",
+        )
+        .unwrap();
+        let scanned = scan_dir(dir.path());
+        // The package that could be read is still reported; the one that
+        // could not is said out loud, once for the database, so the inventory
+        // is partial rather than silently a package short.
+        assert_eq!(versions(&scanned, "libc6"), ["2.36-9+deb12u3"]);
+        assert!(
+            scanned
+                .notes
+                .iter()
+                .any(|note| note.contains("var/lib/dpkg/status")
+                    && note.contains("1 package record(s) have no usable name or version")),
+            "{:?}",
+            scanned.notes
+        );
+        assert_eq!(
+            scanned.coverage.partial_inventories, 1,
+            "{:?}",
+            scanned.notes
+        );
+        assert!(!scanned.coverage.is_complete(), "{:?}", scanned.notes);
+    }
+
+    /// What `cargo_auditable_detections` makes of a `cargo-auditable` payload
+    /// carried in the `.dep-v0` section of a minimal ELF.
+    fn cargo_auditable_scan(payload: &str) -> (Vec<Detection>, ScanNotes) {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        // ELF64, little-endian: a section-name table (section 1) and the
+        // zlib-compressed payload in `.dep-v0` (section 2).
+        let shstrtab = b"\0.shstrtab\0.dep-v0\0";
+        let shstrtab_off = 64;
+        let dep_off = shstrtab_off + shstrtab.len();
+        let shoff = dep_off + compressed.len();
+        let mut elf = vec![0u8; shoff + 3 * 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+        elf[shstrtab_off..dep_off].copy_from_slice(shstrtab);
+        elf[dep_off..shoff].copy_from_slice(&compressed);
+        for (index, (name, (offset, len))) in [
+            (1u32, (shstrtab_off, shstrtab.len())),
+            (11, (dep_off, compressed.len())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = shoff + (index + 1) * 64;
+            elf[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            elf[at + 24..at + 32].copy_from_slice(&(offset as u64).to_le_bytes());
+            elf[at + 32..at + 40].copy_from_slice(&(len as u64).to_le_bytes());
+        }
+        let mut notes = ScanNotes::default();
+        let detections = cargo_auditable_detections("app", &elf, false, &mut notes);
+        (detections, notes)
+    }
+
+    #[test]
+    fn cargo_auditable_entries_without_a_version_make_the_inventory_partial() {
+        let (detections, notes) = cargo_auditable_scan(
+            r#"{"packages":[{"name":"openssl-sys","version":"0.9.102"},{"name":"regex","version":" "},{"version":"1.0.0"}]}"#,
+        );
+        // The crate that could be read is still reported; the two that could
+        // not are said out loud, and the inventory is partial.
+        assert_eq!(detections.len(), 1, "{detections:?}");
+        assert_eq!(detections[0].product, "openssl-sys");
+        assert!(
+            notes.iter().any(|note| note.contains(
+                "app: cargo-auditable payload has 2 package record(s) with no usable name or version"
+            )),
+            "{notes:?}"
+        );
+        assert_eq!(notes.coverage.partial_inventories, 1, "{notes:?}");
+    }
+
+    #[test]
+    fn an_oversized_cargo_auditable_payload_is_not_reported_as_a_shorter_list() {
+        let packages: Vec<String> = (0..=10_000)
+            .map(|i| format!(r#"{{"name":"c{i}","version":"1.0.0"}}"#))
+            .collect();
+        let (detections, notes) =
+            cargo_auditable_scan(&format!(r#"{{"packages":[{}]}}"#, packages.join(",")));
+        // Nothing is reported from a list whose end was cut off, and the scan
+        // says so instead of passing for complete.
+        assert!(detections.is_empty(), "{detections:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("app: cargo-auditable payload lists more than")),
+            "{notes:?}"
+        );
+        assert_eq!(notes.coverage.partial_inventories, 1, "{notes:?}");
     }
 
     #[test]

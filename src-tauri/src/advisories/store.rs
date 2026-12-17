@@ -44,6 +44,9 @@ pub struct AdvisoryDb {
 
 #[derive(Debug)]
 pub struct StoredRecord {
+    /// The advisory's id as its dump filed it. A distribution's dump writes
+    /// one row per release under the same id.
+    pub id: String,
     /// The package name exactly as the OSV record spells it (queries arrive
     /// normalized; evidence is presented under the upstream spelling).
     pub package: String,
@@ -344,10 +347,16 @@ impl AdvisoryDb {
         tx.commit().map_err(write_failed)
     }
 
-    /// Every record that mentions `package` under `ecosystem`. `package` is
-    /// normalized per ecosystem rules before the lookup. A bare distribution
-    /// name (`Debian`) also reads its release-qualified ecosystems
-    /// (`Debian:12`), once per advisory; see [`super::versioning::ecosystem_within`].
+    /// Every row that mentions `package` under `ecosystem`, ordered by
+    /// advisory and then by release. `package` is normalized per ecosystem
+    /// rules before the lookup. A bare distribution name (`Debian`) also
+    /// reads its release-qualified ecosystems (`Debian:12`); an empty or
+    /// qualified name reads only itself; see
+    /// [`super::versioning::ecosystem_within`]. An advisory with rows under
+    /// several releases comes back as several rows, and they can differ: an
+    /// older dump's copy can sit beside a newer one's, so no single row
+    /// stands for the advisory. Which rows affect a version, and reporting
+    /// the advisory once, are the caller's decision.
     pub fn records_for(&self, ecosystem: &str, package: &str) -> Result<Vec<StoredRecord>, String> {
         let normalized = super::versioning::normalize_package(ecosystem, package);
         // `Debian:` ..< `Debian;` is every `Debian:*` in byte order (`;` follows
@@ -387,14 +396,11 @@ impl AdvisoryDb {
             )
             .map_err(|error| format!("advisory lookup failed: {error}"))?;
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
         for row in rows {
             let (id, stored_name, blob) =
                 row.map_err(|error| format!("advisory lookup failed: {error}"))?;
-            if !seen.insert(id) {
-                continue;
-            }
             out.push(StoredRecord {
+                id,
                 package: stored_name,
                 record: decompress(&blob)?,
             });
@@ -557,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_distribution_lookup_spans_its_releases_once_per_advisory() {
+    fn a_bare_distribution_lookup_reads_every_release_row_of_an_advisory() {
         let db = AdvisoryDb::open_in_memory().unwrap();
         let record = serde_json::json!({
             "id": "DEBIAN-CVE-1",
@@ -572,13 +578,29 @@ mod tests {
         ];
         db.insert_record("DEBIAN-CVE-1", None, &record, &packages)
             .unwrap();
+        // One release's row carries a different copy of the advisory than
+        // the other's, as rows written by different dumps can.
+        let (restated, restated_packages) = fixture_record("DEBIAN-CVE-1", "Debian:12", "openssl");
+        db.insert_record("DEBIAN-CVE-1", None, &restated, &restated_packages)
+            .unwrap();
         let (other, other_packages) = fixture_record("DebianLike-1", "Debianish", "openssl");
         db.insert_record("DebianLike-1", None, &other, &other_packages)
             .unwrap();
 
         let bare = db.records_for("Debian", "openssl").unwrap();
-        assert_eq!(bare.len(), 1, "one row per advisory, not per release");
-        assert_eq!(bare[0].record["id"], "DEBIAN-CVE-1");
+        assert_eq!(
+            bare.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["DEBIAN-CVE-1", "DEBIAN-CVE-1"],
+            "one row per release, in release order, none shadowed"
+        );
+        assert_eq!(
+            bare[0].record["affected"][0]["package"]["ecosystem"],
+            "Debian:11"
+        );
+        assert_eq!(
+            bare[1].record["affected"][0]["package"]["ecosystem"],
+            "Debian:12"
+        );
         assert_eq!(db.records_for("Debian:12", "openssl").unwrap().len(), 1);
         assert!(db.records_for("Debian:10", "openssl").unwrap().is_empty());
     }
@@ -698,7 +720,8 @@ mod tests {
         db.insert_record("DLA-old", None, &record, &packages)
             .unwrap();
         db.finish_update(&["Debian".into()], 1, 1).unwrap();
-        assert_eq!(db.records_for("Debian", "curl").unwrap().len(), 1);
+        // One row per release the dump filed the advisory under.
+        assert_eq!(db.records_for("Debian", "curl").unwrap().len(), 2);
 
         // The next Debian dump lists Debian 12 only, and another advisory.
         let (record, packages) = fixture_record("DLA-new", "Debian:12", "curl");

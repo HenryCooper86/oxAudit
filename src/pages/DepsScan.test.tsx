@@ -314,6 +314,38 @@ test("a failed saved-history load surfaces the failure with an in-page retry and
   await waitFor(() => expect(useAppStore.getState().pageStatus["deps-scan"]?.label).toContain("Saved dependency results"));
 });
 
+/** A dependency run for some other target; the project's own run is `savedDependencyRun`. */
+const otherDependencyRun = (index: number): CanonicalRun => ({
+  ...savedDependencyRun, id: `run-deps-other-${index}`, targetLabel: `/other-${index}`, updatedAtMs: 1000 - index,
+});
+
+test("a full history window without a match reports a possibly truncated history instead of no saved results", async () => {
+  // Mirrors the backend listing: newest first, capped at 100 rows, and only
+  // 50 when the caller names no limit. The project's run exists but is older
+  // than every run in the window.
+  const history = [...Array.from({ length: 100 }, (_, index) => otherDependencyRun(index)), { ...savedDependencyRun, updatedAtMs: 1 }];
+  const listRuns = vi.spyOn(api, "listCanonicalRuns").mockImplementation(async (_kind, limit = 50) => history.slice(0, limit));
+  render(<DepsScanPage />);
+
+  expect(await screen.findByText("Saved dependency results could not be loaded.")).toBeInTheDocument();
+  expect(screen.getByText(/Only the most recent 100 dependency runs were checked; an older saved result for this project may exist\./)).toBeInTheDocument();
+  expect(screen.queryByText("No saved dependency results for this project.")).not.toBeInTheDocument();
+  expect(screen.queryByText("Choose a project to detect supported lockfiles.")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry loading saved results" }));
+  await waitFor(() => expect(listRuns).toHaveBeenCalledTimes(2));
+  expect(await screen.findByText(/Only the most recent 100 dependency runs were checked/)).toBeInTheDocument();
+});
+
+test("a history window that came back short without a match is known to be empty", async () => {
+  vi.spyOn(api, "listCanonicalRuns").mockResolvedValue([otherDependencyRun(1), otherDependencyRun(2)]);
+  render(<DepsScanPage />);
+
+  expect(await screen.findByText("No saved dependency results for this project.")).toBeInTheDocument();
+  expect(screen.queryByText("Saved dependency results could not be loaded.")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry loading saved results" })).not.toBeInTheDocument();
+});
+
 test("enabling the local advisory database blocks checking until the default path resolves, then scans with it", async () => {
   const { promise: defaultPathPromise, resolve: resolveDefault } = deferred<string>();
   vi.spyOn(api, "defaultAdvisoryDbPath").mockImplementation(() => defaultPathPromise);

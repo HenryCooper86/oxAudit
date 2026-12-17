@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { httpInvoke, serverMode } from "./transport";
+import { CANONICAL_RUNS_WINDOW } from "./durableRuns";
 
 /** Desktop IPC at home, HTTP against the headless server. */
 function invoke<T>(cmd: string, args?: unknown): Promise<T> {
@@ -124,7 +125,7 @@ export const api = {
     invoke<SourceFindingsPage>("load_source_run_page", { runId, query }),
   retrySourceRunSave: (retryToken: string) =>
     invoke<ScanRunDetail>("retry_source_run_save", { retryToken }),
-  listCanonicalRuns: (kind?: CanonicalRunKind, limit = 50) =>
+  listCanonicalRuns: (kind?: CanonicalRunKind, limit = CANONICAL_RUNS_WINDOW) =>
     invoke<CanonicalRun[]>("list_canonical_runs", {
       kind: kind ?? null,
       limit,

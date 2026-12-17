@@ -56,6 +56,11 @@ const schedule = (overrides: Partial<ScanScheduleStatus> = {}): ScanScheduleStat
   ...overrides,
 });
 
+type ScheduleCompleted = { projectId: string; ok: boolean; findings: number | null; error: string | null; warnings: string[] };
+const completed = (overrides: Partial<ScheduleCompleted> = {}): ScheduleCompleted => ({
+  projectId: "p1", ok: true, findings: 2, error: null, warnings: [], ...overrides,
+});
+
 test("projects beyond the first fifty remain accessible and schedulable", async () => {
   const projects = Array.from({ length: 53 }, (_, index) => project({ projectId: `p${index}`, displayName: `service-${index}`, canonicalPath: `/work/service-${index}` }));
   listSourceProjects.mockImplementation((limit: number, offset = 0) => Promise.resolve(projects.slice(offset, offset + limit)));
@@ -226,7 +231,7 @@ test("unsaved scans are reported explicitly instead of claiming durable success"
 });
 
 test("a delayed portfolio refresh cannot undo a newly saved schedule", async () => {
-  let receive!: (event: { payload: { projectId: string; ok: boolean; findings: number; error: null } }) => void;
+  let receive!: (event: { payload: ScheduleCompleted }) => void;
   listen.mockImplementation((_name, handler) => { receive = handler; return Promise.resolve(() => {}); });
   listSourceProjects.mockResolvedValue([project()]);
   let release!: (schedules: ScanScheduleStatus[]) => void;
@@ -236,7 +241,7 @@ test("a delayed portfolio refresh cannot undo a newly saved schedule", async () 
   setScanSchedule.mockResolvedValue({});
   render(<PortfolioPage />);
   await screen.findByText("service-a");
-  await act(async () => receive({ payload: { projectId: "p1", ok: true, findings: 0, error: null } }));
+  await act(async () => receive({ payload: { projectId: "p1", ok: true, findings: 0, error: null, warnings: [] } }));
   await userEvent.click(screen.getByRole("button", { name: /schedule daily/i }));
   await screen.findByText(/next rescan/i);
   await act(async () => release([]));
@@ -284,4 +289,24 @@ test("dependency advisories are shown beside source findings, and a missing scan
   expect((await row("risky")).getByText("Dependencies: 6 open advisories (1 critical / 3 high)")).toBeInTheDocument();
   expect((await row("clean")).getByText("Dependencies: no open advisories")).toBeInTheDocument();
   expect((await row("unscanned")).getByText("Dependencies: no current results")).toBeInTheDocument();
+});
+
+test("schedule completion warnings are shown, and a clean completion adds nothing", async () => {
+  listSourceProjects.mockResolvedValue([project()]);
+  listScanSchedules.mockResolvedValue([]);
+  let receive!: (event: { payload: ScheduleCompleted }) => void;
+  listen.mockImplementation((_name, handler) => { receive = handler; return Promise.resolve(() => {}); });
+  render(<PortfolioPage />);
+  await screen.findByText("service-a");
+  toast.mockClear();
+
+  const warning = "Run saved, but the schedule's start could not be recorded, so the scan may run again.";
+  await act(async () => receive({ payload: completed({ warnings: [warning] }) }));
+  expect(toast).toHaveBeenCalledWith("success", "Scheduled scan finished — 2 finding(s).");
+  expect(toast).toHaveBeenCalledWith("error", `Scheduled scan finished with a warning: ${warning}`);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  await act(async () => receive({ payload: completed() }));
+  expect(toast.mock.calls.filter(([kind]) => kind === "error")).toHaveLength(1);
+  expect(toast.mock.calls.filter(([kind]) => kind === "success")).toHaveLength(2);
 });

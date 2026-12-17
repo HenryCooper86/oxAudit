@@ -95,15 +95,28 @@ export function PortfolioPage(): JSX.Element {
     void refresh();
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
-    void listen<{ projectId: string; ok: boolean; findings: number | null; error: string | null }>(
+    void listen<{
+      projectId: string;
+      ok: boolean;
+      findings: number | null;
+      error: string | null;
+      /** Lines of the saved run's maintenance warning; empty when nothing went wrong. */
+      warnings: string[];
+    }>(
       "schedule://completed",
       (event) => {
         if (disposed) return;
-        const { ok, findings, error: failure } = event.payload;
+        const { ok, findings, error: failure, warnings } = event.payload;
         if (ok) {
           push("success", `Scheduled scan finished — ${findings ?? 0} finding(s).`);
         } else {
           push("error", `Scheduled scan failed${failure ? `: ${failure}` : "."}`);
+        }
+        // A run can be saved and still carry a maintenance failure, such as
+        // a schedule start that could not be recorded. It is an error toast so
+        // it stays until dismissed rather than vanishing beside the success.
+        if (warnings.length > 0) {
+          push("error", `Scheduled scan finished with ${warnings.length === 1 ? "a warning" : "warnings"}: ${warnings.join(" ")}`);
         }
         void refresh();
       },

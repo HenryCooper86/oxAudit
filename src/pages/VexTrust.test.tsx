@@ -220,3 +220,23 @@ test("suggestions state that they are not decisions", async () => {
   expect(screen.getByText(/unmapped:/)).toBeInTheDocument();
   expect(screen.getAllByText(/untrusted document/).length).toBeGreaterThan(0);
 });
+
+test("a run list that could not be read is named beside the picker with a retry, and an empty list is not an error", async () => {
+  vexClaimSets.mockResolvedValue([]);
+  listCanonicalRuns
+    .mockRejectedValueOnce({ code: "persistenceUnavailable", message: "Run history is unavailable", detail: null, retryable: true })
+    .mockResolvedValue([]);
+  render(<VexTrustPage />);
+  expect(await screen.findByText("Dependency runs could not be listed: Run history is unavailable")).toBeInTheDocument();
+  expect(screen.queryByText(/object Object/)).not.toBeInTheDocument();
+  const suggest = screen.getByRole("button", { name: "Suggest" });
+  expect(suggest).toBeDisabled();
+  expect(screen.getAllByRole("option")).toHaveLength(1);
+
+  await userEvent.click(screen.getByRole("button", { name: "Retry listing runs" }));
+  await waitFor(() => expect(listCanonicalRuns).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(screen.queryByText(/Run history is unavailable/)).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Retry listing runs" })).not.toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "select a completed dependency run…" })).toBeInTheDocument();
+  expect(suggest).toBeDisabled();
+});

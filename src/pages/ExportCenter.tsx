@@ -6,6 +6,7 @@ import { InlineState } from "../components/workbench/InlineState";
 import { ToolPage } from "../components/workbench/ToolPage";
 import { api } from "../lib/api";
 import { saveDownload } from "../lib/download";
+import { CANONICAL_RUNS_WINDOW } from "../lib/durableRuns";
 import { serverMode } from "../lib/transport";
 import { useAppStore, useToastStore } from "../lib/stores";
 import type { CanonicalRun, ExportFormat, ExportPreview, ImportPreview } from "../lib/types";
@@ -93,11 +94,11 @@ export function ExportCenterPage(): JSX.Element {
   useEffect(() => {
     let disposed = false;
     setRunsError(null);
-    void api.listCanonicalRuns(undefined, 100).then((loaded) => {
+    void api.listCanonicalRuns(undefined, CANONICAL_RUNS_WINDOW).then((loaded) => {
       if (disposed) return;
       const completed = loaded.filter((run) => ["completed", "incomplete", "failed", "cancelled"].includes(run.state));
       setRuns(completed);
-      setRunsCapped(loaded.length >= 100);
+      setRunsCapped(loaded.length >= CANONICAL_RUNS_WINDOW);
       setRunId((current) => current || completed[0]?.id || "");
     }).catch((cause) => {
       if (!disposed) setRunsError(errorMessage(cause));

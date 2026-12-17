@@ -622,15 +622,21 @@ fn binary_metadata_rpm_ndb_and_azure_linux_manifest() {
         scan.result.components
     );
 
-    // 3b. Azure Linux container-manifest-2 parsing
+    // 3b. Azure Linux container-manifest-2 parsing. Columns: NAME,
+    // VERSION-RELEASE, INSTALLTIME, BUILDTIME, VENDOR, EPOCH, SIZE, ARCH,
+    // EPOCHNUM, SOURCERPM.
     let manifest =
-        "openssl\t3.0.13-1.azl3\tx86_64\t1234\t1700000000\topenssl-3.0.13-1.azl3.src.rpm\n\
-                    glibc\t2.38-4.azl3\tx86_64\t5678\t1700000000\tglibc-2.38-4.azl3.src.rpm\n";
+        "openssl\t3.0.13-1.azl3\t1700000000\t1699990000\tMicrosoft Corporation\t(none)\t4000000\tx86_64\t0\topenssl-3.0.13-1.azl3.src.rpm\n\
+                    glibc\t2.38-4.azl3\t1700000000\t1699990000\tMicrosoft Corporation\t(none)\t9000000\tx86_64\t0\tglibc-2.38-4.azl3.src.rpm\n";
     let azl_pkgs = oxaudit_parsers::os_packages::parse_rpm_container_manifest(manifest.as_bytes())
-        .expect("Azure Linux manifest should parse");
+        .expect("Azure Linux manifest should parse")
+        .packages;
     assert_eq!(azl_pkgs.len(), 2);
     assert_eq!(azl_pkgs[0].name, "openssl");
     assert_eq!(azl_pkgs[0].version, "3.0.13-1.azl3");
+    // The source package is the last column's, not the vendor's.
+    assert_eq!(azl_pkgs[0].source_name.as_deref(), Some("openssl"));
+    assert_eq!(azl_pkgs[1].source_name.as_deref(), Some("glibc"));
 
     // 3c. PE VS_VERSION_INFO UTF-16LE extraction
     let mut pe = vec![0u8; 64];

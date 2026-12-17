@@ -260,12 +260,49 @@ async fn release_facts_are_stored_once_and_reused_offline_with_an_integrity_chec
     .await;
     assert_eq!(fetched.status, "partial");
     assert!(fetched.releases.is_empty());
+    assert!(!fetched.notes.is_empty());
+
+    // The partial lookup left a receipt that says so: read back offline, the
+    // facts are as partial as the lookup was, with the notes that say why.
+    let offline = collect_releases(&repository, &result, ReleaseMode::Cached).await;
+    assert_eq!(offline.status, "partial");
+    assert_eq!(offline.notes, fetched.notes);
+    let loaded = load_policy(PolicySource::Project(&root), false).unwrap();
+    let report = build_report(&result, &offline, &loaded, now());
+    assert_eq!(report.summary.releases.status, "partial");
+    assert!(report
+        .summary
+        .notes
+        .iter()
+        .any(|note| note.contains("release lookup failed for npm vulnerable")));
+
+    // A receipt from before completeness was recorded cannot be believed whole.
+    let keys = crate::deps::osv::query_keys(&result.dependencies);
+    let old = serde_json::json!({ "schemaVersion": 1, "queryKeys": keys, "releases": [] });
+    repository
+        .provider_save_snapshot(&ProviderSnapshotRecord {
+            id: "provider_old".into(),
+            provider_id: RELEASE_PROVIDER_ID.into(),
+            fetched_at_ms: epoch_millis() + 60_000,
+            content_sha256: receipt_hash(&old).unwrap(),
+            payload: old,
+        })
+        .unwrap();
+    let refused = collect_releases(&repository, &result, ReleaseMode::Cached).await;
+    assert_eq!(refused.status, "notCollected");
+    assert!(
+        refused.notes[0].contains("unsupported schema"),
+        "{:?}",
+        refused.notes
+    );
 
     // Store a receipt with one deprecated component and read it back.
     let keys = crate::deps::osv::query_keys(&result.dependencies);
     let payload = serde_json::json!({
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "queryKeys": keys,
+        "status": "collected",
+        "notes": [],
         "releases": [
             {"ecosystem": "npm", "name": "vulnerable", "version": "1.0.0", "deprecated": true},
             {"ecosystem": "npm", "name": "elsewhere", "version": "9.9.9", "deprecated": true}
@@ -274,13 +311,14 @@ async fn release_facts_are_stored_once_and_reused_offline_with_an_integrity_chec
     let mut record = ProviderSnapshotRecord {
         id: "provider_fixture".into(),
         provider_id: RELEASE_PROVIDER_ID.into(),
-        fetched_at_ms: epoch_millis() + 60_000,
+        fetched_at_ms: epoch_millis() + 120_000,
         content_sha256: receipt_hash(&payload).unwrap(),
         payload,
     };
     repository.provider_save_snapshot(&record).unwrap();
     let cached = collect_releases(&repository, &result, ReleaseMode::Cached).await;
-    assert_eq!(cached.status, "cached");
+    assert_eq!(cached.status, "collected");
+    assert!(cached.notes.is_empty());
     // Facts about packages outside this inventory are not carried along.
     assert_eq!(cached.releases.len(), 1);
     let loaded = load_policy(PolicySource::Project(&root), false).unwrap();

@@ -504,6 +504,8 @@ pub struct HttpRun<'t> {
     truncations: Vec<Truncation>,
     block_gate_passed: bool,
     stopped: bool,
+    /// `stopped` was set by a match's stop-at-first-match, not by a gate.
+    stopped_by_match: bool,
 }
 
 impl<'t> HttpRun<'t> {
@@ -542,6 +544,7 @@ impl<'t> HttpRun<'t> {
             truncations: Vec::new(),
             block_gate_passed: false,
             stopped: false,
+            stopped_by_match: false,
         }
     }
 
@@ -570,6 +573,18 @@ impl<'t> HttpRun<'t> {
 
     pub fn matches(&self) -> &[TemplateMatch] {
         &self.matches
+    }
+
+    /// The caller withholds the match the last response produced (a catch-all
+    /// soft 404): it leaves the record, and the stop it asked for is taken
+    /// back, so the requests still queued run and stop-at-first-match waits
+    /// for a match that counts. A stop a gate asked for stands.
+    pub fn withhold_last_match(&mut self) {
+        self.matches.pop();
+        if self.stopped_by_match {
+            self.stopped = false;
+            self.stopped_by_match = false;
+        }
     }
 
     /// The next request, or a reason it was skipped, or `None` when done.
@@ -948,6 +963,7 @@ impl<'t> HttpRun<'t> {
             });
             if block.stop_at_first_match || template.stop_at_first_match {
                 self.stopped = true;
+                self.stopped_by_match = true;
                 stop = true;
             }
         }

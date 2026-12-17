@@ -85,7 +85,7 @@ requests whose compressed sizes it could then compare.
 | `--config-dir` | `OXAUDIT_SERVER_CONFIG_DIR` | `~/.oxaudit-server/config` | `settings.json` and assistant sessions. |
 | `--web-root` | `OXAUDIT_SERVER_WEB_ROOT` | none | The built frontend (`dist/`). Without it only the API is served. |
 | `--token` | `OXAUDIT_SERVER_TOKEN` | generated | The access token every API call must present. |
-| `--allow-live-targets` | `OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1` | off | Serve template scans against live targets. Without it the server refuses them; local-path template scans work either way. |
+| `--allow-live-targets` | `OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1` | off | Serve template scans against live targets, image scans that pull from a registry, and advisory updates from a source the request names. Without it the server refuses all three, because each sends traffic to a destination the token holder names. Local-path template scans, local image targets (an OCI layout directory or a docker-export tarball) and advisory updates from the default source work either way. |
 | `--allow-tool-paths` | `OXAUDIT_SERVER_ALLOW_TOOL_PATHS=1` | off | Let the API change the binary-scanner settings that name programs the server runs (`binaryScannerPath`, `grypePath`, `binaryScannerRuntime`). Without it the server refuses changes to them, and refuses to reload a `settings.json` that names different programs while it runs; set them in `settings.json` in the config directory as the operator and restart the server for them to take effect. |
 
 ## Security posture
@@ -101,20 +101,29 @@ requests whose compressed sizes it could then compare.
 - Static paths are decoded before traversal checks, and symlink targets must
   remain within the configured web root; request bodies are bounded at 64 MiB.
 - Template scans against live targets are refused unless the server was
-  started with `--allow-live-targets`. Such a scan sends traffic from the
+  started with `--allow-live-targets`. So are two other requests that name a
+  destination themselves: an image scan whose target is a registry reference
+  (the server would pull the image from a registry the token holder named),
+  and an advisory database update that passes a `source` (the server would
+  fetch from a URL the token holder named). Each sends traffic from the
   server's own network position, so without this switch anyone holding the
   token could use the server to probe the network it sits in (internal
-  hosts, cloud metadata, services bound to its loopback). The refusal happens
-  before the request is validated or any target is parsed or contacted. The
-  `/env.js` bootstrap tells the GUI whether the switch is on.
+  hosts, cloud metadata, services bound to its loopback) or to pull from and
+  fetch through hosts of their choosing. Each refusal happens before the
+  request is validated or any target is parsed, any file is created or
+  anything is contacted. Local-path template scans, local image targets (an
+  OCI layout directory or a docker-export tarball) and advisory updates from
+  the default source are not refused. The `/env.js` bootstrap tells the GUI
+  whether the switch is on.
 - What the token does let a holder do, spelled out: read the local paths the
   server process can read (scan targets, imports, reports) and write exports
   and reports wherever the server process can write, outside the server's
   own configuration and data directories; with `--allow-live-targets`, it
-  can also make the server send traffic to targets the holder names. It
-  cannot make the server run a program of the holder's choosing: binary scans
-  run the executables the operator configured (or the standard tools the
-  server finds on PATH), a request that changes `binaryScannerPath`,
+  can also make the server send traffic to targets the holder names (live
+  template targets, a registry to pull from, a source to fetch advisories
+  from). It cannot make the server run a program of the holder's choosing:
+  binary scans run the executables the operator configured (or the standard
+  tools the server finds on PATH), a request that changes `binaryScannerPath`,
   `grypePath` or `binaryScannerRuntime` is refused unless the server was
   started with `--allow-tool-paths`, and so are reloading a `settings.json`
   that names different programs and writing a file into the directories the

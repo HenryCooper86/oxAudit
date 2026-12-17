@@ -581,6 +581,11 @@ fn is_member_kind(kind: &str) -> bool {
     )
 }
 
+/// One link of a member chain: `a.b`, `a["b"]`, C#'s `array_access`.
+fn is_member_access(kind: &str) -> bool {
+    is_member_kind(kind) || matches!(kind, "subscript" | "subscript_expression" | "array_access")
+}
+
 fn is_call_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -889,21 +894,109 @@ const REQUEST_INPUT_MEMBERS: &[&str] = &[
 /// Roots a strict reading accepts. `query` or `body` alone could be anything.
 const REQUEST_ROOTS: &[&str] = &["req", "request", "flask_request", "ctx"];
 
+/// Members of a request that hold a whole parsed object. A response sends
+/// those as JSON, not as a page.
+const WHOLE_REQUEST_OBJECTS: &[&str] = &[
+    "body", "query", "params", "headers", "cookies", "json", "args", "form",
+];
+
+/// One link of a member chain: a name or a literal key, or an index whose
+/// value the source does not name.
+pub(super) enum Link<'a> {
+    Named(&'a str),
+    /// `req.query[key]`: some member of the request's query. The chain is
+    /// still the request's; only the member's name is unknown.
+    Dynamic,
+}
+
+/// The links of a member chain, outermost last: `req['query'].name` ->
+/// `[Named("req"), Named("query"), Named("name")]`.
+///
+/// Read from the tree rather than the text, so a dotted and a bracket access,
+/// optional chaining and a parenthesised link are one chain. `None` where the
+/// chain is not rooted at a name: a call's result, a literal, an expression.
+pub(super) fn chain_segments<'a>(node: Node<'_>, source: &'a str) -> Option<Vec<Link<'a>>> {
+    let mut segments = Vec::new();
+    let mut current = unwrap_expression(node);
+    loop {
+        if is_member_access(current.kind()) {
+            segments.push(literal_key(current, source).map_or(Link::Dynamic, Link::Named));
+            current = unwrap_expression(member_object(current)?);
+        } else if matches!(
+            current.kind(),
+            "non_null_expression" | "await" | "await_expression"
+        ) {
+            // `req!.body`, `await req.body`: the chain continues underneath.
+            current = unwrap_expression(current.named_child(0)?);
+        } else if is_cast(current.kind()) {
+            // `req.body as any`: a cast restates the type, not the chain, and
+            // the classifier reads through it the same way.
+            current = unwrap_expression(cast_value(current)?);
+        } else if is_identifier_kind(current.kind()) {
+            segments.push(Link::Named(text(current, source)));
+            segments.reverse();
+            return Some(segments);
+        } else {
+            return None;
+        }
+    }
+}
+
+fn is_cast(kind: &str) -> bool {
+    matches!(
+        kind,
+        "cast_expression" | "type_conversion_expression" | "as_expression"
+    )
+}
+
+/// The value a cast restates the type of. TypeScript's `x as T` names no
+/// field: its value is the first child, ahead of the keyword and the type.
+fn cast_value(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("value").or_else(|| {
+        (node.kind() == "as_expression")
+            .then(|| node.named_child(0))
+            .flatten()
+    })
+}
+
+/// The chain's root and the request member it reaches: `req` and `query`
+/// for `req.query.name`, `req['query'][key]` and Koa's `ctx.request.query`.
+/// `req[key]` reaches no named member, so nothing may be guessed about it.
+fn request_member<'a, 'b>(segments: &'a [Link<'b>]) -> Option<(&'b str, &'b str, &'a [Link<'b>])> {
+    let [Link::Named(root), Link::Named(member), rest @ ..] = segments else {
+        return None;
+    };
+    if !REQUEST_ROOTS.contains(root) {
+        return None;
+    }
+    // Koa and Express both nest the raw request once more.
+    match (*member == "request", rest) {
+        (true, [Link::Named(nested), rest @ ..]) => REQUEST_INPUT_MEMBERS
+            .contains(nested)
+            .then_some((*root, *nested, rest)),
+        (true, _) => None,
+        (false, _) => REQUEST_INPUT_MEMBERS
+            .contains(member)
+            .then_some((*root, *member, rest)),
+    }
+}
+
 /// Is this member chain request text: `req.query.name`, `request.args`?
 fn is_request_input(chain: Node<'_>, source: &str) -> bool {
-    let mut text = text(chain, source)
-        .split(['.', '[', '('])
-        .map(|part| part.trim_matches(['?', ' ', '\n', '!']));
-    text.next()
-        .is_some_and(|root| REQUEST_ROOTS.contains(&root))
-        && text.next().is_some_and(|member| {
-            // Koa and Express both nest the raw request once more.
-            REQUEST_INPUT_MEMBERS.contains(&member)
-                || (member == "request"
-                    && text
-                        .next()
-                        .is_some_and(|member| REQUEST_INPUT_MEMBERS.contains(&member)))
-        })
+    chain_segments(chain, source).is_some_and(|segments| request_member(&segments).is_some())
+}
+
+/// Is this chain the request's own parsed object, as Express and Flask hand
+/// it to a handler: `req.body`, `ctx.request.query`, `request.form`, however
+/// the access is written? Not `req.query.body`, which is one value of the
+/// query, nor `req.body[key]`: a response sends the object as JSON and those
+/// as text.
+pub(super) fn is_whole_request_object(chain: Node<'_>, source: &str) -> bool {
+    let Some(segments) = chain_segments(chain, source) else {
+        return false;
+    };
+    request_member(&segments)
+        .is_some_and(|(_, member, rest)| rest.is_empty() && WHOLE_REQUEST_OBJECTS.contains(&member))
 }
 
 /// Methods whose result is text taken from the receiver.
@@ -993,11 +1086,8 @@ fn classify_with_depth(
     // `(String) names.nextElement()`. A cast restates the type of a value
     // without changing who chose it, and `unwrap_expression` cannot fold it
     // away because the type sits beside the value as a second named child.
-    if matches!(
-        kind,
-        "cast_expression" | "type_conversion_expression" | "as_expression"
-    ) {
-        if let Some(value) = node.child_by_field_name("value") {
+    if is_cast(kind) {
+        if let Some(value) = cast_value(node) {
             return classify_with_depth(value, source, function, sink_cwe, depth + 1, scope);
         }
     }
@@ -1101,8 +1191,7 @@ fn classify_with_depth(
     }
 
     // `req.body.expression` — the root decides.
-    if is_member_kind(kind) || matches!(kind, "subscript" | "subscript_expression" | "array_access")
-    {
+    if is_member_access(kind) {
         if scope.strict {
             if is_request_input(node, source) {
                 return Taint::Tainted {
@@ -1929,6 +2018,9 @@ pub fn enclosing_function<'tree>(root: Node<'tree>, offset: usize) -> Option<Nod
                 | "arrow_function"
                 | "method_definition"
                 | "function"
+                // PHP `function ($x) { ... }`; its `fn($x) => ...` is the
+                // `arrow_function` above.
+                | "anonymous_function"
                 // Ruby
                 | "method"
                 | "singleton_method"
@@ -2545,6 +2637,103 @@ mod tests {
     fn taint_for_cwe(source: &str, language: &str, needle: &str, cwe: Option<&str>) -> Taint {
         let offset = source.find(needle).expect("needle present in fixture");
         syntax::parse(source, language).taint_at(source, offset, cwe, Scope::default())
+    }
+
+    /// The reading the gated rules use: is this provably the text a request
+    /// carried?
+    fn strict_taint_of(source: &str, language: &str, needle: &str) -> Taint {
+        let offset = source.find(needle).expect("needle present in fixture");
+        syntax::parse(source, language).taint_at(source, offset, None, Scope::strict())
+    }
+
+    #[test]
+    fn a_bracket_chain_is_the_same_request_member_as_a_dotted_one() {
+        // `req['query']['name']` and `req.query.name` name the same value, and
+        // the strict reading saw only the dotted one, so the gated rules kept
+        // quiet about every bracket access.
+        for (language, dotted, bracketed) in [
+            ("javascript", "req.query.name", "req['query']['name']"),
+            ("javascript", "req.params.id", "req[\"params\"][\"id\"]"),
+            ("javascript", "req.headers.host", "req['headers']['host']"),
+            (
+                "javascript",
+                "req.cookies.session",
+                "req['cookies']['session']",
+            ),
+            ("javascript", "req.body.email", "req[\"body\"][\"email\"]"),
+            ("javascript", "req.query.name", "(req?.query).name"),
+            ("typescript", "req.query.name", "req!.query!.name"),
+            ("python", "request.args.name", "request.args['name']"),
+            ("python", "request.form.email", "request.form['email']"),
+            ("python", "request.headers.host", "request.headers['host']"),
+        ] {
+            let page = |value: &str| match language {
+                "python" => (
+                    format!("def page():\n    return make_response({value})\n"),
+                    "make_response(",
+                ),
+                _ => (
+                    format!("app.get('/', (req, res) => {{ res.send({value}); }});\n"),
+                    "res.send(",
+                ),
+            };
+            let (dotted_source, sink) = page(dotted);
+            let expected = strict_taint_of(&dotted_source, language, sink);
+            assert_eq!(
+                expected,
+                Taint::Tainted {
+                    origin: Origin::External
+                },
+                "{dotted}"
+            );
+            let (bracketed_source, _) = page(bracketed);
+            assert_eq!(
+                strict_taint_of(&bracketed_source, language, sink),
+                expected,
+                "{bracketed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dynamic_index_into_a_request_member_is_request_input() {
+        // `req.query[key]` is whatever the request's query holds under `key`,
+        // so it is request text whoever names the key. `req[key]` is not: no
+        // request member is named, and nothing may be guessed.
+        for (language, value) in [
+            ("javascript", "req.query[key]"),
+            ("javascript", "req['body'][key]"),
+            ("javascript", "req.query[key].toString()"),
+            ("javascript", "ctx.request.query[key]"),
+            ("typescript", "req.query[key]!.toString()"),
+            ("python", "request.args[key]"),
+            ("python", "request.form[key]"),
+        ] {
+            let (source, sink) = match language {
+                "python" => (
+                    format!("def page():\n    return make_response({value})\n"),
+                    "make_response(",
+                ),
+                _ => (
+                    format!("app.get('/', (req, res) => {{ res.send({value}); }});\n"),
+                    "res.send(",
+                ),
+            };
+            assert_eq!(
+                strict_taint_of(&source, language, sink),
+                Taint::Tainted {
+                    origin: Origin::External
+                },
+                "{value}"
+            );
+        }
+        let source = "app.get('/', (req, res) => { res.send(req[key]); });\n";
+        assert_ne!(
+            strict_taint_of(source, "javascript", "res.send("),
+            Taint::Tainted {
+                origin: Origin::External
+            }
+        );
     }
 
     // ------------------------------------------------- overwrites and branches
@@ -3416,6 +3605,25 @@ mod php_taint_tests {
                 origin: Origin::External
             }
         ));
+    }
+
+    #[test]
+    fn a_closure_is_the_function_its_parameters_belong_to() {
+        // `function ($cmd) { ... }` and `fn($cmd) => ...` are functions of
+        // their own. Unrecognised, a sink inside one had no enclosing
+        // function, so its parameter was neither a parameter nor anything else.
+        for source in [
+            "<?php\n$b = function ($cmd) { system($cmd); };\n",
+            "<?php\n$b = fn($cmd) => system($cmd);\n",
+        ] {
+            assert_eq!(
+                taint_of(source, "php", "system("),
+                Taint::Tainted {
+                    origin: Origin::Parameter
+                },
+                "{source}"
+            );
+        }
     }
 
     #[test]

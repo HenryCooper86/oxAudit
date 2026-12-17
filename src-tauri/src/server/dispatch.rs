@@ -352,6 +352,19 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 request: crate::commands::image::ImageScanRequest,
             }
             let a: Args = from_args(&args)?;
+            // A registry reference makes the server pull from a registry the
+            // token holder named: the traffic the live-target switch is about,
+            // so it is refused under the same switch, by the same test the
+            // engine uses to tell a registry from a local path, and before
+            // anything is resolved or contacted. A local target stays local.
+            if !ctx.allow_live_targets
+                && crate::binscan::registry::parse_ref(&a.request.target).is_some()
+            {
+                return Err(st_err(live_targets_refused(
+                    "pull images from a registry the request names",
+                    "Local image targets (an OCI layout directory or a docker-export tarball) are scanned without it",
+                )));
+            }
             let progress: std::sync::Arc<dyn Fn(Value) + Send + Sync> = {
                 let hub_events = ctx.events();
                 std::sync::Arc::new(move |payload: Value| {
@@ -509,13 +522,8 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 output_path: String,
             }
             let a: Args = from_args(&args)?;
-            // The server adopts its own configuration at every start, so an
-            // export written into its directories could name the programs
-            // the next start runs, or replace a database with a forged one.
-            if inside_server_directories(ctx, &a.output_path) {
-                return Err(disabled(
-                    "Exports cannot be written into the server's own configuration or data directories.",
-                ));
+            if let Some(refusal) = server_directory_refusal(ctx, &a.output_path, "Exports") {
+                return Err(refusal);
             }
             ok_st(crate::commands::reporting::write_run_export_inner(
                 &ctx.findings,
@@ -591,6 +599,16 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 source: Option<String>,
             }
             let a: Args = from_args(&args)?;
+            // A source the request names is a destination the token holder
+            // chose, so fetching from it is live-target traffic under the
+            // same switch. Checked before anything is created or opened; the
+            // default source is the operator's and needs no switch.
+            if !ctx.allow_live_targets && a.source.is_some() {
+                return Err(st_err(live_targets_refused(
+                    "update the advisory database from a source the request names",
+                    "An update from the default source works without it",
+                )));
+            }
             let path = std::path::Path::new(&a.path);
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -768,7 +786,10 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
             // the request is validated, its targets parsed, or anything is
             // resolved, opened or stored. Local-path scans are unaffected.
             if !a.request.targets.is_empty() && !ctx.allow_live_targets {
-                return Err(st_err(LIVE_TARGETS_REFUSED.into()));
+                return Err(st_err(live_targets_refused(
+                    "run template scans against live targets",
+                    "Local-path template scans work without it",
+                )));
             }
             let live_settings = ctx
                 .app
@@ -873,20 +894,10 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
 
         // ------------------------------------------------------ schedules
         "list_scan_schedules" => {
-            let store = ctx.schedules.store().map_err(st_err)?;
-            Ok(serde_json::to_value(
-                store
-                    .list()
-                    .map_err(st_err)?
-                    .into_iter()
-                    .map(|record| crate::commands::schedule::ScanScheduleStatus {
-                        next_due_at: crate::schedule_store::next_due(&record)
-                            .map(|when| when.to_rfc3339()),
-                        record,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(ser_err)?)
+            let statuses =
+                crate::commands::schedule::scan_schedule_statuses(&ctx.schedules)
+                    .map_err(st_err)?;
+            Ok(serde_json::to_value(statuses).map_err(ser_err)?)
         }
         "set_scan_schedule" => {
             #[derive(serde::Deserialize)]
@@ -1167,6 +1178,11 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 request: crate::compliance::WriteComplianceReportRequest,
             }
             let a: Args = from_args(&args)?;
+            if let Some(refusal) =
+                server_directory_refusal(ctx, &a.request.output_path, "Compliance reports")
+            {
+                return Err(refusal);
+            }
             ok_st(crate::compliance::write_compliance_report_inner(
                 &ctx.findings,
                 a.request,
@@ -1204,6 +1220,11 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
                 request: crate::findings_report::WriteFindingsReportRequest,
             }
             let a: Args = from_args(&args)?;
+            if let Some(refusal) =
+                server_directory_refusal(ctx, &a.request.output_path, "Findings reports")
+            {
+                return Err(refusal);
+            }
             ok_st(crate::findings_report::write_findings_report_inner(
                 &ctx.findings,
                 a.request,
@@ -1326,9 +1347,17 @@ pub async fn dispatch(ctx: &ServerContext, cmd: &str, args: Value) -> Result<Val
 
 // ---------------------------------------------------------------- helpers
 
-/// The refusal a live-target template scan gets from a server that was not
-/// started with live targets allowed.
-pub(crate) const LIVE_TARGETS_REFUSED: &str = "This server does not run template scans against live targets: it would send traffic from the server's network position. Start oxaudit-server with --allow-live-targets (or OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1) to allow it. Local-path template scans work without it.";
+/// The refusal a request gets from a server that was not started with live
+/// targets allowed, because it would send traffic from the server's network
+/// position to a destination the token holder named. `what` completes
+/// "does not …"; `without` says what the server still does.
+fn live_targets_refused(what: &str, without: &str) -> String {
+    format!(
+        "This server does not {what}: it would send traffic from the server's network position. \
+         Start oxaudit-server with --allow-live-targets (or OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1) \
+         to allow it. {without}."
+    )
+}
 
 /// The refusal a tool-program change gets from a server that was not started
 /// with tool paths allowed.
@@ -1468,7 +1497,20 @@ fn disabled(message: &str) -> Value {
     })
 }
 
-/// Whether an export destination sits inside the server's configuration or
+/// The refusal for a file a token holder asked the server to write — an
+/// export, a report — into the server's own configuration or data directory,
+/// or `None` when the destination is anywhere else. The server adopts its
+/// own configuration at every start, so a file written there could name the
+/// programs the next start runs, or replace a database with a forged one.
+fn server_directory_refusal(ctx: &ServerContext, destination: &str, what: &str) -> Option<Value> {
+    inside_server_directories(ctx, destination).then(|| {
+        disabled(&format!(
+            "{what} cannot be written into the server's own configuration or data directories."
+        ))
+    })
+}
+
+/// Whether a write destination sits inside the server's configuration or
 /// data directory. Resolved through its nearest existing ancestor, so a
 /// symlinked path is judged by where it lands and a directory that does not
 /// exist yet by where it would be.
@@ -1536,6 +1578,9 @@ fn ser_err<E: std::fmt::Display>(error: E) -> Value {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// The refusal a live-target template scan gets, word for word.
+    const LIVE_TARGETS_REFUSED: &str = "This server does not run template scans against live targets: it would send traffic from the server's network position. Start oxaudit-server with --allow-live-targets (or OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1) to allow it. Local-path template scans work without it.";
 
     fn test_context() -> (ServerContext, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1782,6 +1827,257 @@ mod tests {
             elsewhere["code"],
             Value::String("dataOperationFailed".into())
         );
+    }
+
+    #[tokio::test]
+    async fn report_writers_refuse_the_server_directories() {
+        let (ctx, dir) = test_context();
+        let project = dir.path().to_string_lossy();
+        // Both take their request under `request`, as the frontend's `api.ts`
+        // sends it.
+        let findings_report = |output_path: &std::path::Path| {
+            serde_json::json!({ "request": {
+                "projectPath": project,
+                "format": "json",
+                "metadata": {
+                    "title": "Findings",
+                    "includeEvidence": false,
+                    "includeDismissed": false,
+                },
+                "outputPath": output_path.to_string_lossy(),
+            } })
+        };
+        let compliance_report = |output_path: &std::path::Path| {
+            serde_json::json!({ "request": {
+                "assessmentId": "00000000-0000-0000-0000-000000000000",
+                "format": "json",
+                "metadata": {
+                    "title": "Compliance",
+                    "organization": "",
+                    "assessor": "",
+                    "classification": "",
+                    "executiveSummary": "",
+                    "includeEvidence": false,
+                    "includeReviews": false,
+                    "includeReferences": false,
+                },
+                "outputPath": output_path.to_string_lossy(),
+            } })
+        };
+        // The server adopts its configuration at every start, so a report
+        // written over `settings.json` could name the programs the next start
+        // runs; a findings report over a project with no stored runs would
+        // otherwise be written anywhere.
+        let settings = b"{\"theme\":\"dark\"}";
+        std::fs::write(ctx.settings_path(), settings).unwrap();
+        let refused = [
+            ctx.settings_path(),
+            ctx.config_dir.join("nested").join("report.json"),
+            ctx.data_dir.join("findings.sqlite3"),
+        ];
+        for command in ["write_findings_report", "write_compliance_report"] {
+            let request = |output_path: &std::path::Path| match command {
+                "write_findings_report" => findings_report(output_path),
+                _ => compliance_report(output_path),
+            };
+            for destination in &refused {
+                let error = dispatch(&ctx, command, request(destination))
+                    .await
+                    .expect_err("a report cannot be written into the server's directories");
+                assert_eq!(
+                    error["code"],
+                    "dataOperationFailed",
+                    "{command}: {}",
+                    destination.display()
+                );
+                let message = error["message"].as_str().unwrap();
+                assert!(
+                    message.contains("server's own configuration or data directories"),
+                    "{message}"
+                );
+            }
+            assert_eq!(std::fs::read(ctx.settings_path()).unwrap(), settings);
+            assert!(
+                !ctx.config_dir.join("nested").exists(),
+                "nothing was created"
+            );
+            // Anywhere else the request reaches the report writer, whose own
+            // answer — a written report, or that nothing is stored to report
+            // on — is never the directory refusal.
+            let elsewhere = dispatch(&ctx, command, request(&dir.path().join("report.json"))).await;
+            assert!(
+                elsewhere.as_ref().err().is_none_or(
+                    |error| error["code"] != Value::String("dataOperationFailed".into())
+                ),
+                "{command}: {elsewhere:?}"
+            );
+        }
+    }
+
+    /// A saved image, as `docker save` leaves it: one layer holding a BusyBox
+    /// binary, and the manifest that lists it.
+    fn saved_image(directory: &std::path::Path) -> std::path::PathBuf {
+        let layer = {
+            let mut builder = tar::Builder::new(Vec::new());
+            let body = b"\0\0BusyBox v1.36.1 (fixture)\0";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/busybox", body.as_slice())
+                .unwrap();
+            builder.into_inner().unwrap()
+        };
+        let target = directory.join("image.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&target).unwrap());
+        for (path, body) in [
+            ("layer.tar", layer),
+            (
+                "manifest.json",
+                br#"[{"Config":"config.json","RepoTags":["fixture:1"],"Layers":["layer.tar"]}]"#
+                    .to_vec(),
+            ),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, body.as_slice())
+                .unwrap();
+        }
+        builder.finish().unwrap();
+        target
+    }
+
+    #[tokio::test]
+    async fn registry_pulls_and_named_advisory_sources_need_the_live_target_switch() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut ctx, dir) = test_context();
+        let (port, connections) = counting_listener().await;
+        let sent = |before: usize| connections.load(SeqCst) - before;
+        // Every request the engines make ends at the listener: the registry
+        // and the source a request names directly, the advisory dump's
+        // default host through the proxy.
+        ctx.app.http = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+            .build()
+            .unwrap();
+        let registry_target = format!("127.0.0.1:{port}/library/busybox:latest");
+        let named_source = format!("http://127.0.0.1:{port}/dumps");
+        let image =
+            |target: &str| serde_json::json!({ "request": { "target": target, "offline": true } });
+        let advisory_path = dir.path().join("advisories.sqlite3");
+        let update = |source: Option<&str>| {
+            serde_json::json!({
+                "path": advisory_path.to_string_lossy(),
+                "ecosystems": ["Go"],
+                "source": source,
+            })
+        };
+        let runs_before = ctx.app.scan_work.snapshot().unwrap().recent.len();
+
+        // Without the switch each is refused by name, before any work starts
+        // and with nothing sent or created.
+        for (command, args, names) in [
+            (
+                "scan_image",
+                image(&registry_target),
+                "a registry the request names",
+            ),
+            (
+                "advisory_db_update",
+                update(Some(&named_source)),
+                "a source the request names",
+            ),
+        ] {
+            let error = dispatch(&ctx, command, args)
+                .await
+                .expect_err("refused without the switch");
+            let text = error.as_str().unwrap();
+            assert!(text.contains(names), "{text}");
+            assert!(text.contains("--allow-live-targets"), "{text}");
+            assert!(
+                text.contains("OXAUDIT_SERVER_ALLOW_LIVE_TARGETS=1"),
+                "{text}"
+            );
+            assert_eq!(sent(0), 0, "{command}: the refusal sent nothing");
+        }
+        assert_eq!(
+            ctx.app.scan_work.snapshot().unwrap().recent.len(),
+            runs_before,
+            "the refusal starts no work"
+        );
+        assert!(!advisory_path.exists(), "the refusal creates nothing");
+
+        // What names no destination goes through: a saved image on disk is
+        // read where it lies, and the default advisory source is the one the
+        // operator took the server for.
+        let local = saved_image(dir.path());
+        let scanned = dispatch(&ctx, "scan_image", image(&local.to_string_lossy()))
+            .await
+            .expect("a local image target needs no switch");
+        assert_eq!(
+            scanned["result"]["components"].as_array().unwrap().len(),
+            1,
+            "{scanned}"
+        );
+        assert_eq!(sent(0), 0, "a local target sends nothing");
+        let before = connections.load(SeqCst);
+        let default_source = dispatch(&ctx, "advisory_db_update", update(None)).await;
+        let text = default_source
+            .expect_err("the listener serves no advisory dump")
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.starts_with("cannot update the advisory database"),
+            "{text}"
+        );
+        assert!(sent(before) > 0, "the update reached the default source");
+
+        // With the switch both reach what the request named, and what they
+        // find there is the engines' answer rather than the server's refusal.
+        ctx.allow_live_targets = true;
+        for (command, args) in [
+            ("scan_image", image(&registry_target)),
+            ("advisory_db_update", update(Some(&named_source))),
+        ] {
+            let before = connections.load(SeqCst);
+            let text = match dispatch(&ctx, command, args).await {
+                Err(Value::String(text)) => text,
+                other => format!("{other:?}"),
+            };
+            assert!(!text.contains("--allow-live-targets"), "{command}: {text}");
+            assert!(sent(before) > 0, "{command}: the request was sent");
+        }
+    }
+
+    /// A loopback listener standing in for a live target, with the port it
+    /// listens on and its count of connections: every request reaches it and
+    /// is answered 200 with a two-byte body, whatever was asked.
+    async fn counting_listener() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (port, connections)
     }
 
     /// A server that started with grype pinned in `settings.json`, as an
@@ -2295,26 +2591,7 @@ mod tests {
 
         // A loopback listener stands in for a live target; it counts every
         // connection so the refusal can be shown to send nothing.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = connections.clone();
-        tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            while let Ok((mut socket, _)) = listener.accept().await {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = socket.read(&mut buf).await;
-                    let _ = socket
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                    let _ = socket.shutdown().await;
-                });
-            }
-        });
+        let (port, connections) = counting_listener().await;
         let live_request = serde_json::json!({"request": {
             "targets": [format!("http://127.0.0.1:{port}")],
             "authorization": {"acknowledged": true, "statement": "my lab"}

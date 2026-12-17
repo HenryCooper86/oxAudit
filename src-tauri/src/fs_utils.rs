@@ -349,24 +349,7 @@ fn tracked_source_file_roots(
         {
             continue;
         }
-        let mut parent = project_relative.parent();
-        let mut explicitly_ignored = false;
-        while let Some(directory) = parent {
-            if directory.as_os_str().is_empty() {
-                break;
-            }
-            let name = directory
-                .file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_default();
-            if ALWAYS_IGNORED.contains(&name.as_ref())
-                || ignored.iter().any(|ignored| ignored == &name)
-            {
-                explicitly_ignored = true;
-                break;
-            }
-            parent = directory.parent();
-        }
+        let explicitly_ignored = under_ignored_directory(project_relative, ignored);
         let Ok(metadata) = lexical_path.symlink_metadata() else {
             continue;
         };
@@ -375,6 +358,30 @@ fn tracked_source_file_roots(
         }
     }
     Some(roots.into_iter().collect())
+}
+
+/// Whether a path relative to the project boundary sits inside a directory
+/// the explicit ignore list names — `--ignore-dir` and the config's
+/// `ignore_dirs` match a directory by name at any depth — or one that is
+/// always left out. Only directories are consulted: the path's own file name
+/// is never a directory, so a file called `vendor` is not ignored by it.
+pub(crate) fn under_ignored_directory(project_relative: &Path, ignored: &[String]) -> bool {
+    let mut parent = project_relative.parent();
+    while let Some(directory) = parent {
+        if directory.as_os_str().is_empty() {
+            return false;
+        }
+        let name = directory
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        if ALWAYS_IGNORED.contains(&name.as_ref()) || ignored.iter().any(|ignored| ignored == &name)
+        {
+            return true;
+        }
+        parent = directory.parent();
+    }
+    false
 }
 
 /// Paths of the file and symlink entries in a `git ls-files --stage -z`
@@ -1073,7 +1080,7 @@ mod tests {
     use super::{
         collect_files, collect_source_files, collect_source_files_bounded, detect_language,
         discover_lockfiles, discover_lockfiles_bounded, read_text_file, tracked_listing_paths,
-        CollectFilesOptions, CollectionBudget, CollectionError,
+        under_ignored_directory, CollectFilesOptions, CollectionBudget, CollectionError,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1470,6 +1477,30 @@ mod tests {
                 .unwrap()
         ));
         assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn an_ignored_directory_is_matched_by_its_name_at_any_depth() {
+        let ignored = vec!["vendor".to_owned(), "node_modules".to_owned()];
+        for (path, expected) in [
+            // Named at the top and nested below other directories.
+            ("vendor/lib.js", true),
+            ("packages/node_modules/x.js", true),
+            // Always left out, whatever the ignore list says.
+            ("a/.hg/config", true),
+            ("a/.svn/entries", true),
+            // The file's own name is not a directory, and names are whole.
+            ("src/vendor", false),
+            ("vendored/lib.js", false),
+            ("src/lib.js", false),
+        ] {
+            assert_eq!(
+                under_ignored_directory(Path::new(path), &ignored),
+                expected,
+                "{path}"
+            );
+        }
+        assert!(!under_ignored_directory(Path::new("lib.js"), &ignored));
     }
 
     #[test]

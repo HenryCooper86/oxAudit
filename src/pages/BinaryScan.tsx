@@ -62,6 +62,8 @@ export function BinaryScanPage(): JSX.Element {
   const [resultOffline, setResultOffline] = useState<boolean | undefined>();
   const [operationState, setOperationState] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyReload, setHistoryReload] = useState(0);
   const [filter, setFilter] = useState<SeverityFilter>("all");
   const mountedRef = useRef(true);
   const historyRequestRef = useRef(0);
@@ -125,6 +127,7 @@ export function BinaryScanPage(): JSX.Element {
     const requestId = ++historyRequestRef.current;
     if (!requestedPath || running || (settledRevisionRef.current?.path === requestedPath && settledRevisionRef.current.revision === recoveryRevision)) return;
 
+    setHistoryError(null);
     void (async () => {
       try {
         const runs = await api.listCanonicalRuns("binary");
@@ -143,12 +146,15 @@ export function BinaryScanPage(): JSX.Element {
           label: `Saved binary results · ${restored.summary.vulnerabilities} CVEs`,
           tone: restored.summary.vulnerabilities > 0 ? "error" : "success",
         });
-      } catch {
-        // Saved history is best-effort and never blocks a new scan.
+      } catch (cause) {
+        // Saved history is best-effort and never blocks a new scan, but a
+        // persistence failure must not read as a target without saved results.
+        if (requestId !== historyRequestRef.current || !mountedRef.current) return;
+        setHistoryError(normalizeCommandError(cause).message);
       }
     })();
     return () => { historyRequestRef.current += 1; };
-  }, [path, recoveryRevision, running, setPageStatus]);
+  }, [historyReload, path, recoveryRevision, running, setPageStatus]);
 
   // cve-bin-tool's own output is the only sign of life during a first run,
   // where it downloads the CVE database before scanning anything.
@@ -213,6 +219,8 @@ export function BinaryScanPage(): JSX.Element {
     historyRequestRef.current += 1;
     setRunning(true);
     setError(null);
+    // The lookup is invalidated, so its notice must not outlive it.
+    setHistoryError(null);
     setOperationState(null);
     setProgress("");
     setNotes([]);
@@ -282,6 +290,7 @@ export function BinaryScanPage(): JSX.Element {
     setResultNotes([]);
     setOperationState(null);
     setError(null);
+    setHistoryError(null);
     setNotes([]);
     notesRef.current = [];
     clearPageStatus("binary-scan");
@@ -295,6 +304,7 @@ export function BinaryScanPage(): JSX.Element {
     historyRequestRef.current += 1;
     setRunning(true);
     setError(null);
+    setHistoryError(null);
     setProgressOperationId(scanOperationId(ownership) ?? null);
     setProgress("Refreshing the CVE database — this downloads roughly a gigabyte.");
     setPageStatus("binary-scan", { label: "Refreshing CVE database", tone: "running" });
@@ -561,6 +571,19 @@ export function BinaryScanPage(): JSX.Element {
                 Refresh CVE database
               </Button>
             ) : undefined
+          }
+        />
+      )}
+
+      {historyError && !running && !result && (
+        <InlineState
+          tone="error"
+          title="Saved binary results could not be loaded."
+          description={`${historyError} A fresh binary scan can still record new results.`}
+          action={
+            <Button type="button" variant="outline" size="md" onClick={() => setHistoryReload((value) => value + 1)}>
+              Retry loading saved results
+            </Button>
           }
         />
       )}

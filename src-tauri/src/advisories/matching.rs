@@ -333,7 +333,21 @@ pub fn query_local(
     for dep in &queryable {
         let stored_rows = db.records_for(&dep.ecosystem, &dep.name)?;
         let mut matches = Vec::new();
+        let mut matched_ids = std::collections::HashSet::new();
+        // The records of the advisory being decided, each once. Rows come
+        // ordered by advisory and then release, and a dump writes one record
+        // under each release it names, so an older dump's copy can sit beside
+        // a newer one's with another release's row between them.
+        let mut decided_id = "";
+        let mut decided_records = std::collections::HashSet::new();
         for stored in &stored_rows {
+            if decided_id != stored.id {
+                decided_id = &stored.id;
+                decided_records.clear();
+            }
+            if !decided_records.insert(&stored.record) {
+                continue;
+            }
             if let Verdict::Affected | Verdict::Undetermined = record_affects(
                 &stored.record,
                 &dep.ecosystem,
@@ -341,7 +355,11 @@ pub fn query_local(
                 &dep.version,
                 &mut notes,
             ) {
-                matches.push(stored.record.clone());
+                // The rows of one advisory can disagree, so every one is
+                // decided; a match on any of them reports the advisory, once.
+                if matched_ids.insert(stored.id.as_str()) {
+                    matches.push(stored.record.clone());
+                }
             }
         }
         if matches.is_empty() {
@@ -827,6 +845,150 @@ mod tests {
         assert!(!outcome
             .results
             .contains_key(&osv::dependency_query_key(&fixed)));
+    }
+
+    fn release_record(id: &str, ecosystem: &str, fixed: &str) -> Value {
+        serde_json::json!({
+            "id": id,
+            "affected": [{
+                "package": { "ecosystem": ecosystem, "name": "openssl" },
+                "ranges": [{ "type": "ECOSYSTEM",
+                    "events": [{"introduced": "0"}, {"fixed": fixed}] }]
+            }]
+        })
+    }
+
+    #[test]
+    fn a_matching_release_row_is_not_shadowed_by_a_bare_one() {
+        // The two rows disagree: the bare one says fixed in 1.0, the release
+        // one not until 2.0. Ordered bare first, the bare row used to be the
+        // only one evaluated, and 1.5 read as fixed for Debian 12.
+        let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+        db.insert_record(
+            "DEBIAN-CVE-2024-0002",
+            None,
+            &release_record("DEBIAN-CVE-2024-0002", "Debian", "1.0"),
+            &[("Debian".into(), "openssl".into())],
+        )
+        .unwrap();
+        db.insert_record(
+            "DEBIAN-CVE-2024-0002",
+            None,
+            &release_record("DEBIAN-CVE-2024-0002", "Debian:12", "2.0"),
+            &[("Debian:12".into(), "openssl".into())],
+        )
+        .unwrap();
+        db.finish_update(&["Debian".into()], 1, 1).unwrap();
+
+        let outcome = query_local(&db, &[distro_dependency("Debian", "1.5")]).unwrap();
+        let vulns = outcome
+            .results
+            .values()
+            .flat_map(|vulns| vulns.iter().map(|vuln| vuln.id.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(vulns, vec!["DEBIAN-CVE-2024-0002"]);
+        assert!(query_local(&db, &[distro_dependency("Debian", "2.0")])
+            .unwrap()
+            .results
+            .is_empty());
+    }
+
+    #[test]
+    fn an_advisory_is_reported_once_however_many_release_rows_match() {
+        let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+        // The same record under the bare name and a release; its GIT range is
+        // passed over before the range that matches.
+        let record = serde_json::json!({
+            "id": "DEBIAN-CVE-2024-0003",
+            "affected": [
+                { "package": { "ecosystem": "Debian:12", "name": "openssl" },
+                  "ranges": [{ "type": "GIT", "events": [{"introduced": "0"}] }] },
+                { "package": { "ecosystem": "Debian", "name": "openssl" },
+                  "ranges": [{ "type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0"}] }] }
+            ]
+        });
+        db.insert_record(
+            "DEBIAN-CVE-2024-0003",
+            None,
+            &record,
+            &[
+                ("Debian".into(), "openssl".into()),
+                ("Debian:12".into(), "openssl".into()),
+            ],
+        )
+        .unwrap();
+        // A differing copy that matches as well: reported once with the other.
+        let mut restated = release_record("DEBIAN-CVE-2024-0004", "Debian:12", "2.0");
+        restated["summary"] = serde_json::json!("as a later dump has it");
+        db.insert_record(
+            "DEBIAN-CVE-2024-0004",
+            None,
+            &release_record("DEBIAN-CVE-2024-0004", "Debian", "2.0"),
+            &[("Debian".into(), "openssl".into())],
+        )
+        .unwrap();
+        db.insert_record(
+            "DEBIAN-CVE-2024-0004",
+            None,
+            &restated,
+            &[("Debian:12".into(), "openssl".into())],
+        )
+        .unwrap();
+        db.finish_update(&["Debian".into()], 1, 1).unwrap();
+
+        let outcome = query_local(&db, &[distro_dependency("Debian", "1.5")]).unwrap();
+        let mut ids: Vec<&str> = outcome
+            .results
+            .values()
+            .flat_map(|vulns| vulns.iter().map(|vuln| vuln.id.as_str()))
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["DEBIAN-CVE-2024-0003", "DEBIAN-CVE-2024-0004"]);
+        // One decision per advisory: the repeated record's GIT range was
+        // skipped once, not once per row.
+        assert_eq!(outcome.notes.git_ranges_skipped, 1);
+    }
+
+    #[test]
+    fn a_repeated_record_is_decided_once_wherever_its_copy_sits() {
+        let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+        // One advisory, filed under the bare name and under Debian 12, with
+        // Debian 11's differing row between the two copies.
+        let repeated = serde_json::json!({
+            "id": "DEBIAN-CVE-2024-0005",
+            "affected": [
+                { "package": { "ecosystem": "Debian", "name": "openssl" },
+                  "ranges": [{ "type": "GIT", "events": [{"introduced": "0"}] }] }
+            ]
+        });
+        for ecosystem in ["Debian", "Debian:11", "Debian:12"] {
+            let record = if ecosystem == "Debian:11" {
+                release_record("DEBIAN-CVE-2024-0005", ecosystem, "2.0")
+            } else {
+                repeated.clone()
+            };
+            db.insert_record(
+                "DEBIAN-CVE-2024-0005",
+                None,
+                &record,
+                &[(ecosystem.into(), "openssl".into())],
+            )
+            .unwrap();
+        }
+        db.finish_update(&["Debian".into()], 1, 1).unwrap();
+
+        let outcome = query_local(&db, &[distro_dependency("Debian", "1.5")]).unwrap();
+        let mut ids: Vec<&str> = outcome
+            .results
+            .values()
+            .flat_map(|vulns| vulns.iter().map(|vuln| vuln.id.as_str()))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids, vec!["DEBIAN-CVE-2024-0005"]);
+        // One decision per record: the GIT range was skipped once, not once
+        // per copy.
+        assert_eq!(outcome.notes.git_ranges_skipped, 1);
     }
 
     #[test]

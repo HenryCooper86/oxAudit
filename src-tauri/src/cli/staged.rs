@@ -175,7 +175,15 @@ fn run_staged_within(args: &ScanArgs, quiet: bool, mut limits: Limits) -> CliRes
     }
 
     let started = Instant::now();
-    let entries = parse_index(&git_output(&root, &["ls-files", "--stage", "-z", "--"])?)?;
+    // Only an explicit `--ignore-dir` reaches the index, like an explicit
+    // `--max-file-size` and for the same reason: the project config's scan
+    // settings are for the working tree. It leaves out what a working-tree
+    // scan leaves out — every directory of that name, at any depth.
+    let listing = parse_index(
+        &git_output(&root, &["ls-files", "--stage", "-z", "--"])?,
+        &args.ignore_dirs,
+    )?;
+    let entries = listing.blobs;
     if entries.is_empty() {
         // An empty stage is a commit that cannot leak anything. It still
         // gets its report, so `--format json --output` leaves the document
@@ -193,7 +201,11 @@ fn run_staged_within(args: &ScanArgs, quiet: bool, mut limits: Limits) -> CliRes
     // two paths is one object and one set of findings, reported at the first
     // path git listed.
     let by_oid: HashMap<String, String> = entries.into_iter().collect();
-    let scanned = scan_blobs(&root, &by_oid, &limits, started + limits.timeout)?;
+    let mut scanned = scan_blobs(&root, &by_oid, &limits, started + limits.timeout)?;
+    // An excluded blob was not read, so it is counted with the other skips.
+    // Unlike a budget stop it is no coverage warning: the caller asked for
+    // the exclusion, and it does not change the verdict.
+    scanned.blobs_skipped += listing.ignored_blobs;
 
     let elapsed = started.elapsed();
     if !quiet && !by_oid.is_empty() {
@@ -463,15 +475,30 @@ fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
+/// What `ls-files --stage -z` names: the blobs a commit would record, each
+/// once, and how many of them sit under an ignored directory.
+#[derive(Debug)]
+struct IndexListing {
+    blobs: Vec<(String, String)>,
+    ignored_blobs: usize,
+}
+
 /// Parse `ls-files --stage -z` into (oid, path) pairs. Only stage-0 regular
 /// files are commit candidates: conflict stages, gitlinks (submodule
 /// commits), and symlinks are skipped; deletions never appear in the index.
-fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
+/// A path under a directory `ignored` names is left out the way a
+/// working-tree scan leaves it out, before the blob is deduplicated: the same
+/// blob staged elsewhere too is scanned, at its other path.
+fn parse_index(bytes: &[u8], ignored: &[String]) -> Result<IndexListing, CliError> {
     if !bytes.is_empty() && bytes.last() != Some(&0) {
         return Err(failure(UNAVAILABLE));
     }
-    let mut entries = Vec::new();
+    let mut listing = IndexListing {
+        blobs: Vec::new(),
+        ignored_blobs: 0,
+    };
     let mut seen = HashSet::new();
+    let mut ignored_oids = HashSet::new();
     let mut non_utf8 = 0usize;
     for record in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         // The header is ASCII and ends at the first tab; the path after it
@@ -503,10 +530,14 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
                 continue;
             }
         };
-        if seen.insert(oid.to_owned()) {
-            entries.push((oid.to_owned(), path.to_owned()));
+        if crate::fs_utils::under_ignored_directory(Path::new(path), ignored) {
+            ignored_oids.insert(oid.to_owned());
+            continue;
         }
-        if entries.len() >= MAX_ENTRIES {
+        if seen.insert(oid.to_owned()) {
+            listing.blobs.push((oid.to_owned(), path.to_owned()));
+        }
+        if listing.blobs.len() >= MAX_ENTRIES {
             return Err(failure(format!(
                 "staged entry budget of {MAX_ENTRIES} reached; commit in smaller pieces"
             )));
@@ -517,7 +548,13 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<(String, String)>, CliError> {
             "{non_utf8} staged path(s) are not valid UTF-8 and were not evaluated"
         )));
     }
-    Ok(entries)
+    // A blob that is also staged outside the ignored directories is scanned,
+    // so it is not one of the skipped.
+    listing.ignored_blobs = ignored_oids
+        .iter()
+        .filter(|oid| !seen.contains(*oid))
+        .count();
+    Ok(listing)
 }
 
 /// One staged blob from `cat-file --batch`, with its repository-relative
@@ -1431,8 +1468,9 @@ mod tests {
             record
         };
         assert_eq!(
-            parse_index(&record("100644", "0", b"plain.txt"))
+            parse_index(&record("100644", "0", b"plain.txt"), &[])
                 .unwrap()
+                .blobs
                 .len(),
             1
         );
@@ -1441,11 +1479,11 @@ mod tests {
         for (mode, index_stage) in [("120000", "0"), ("160000", "0"), ("100644", "2")] {
             let listing = record(mode, index_stage, b"odd-\xff-name");
             assert!(
-                parse_index(&listing).unwrap().is_empty(),
+                parse_index(&listing, &[]).unwrap().blobs.is_empty(),
                 "{mode} {index_stage}"
             );
         }
-        let error = parse_index(&record("100644", "0", b"secret-\xff.env"))
+        let error = parse_index(&record("100644", "0", b"secret-\xff.env"), &[])
             .expect_err("a staged path the scan cannot name must not disappear");
         assert_eq!(
             error.exit_code,
@@ -1460,6 +1498,73 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn an_ignored_directory_is_left_out_of_the_index_listing() {
+        let entry = |oid: &str, path: &str| format!("100644 {oid} 0\t{path}\0").into_bytes();
+        let mut listing = Vec::new();
+        let (nested, whole_name, shared) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        for (oid, path) in [
+            (BLOB, "node_modules/x.js"),
+            (BLOB, "app/lib.js"),
+            (nested.as_str(), "packages/node_modules/y.js"),
+            (whole_name.as_str(), "node_modules_extra/z.js"),
+            (shared.as_str(), "vendor/a.js"),
+            (shared.as_str(), "lib/a.js"),
+        ] {
+            listing.extend_from_slice(&entry(oid, path));
+        }
+        let ignored = vec!["node_modules".to_owned(), "vendor".to_owned()];
+        let kept = parse_index(&listing, &ignored).unwrap();
+        assert_eq!(
+            kept.blobs,
+            [
+                (BLOB.to_owned(), "app/lib.js".to_owned()),
+                (whole_name.clone(), "node_modules_extra/z.js".to_owned()),
+                // The same blob is staged under vendor/ too: scanned once,
+                // at the path that is not ignored.
+                (shared.clone(), "lib/a.js".to_owned()),
+            ]
+        );
+        assert_eq!(kept.ignored_blobs, 1, "only y.js's blob is skipped");
+        // Without the flag every blob is a candidate, at its first path.
+        let all = parse_index(&listing, &[]).unwrap();
+        assert_eq!(all.blobs.len(), 4);
+        assert_eq!(all.ignored_blobs, 0);
+        assert_eq!(all.blobs[0].1, "node_modules/x.js");
+    }
+
+    #[test]
+    fn ignore_dir_excludes_staged_blobs_and_counts_them_skipped() {
+        let root = repository();
+        let secret = "AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n";
+        for directory in ["node_modules", "app"] {
+            std::fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        stage(root.path(), "node_modules/x.js", secret);
+        stage(root.path(), "app/lib.js", "module.exports = 1;\n");
+        let path = root.path().join("staged.json");
+        // The flag leaves the directory out as a working-tree scan would:
+        // nothing under it is read or reported, and the blob is counted
+        // among the skips without making the stage unevaluated.
+        let (code, document) = staged_report(
+            root.path(),
+            &path,
+            &["--ignore-dir", "node_modules"],
+            Limits::default(),
+        );
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(document["findings"], serde_json::json!([]));
+        assert_eq!(document["summary"]["filesScanned"], 1);
+        assert_eq!(document["summary"]["filesSkipped"], 1);
+        assert_eq!(coverage_warnings(&document), Vec::<String>::new());
+        // Without the flag the same stage is scanned whole.
+        let (code, document) = staged_report(root.path(), &path, &[], Limits::default());
+        assert_eq!(code, super::super::EXIT_FINDINGS);
+        assert_eq!(document["summary"]["filesScanned"], 2);
+        assert_eq!(document["summary"]["filesSkipped"], 0);
+        assert_eq!(document["findings"][0]["filePath"], "node_modules/x.js");
     }
 
     #[cfg(unix)]

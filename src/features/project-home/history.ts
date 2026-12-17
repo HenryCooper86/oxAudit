@@ -1,6 +1,6 @@
 import { api } from "../../lib/api";
 import { errorMessage } from "../../lib/commandError";
-import { latestCompletedRun } from "../../lib/durableRuns";
+import { CANONICAL_RUNS_WINDOW, latestCompletedRun } from "../../lib/durableRuns";
 import type {
   CanonicalRun,
   RecentProject,
@@ -40,7 +40,7 @@ export async function loadProjectHome(): Promise<HomeProject[]> {
   // reports "history not loaded" rather than "no completed scan".
   const [projects, canonical] = await Promise.all([
     api.listSourceProjects(50),
-    api.listCanonicalRuns(undefined, 200),
+    api.listCanonicalRuns(undefined, CANONICAL_RUNS_WINDOW),
   ]);
   const sourceRuns = await Promise.allSettled(
     projects.map((project) => api.listSourceRuns(project.projectId, 50)),

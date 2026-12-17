@@ -5,6 +5,11 @@
 //! Every session is bounded by one overall deadline (the run timeout) and by
 //! the response cap across everything it reads, so a slow or endless peer
 //! cannot hold it open.
+//!
+//! Outcome honesty: a read that ends on a clean close or on the deadline is
+//! the response (empty when nothing arrived, which templates rely on); a
+//! read that fails is an error, never an empty answer, because a connection
+//! the peer reset may have had more to send.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -130,7 +135,8 @@ impl TlsFacts {
 /// Reads one logical banner/response (up to `max` bytes, before `deadline`),
 /// draining any immediately trailing packets arriving within a short 50 ms
 /// coalescing window so multi-packet banners are not truncated on the first
-/// syscall. A timeout with no bytes is an empty read, not an error.
+/// syscall. A timeout with no bytes is an empty read, not an error; an I/O
+/// error is one, in the first read and in the drain alike.
 async fn read_once(io: &mut Box<dyn Io>, max: usize, deadline: Instant) -> Result<Vec<u8>, String> {
     if max == 0 {
         return Ok(Vec::new());
@@ -143,30 +149,42 @@ async fn read_once(io: &mut Box<dyn Io>, max: usize, deadline: Instant) -> Resul
         Ok(Err(e)) => return Err(e.to_string()),
     }
     // Drain any immediately-queued continuation packets without blocking past
-    // 50 ms idle or the overall deadline.
+    // 50 ms idle or the overall deadline. The window closing, or a clean
+    // close, ends the response with what arrived; a failed read does not let
+    // what arrived pass for the whole answer.
     while out.len() < max {
         let want = (max - out.len()).min(buf.len());
         let drain_until = (Instant::now() + std::time::Duration::from_millis(50)).min(deadline);
         match timeout_at(drain_until, io.read(&mut buf[..want])).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e.to_string()),
         }
     }
     Ok(out)
 }
 
-/// Reads until the peer closes, `max` bytes, or `deadline`.
-async fn read_all(io: &mut Box<dyn Io>, max: usize, deadline: Instant) -> Vec<u8> {
+/// Reads until the peer closes, `max` bytes, or `deadline`. A clean close and
+/// the deadline end the read with the bytes that arrived; only an I/O error
+/// (a reset connection, for example) fails it.
+async fn read_all(io: &mut Box<dyn Io>, max: usize, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 16 * 1024];
     while out.len() < max {
         let want = (max - out.len()).min(buf.len());
         match timeout_at(deadline, io.read(&mut buf[..want])).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e.to_string()),
         }
     }
-    out
+    Ok(out)
+}
+
+/// The peer failed a read after the connection was made. What arrived before
+/// cannot be told from a complete answer, so the session is not evaluated.
+fn read_failed(error: String) -> NetFailure {
+    NetFailure::Protocol(format!("read failed: {error}"))
 }
 
 /// Runs one TCP session. The result is everything sent and received.
@@ -204,7 +222,7 @@ pub(crate) async fn execute_tcp(
                 resp.truncated |= *size > room;
                 let data = read_once(&mut io, (*size).min(room), deadline)
                     .await
-                    .map_err(|e| NetFailure::Protocol(format!("read failed: {e}")))?;
+                    .map_err(read_failed)?;
                 resp.raw.extend_from_slice(&data);
                 if let Some(n) = name {
                     resp.named.push((n.clone(), data.clone()));
@@ -215,7 +233,9 @@ pub(crate) async fn execute_tcp(
     }
     let room = cap.saturating_sub(resp.raw.len());
     let last = if spec.read_all {
-        let data = read_all(&mut io, room, deadline).await;
+        let data = read_all(&mut io, room, deadline)
+            .await
+            .map_err(read_failed)?;
         // A read that stopped at the cap may have left bytes unread.
         resp.truncated |= data.len() >= room;
         data
@@ -223,7 +243,7 @@ pub(crate) async fn execute_tcp(
         resp.truncated |= spec.read_size > room;
         read_once(&mut io, spec.read_size.min(room), deadline)
             .await
-            .unwrap_or_default()
+            .map_err(read_failed)?
     };
     if !last.is_empty() || spec.steps.iter().all(|s| matches!(s, TcpStep::Send(_))) {
         resp.raw.extend_from_slice(&last);

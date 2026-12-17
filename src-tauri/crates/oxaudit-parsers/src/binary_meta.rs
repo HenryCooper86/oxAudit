@@ -20,6 +20,17 @@ pub struct CargoAuditableCrate {
     pub source: String,
 }
 
+/// What a `cargo-auditable` payload yielded. An entry of the `packages`
+/// array with no usable name or version is left out of `crates` and counted
+/// in `unreadable`, so the list never looks complete while a crate went
+/// unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CargoAuditableInventory {
+    pub crates: Vec<CargoAuditableCrate>,
+    /// Entries with no usable name or version.
+    pub unreadable: usize,
+}
+
 /// Metadata extracted from a Windows PE `VS_VERSION_INFO` resource block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeVersionInfo {
@@ -362,36 +373,49 @@ fn macho_section<'a>(bytes: &'a [u8], target_sect: &[u8]) -> Option<&'a [u8]> {
 }
 
 /// Parse the decompressed JSON payload of a `cargo-auditable` `.dep-v0` section.
-pub fn parse_cargo_auditable_json(json_bytes: &[u8]) -> Result<Vec<CargoAuditableCrate>, String> {
+/// A payload listing more than `MAX_AUDITABLE_CRATES` packages is an error,
+/// never a list with its end cut off; an entry with no usable name or version
+/// is counted as unreadable, never dropped.
+pub fn parse_cargo_auditable_json(json_bytes: &[u8]) -> Result<CargoAuditableInventory, String> {
     let doc: Value = serde_json::from_slice(json_bytes)
         .map_err(|e| format!("cargo-auditable payload is not valid JSON: {e}"))?;
     let packages = doc
         .get("packages")
         .and_then(Value::as_array)
         .ok_or_else(|| "cargo-auditable payload has no packages array".to_string())?;
-    let mut out = Vec::with_capacity(packages.len().min(MAX_AUDITABLE_CRATES));
-    for pkg in packages.iter().take(MAX_AUDITABLE_CRATES) {
-        let Some(name) = pkg.get("name").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        let Some(version) = pkg.get("version").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        if name.is_empty() || version.is_empty() {
-            continue;
-        }
-        let source = pkg
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("crates.io")
-            .to_string();
-        out.push(CargoAuditableCrate {
-            name: name.to_string(),
-            version: version.to_string(),
-            source,
-        });
+    if packages.len() > MAX_AUDITABLE_CRATES {
+        return Err(format!(
+            "cargo-auditable payload lists more than {MAX_AUDITABLE_CRATES} packages: not read"
+        ));
     }
-    Ok(out)
+    let mut out = Vec::with_capacity(packages.len());
+    let mut unreadable = 0;
+    for pkg in packages {
+        let field = |key: &str| {
+            pkg.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        if let (Some(name), Some(version)) = (field("name"), field("version")) {
+            let source = pkg
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("crates.io")
+                .to_string();
+            out.push(CargoAuditableCrate {
+                name: name.to_string(),
+                version: version.to_string(),
+                source,
+            });
+        } else {
+            unreadable += 1;
+        }
+    }
+    Ok(CargoAuditableInventory {
+        crates: out,
+        unreadable,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -553,7 +577,9 @@ mod tests {
     #[test]
     fn parses_cargo_auditable_json_and_elf64_dep_v0_section() {
         let payload = br#"{"packages":[{"name":"openssl-sys","version":"0.9.102","source":"crates.io"},{"name":"my-app","version":"0.1.0","source":"local"}]}"#;
-        let crates = parse_cargo_auditable_json(payload).expect("valid json");
+        let inventory = parse_cargo_auditable_json(payload).expect("valid json");
+        assert_eq!(inventory.unreadable, 0);
+        let crates = inventory.crates;
         assert_eq!(crates.len(), 2);
         assert_eq!(crates[0].name, "openssl-sys");
         assert_eq!(crates[0].version, "0.9.102");
@@ -587,6 +613,42 @@ mod tests {
         elf[s2 + 32..s2 + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
 
         assert_eq!(extract_dep_v0_section(&elf), Some(payload.as_slice()));
+    }
+
+    /// A `cargo-auditable` payload listing `count` well-formed crates.
+    fn auditable_payload(count: usize) -> Vec<u8> {
+        let packages: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"name":"c{i}","version":"1.0.0"}}"#))
+            .collect();
+        format!(r#"{{"packages":[{}]}}"#, packages.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn cargo_auditable_entries_without_a_usable_name_or_version_are_counted() {
+        // An entry with nothing to name or version it cannot be asked about:
+        // counted, never dropped without a word.
+        let payload = br#"{"packages":[{"name":"openssl-sys","version":"0.9.102"},{"name":"libc","version":" "},{"version":"1.0.0"},7,{"name":"regex","version":"1.10.4"}]}"#;
+        let inventory = parse_cargo_auditable_json(payload).expect("valid json");
+        assert_eq!(inventory.unreadable, 3);
+        assert_eq!(inventory.crates.len(), 2);
+        assert_eq!(inventory.crates[0].name, "openssl-sys");
+        assert_eq!(inventory.crates[1].name, "regex");
+    }
+
+    #[test]
+    fn an_oversized_cargo_auditable_payload_is_an_error_not_a_shorter_list() {
+        let at_cap = parse_cargo_auditable_json(&auditable_payload(MAX_AUDITABLE_CRATES))
+            .expect("a payload at the cap is read in full");
+        assert_eq!(at_cap.crates.len(), MAX_AUDITABLE_CRATES);
+        assert_eq!(at_cap.unreadable, 0);
+        // Over the cap the whole payload is refused, so the scan says so
+        // instead of reporting a list with its end cut off.
+        let error = parse_cargo_auditable_json(&auditable_payload(MAX_AUDITABLE_CRATES + 1))
+            .expect_err("a payload over the cap is not read");
+        assert_eq!(
+            error,
+            "cargo-auditable payload lists more than 10000 packages: not read"
+        );
     }
 
     #[test]

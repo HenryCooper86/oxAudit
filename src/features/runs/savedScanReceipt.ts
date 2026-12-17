@@ -1,14 +1,7 @@
 import { api } from "../../lib/api";
-import { normalizedTarget } from "../../lib/durableRuns";
+import { CANONICAL_RUNS_WINDOW, normalizedTarget } from "../../lib/durableRuns";
 import type { CanonicalRun, CanonicalProjectionSection } from "../../lib/types";
 import { errorMessage } from "../../lib/commandError";
-
-/**
- * `list_canonical_runs` is capped (see `repository.rs`), so it cannot page
- * past its window. Absence from that window is absence of evidence only when
- * the window was smaller than the cap; otherwise report the window was full.
- */
-const CANONICAL_RUNS_WINDOW = 100;
 
 /** Read stored evidence by canonical run identity, restoring the latest attempt's projection first. */
 export async function readSavedScanReceipt<T extends { runId?: string }>(kind: "image" | "history" | "yara" | "template", target: string, preferredRunId?: string | null): Promise<{

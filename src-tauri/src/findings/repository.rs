@@ -2588,6 +2588,26 @@ impl FindingsRepository {
 
         let mut deleted = 0;
         for run_id in delete_ids {
+            // A source scan files its canonical graph under the id of its
+            // legacy row. The paged index goes first, as wherever a projection
+            // is replaced; the rest of the graph (artifacts, components,
+            // observations, findings, the projection and the inventory rows)
+            // follows the run through the schema's ON DELETE CASCADE, which
+            // every connection enforces (`initialize_connection`).
+            paging::clear_projection_index(&transaction, &run_id)?;
+            // A verification record hangs on its finding, not on the run, so
+            // the cascade would leave it behind, answering for a finding that
+            // no run holds.
+            transaction
+                .execute(
+                    "DELETE FROM verification_records WHERE finding_id IN \
+                     (SELECT id FROM canonical_findings WHERE run_id = ?1)",
+                    [&run_id],
+                )
+                .map_err(persistence_error)?;
+            transaction
+                .execute("DELETE FROM canonical_runs WHERE id = ?1", [&run_id])
+                .map_err(persistence_error)?;
             let changed = transaction
                 .execute(
                     "DELETE FROM scan_runs WHERE id = ?1 AND status = 'completed'",

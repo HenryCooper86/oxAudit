@@ -33,7 +33,10 @@ pub const MAX_INTERVAL_HOURS: u32 = 24 * 31;
 /// clock, tests feed it anything. A schedule is due when it is enabled and
 /// either never started or its last start is at least one interval ago.
 /// Timestamps that fail to parse count as never started — a corrupt stamp
-/// errs toward scanning, the safe direction, not toward silence.
+/// errs toward scanning, the safe direction, not toward silence — and so does
+/// a start recorded ahead of `now`: once the clock is corrected backwards,
+/// waiting out a stamp from the future would keep the schedule silent for as
+/// long as the clock had been ahead.
 pub fn due(
     schedules: &[ScheduleRecord],
     now: chrono::DateTime<chrono::Utc>,
@@ -50,8 +53,9 @@ pub fn due(
                 .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
             {
                 Some(last) => {
-                    now - last.with_timezone(&chrono::Utc)
-                        >= chrono::Duration::hours(schedule.interval_hours as i64)
+                    let last = last.with_timezone(&chrono::Utc);
+                    last > now
+                        || now - last >= chrono::Duration::hours(schedule.interval_hours as i64)
                 }
                 None => true,
             }
@@ -59,8 +63,14 @@ pub fn due(
         .collect()
 }
 
-/// When a schedule next fires, if that is knowable.
-pub fn next_due(record: &ScheduleRecord) -> Option<chrono::DateTime<chrono::Utc>> {
+/// When a schedule next fires, if that is knowable. One that is due already
+/// — its interval has passed, or its last start lies in the future because
+/// the clock moved back — fires on the scheduler's next tick, as `due` reads
+/// it, and no time further out is promised for it.
+pub fn next_due(
+    record: &ScheduleRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
     if !record.enabled {
         return None;
     }
@@ -69,7 +79,8 @@ pub fn next_due(record: &ScheduleRecord) -> Option<chrono::DateTime<chrono::Utc>
         .as_deref()
         .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
         .map(|stamp| stamp.with_timezone(&chrono::Utc))?;
-    Some(last + chrono::Duration::hours(record.interval_hours as i64))
+    let next = last + chrono::Duration::hours(record.interval_hours as i64);
+    (last <= now && next > now).then_some(next)
 }
 
 #[derive(Debug)]
@@ -85,6 +96,12 @@ impl ScheduleStore {
         }
         let connection = rusqlite::Connection::open(path)
             .map_err(|error| format!("cannot open the schedule store: {error}"))?;
+        // The scheduler stamps a start while commands edit schedules on other
+        // connections; like the findings database, a holder is waited for
+        // rather than reported as `database is locked`.
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| format!("cannot initialize the schedule store: {error}"))?;
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS scan_schedules (
@@ -193,8 +210,10 @@ impl ScheduleStore {
             .cloned())
     }
 
-    /// Record that a scan for this project actually started now.
-    pub fn mark_started(&self, project_id: &str, now: &str) -> Result<(), String> {
+    /// Record that a scan for this project actually started at `now`. `false`
+    /// when the project has no schedule: Scan now also runs for projects
+    /// without one, so there is nothing to record, not a failure.
+    pub fn mark_started(&self, project_id: &str, now: &str) -> Result<bool, String> {
         let connection = self
             .connection
             .lock()
@@ -205,10 +224,7 @@ impl ScheduleStore {
                 rusqlite::params![now, project_id],
             )
             .map_err(|error| format!("cannot update the schedule: {error}"))?;
-        if changed == 0 {
-            return Err(format!("no schedule for project {project_id}"));
-        }
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn remove(&self, project_id: &str) -> Result<(), String> {
@@ -263,6 +279,74 @@ impl ScheduleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_recorded_ahead_of_the_clock_counts_as_due() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-09-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let record = ScheduleRecord {
+            project_id: "p1".into(),
+            canonical_path: "/project".into(),
+            display_name: "Project".into(),
+            interval_hours: 24,
+            enabled: true,
+            // Stamped at 2100, say, before the clock was corrected.
+            last_started_at: Some((now + chrono::Duration::hours(1)).to_rfc3339()),
+        };
+        assert_eq!(due(std::slice::from_ref(&record), now).len(), 1);
+        // Around it the rule is unchanged: a start an interval back is due,
+        // one just written is not, and a disabled schedule never is.
+        let behind = ScheduleRecord {
+            last_started_at: Some((now - chrono::Duration::hours(24)).to_rfc3339()),
+            ..record.clone()
+        };
+        let fresh = ScheduleRecord {
+            last_started_at: Some(now.to_rfc3339()),
+            ..record.clone()
+        };
+        let disabled = ScheduleRecord {
+            enabled: false,
+            ..record.clone()
+        };
+        let future = record.last_started_at.clone();
+        let schedules = vec![behind.clone(), fresh, record, disabled];
+        assert_eq!(
+            due(&schedules, now)
+                .iter()
+                .map(|due| due.last_started_at.as_deref())
+                .collect::<Vec<_>>(),
+            vec![behind.last_started_at.as_deref(), future.as_deref()]
+        );
+    }
+
+    #[test]
+    fn opening_waits_for_a_concurrent_holder_instead_of_failing_as_locked() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("schedules.sqlite3");
+        ScheduleStore::open(&path)
+            .unwrap()
+            .upsert("p1", "/project", "Project", 24, true)
+            .unwrap();
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            holder.execute_batch("COMMIT").unwrap();
+        });
+        let reopened = ScheduleStore::open(&path).unwrap();
+        let record = reopened
+            .upsert("p2", "/other", "Other", 24, true)
+            .expect("the write waits for the holder");
+        held.join().unwrap();
+        assert_eq!(record.last_started_at, None);
+        assert_eq!(reopened.list().unwrap().len(), 2);
+        // A project without a schedule has nothing to stamp: not a failure.
+        assert!(!reopened
+            .mark_started("unscheduled", "2026-09-24T00:00:00Z")
+            .unwrap());
+        assert!(reopened.mark_started("p1", "2026-09-24T00:00:00Z").unwrap());
+    }
 
     #[test]
     fn queued_schedules_are_revalidated_after_another_scan_finishes() {
@@ -342,10 +426,24 @@ mod tests {
 
     #[test]
     fn next_due_is_computable_only_for_enabled_started_schedules() {
-        assert!(next_due(&schedule("a", 24, false, Some("2026-09-24T00:00:00Z"))).is_none());
-        assert!(next_due(&schedule("a", 24, true, None)).is_none());
-        let next = next_due(&schedule("a", 24, true, Some("2026-09-24T00:00:00Z"))).unwrap();
+        let day = chrono::Duration::hours(24);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-09-24T06:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let daily = schedule("a", 24, true, Some("2026-09-24T00:00:00Z"));
+        assert!(next_due(&schedule("a", 24, false, Some("2026-09-24T00:00:00Z")), now).is_none());
+        assert!(next_due(&schedule("a", 24, true, None), now).is_none());
+        let next = next_due(&daily, now).unwrap();
         assert_eq!(next.to_rfc3339(), "2026-09-25T00:00:00+00:00");
+        // Due already, or last started in the future: the next scheduler
+        // tick starts it, as `due` says, and no later time is promised.
+        for (record, now) in [
+            (&daily, now + day),
+            (&schedule("a", 24, true, Some("2026-09-25T00:00:00Z")), now),
+        ] {
+            assert_eq!(due(std::slice::from_ref(record), now).len(), 1);
+            assert!(next_due(record, now).is_none());
+        }
     }
 
     #[test]
@@ -389,7 +487,14 @@ mod tests {
             Some("2026-09-24T00:00:00Z")
         );
         assert_eq!(
-            next_due(&updated).unwrap().to_rfc3339(),
+            next_due(
+                &updated,
+                chrono::DateTime::parse_from_rfc3339("2026-09-24T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
+            )
+            .unwrap()
+            .to_rfc3339(),
             "2026-09-24T12:00:00+00:00"
         );
         assert_eq!(

@@ -73,6 +73,10 @@ mod engine {
         max_file_bytes, YaraPackInfo, YaraRuleSkip, ADHOC_PACK_ID, MAX_FILES, MAX_MATCH_ROWS,
     };
 
+    /// How many archives with unscanned content are named in the incomplete
+    /// reason. The rest are counted; a tree can hold many broken archives.
+    const ARCHIVES_NAMED_IN_REASON: usize = 3;
+
     fn stage(
         managed: &mut Option<oxaudit_application::ManagedRun<'_>>,
         state: RunState,
@@ -477,6 +481,37 @@ mod engine {
                 warn(&mut managed, "yara_engine_error", message.clone());
                 incomplete_reasons.push(message);
             }
+            // An archive whose raw bytes were scanned but whose members were
+            // only partly examined: matches inside were searched for
+            // partially, so its "no match" is not a statement about the
+            // nested content.
+            if !scanned.archive_gaps.is_empty() {
+                let named: Vec<String> = scanned
+                    .archive_gaps
+                    .iter()
+                    .take(ARCHIVES_NAMED_IN_REASON)
+                    .map(|gap| format!("{}: {}", gap.rel, gap.reason))
+                    .collect();
+                let mut message = format!(
+                    "{} archive(s) had content that was not scanned, so the rules were not applied to all of their nested content",
+                    scanned.archive_gaps.len()
+                );
+                if scanned.archive_gaps.len() > named.len() {
+                    message.push_str(&format!(
+                        " (first {}: {}).",
+                        named.len(),
+                        named.join("; ")
+                    ));
+                } else {
+                    message.push_str(&format!(" ({}).", named.join("; ")));
+                }
+                warn(
+                    &mut managed,
+                    "yara_archive_not_fully_scanned",
+                    message.clone(),
+                );
+                incomplete_reasons.push(message);
+            }
             if built.dropped > 0 {
                 let message = format!(
                     "More than {MAX_MATCH_ROWS} rule matches were found; {} were counted but not stored.",
@@ -515,6 +550,12 @@ mod engine {
                 notes.push(format!(
                     "{} more skipped files were counted but not listed.",
                     skipped.dropped
+                ));
+            }
+            if scanned.archive_gaps.len() > ARCHIVES_NAMED_IN_REASON {
+                notes.push(format!(
+                    "{} more archive(s) had content that was not scanned and are not listed.",
+                    scanned.archive_gaps.len() - ARCHIVES_NAMED_IN_REASON
                 ));
             }
             let incomplete = !incomplete_reasons.is_empty();
@@ -625,6 +666,8 @@ mod tests {
         $b
 }
 "#;
+    /// Text that `marker_alpha` matches.
+    const MARKER: &[u8] = b"xx-OXAUDIT-FIXTURE-ALPHA-yy";
 
     struct Quiet;
     impl crate::findings::service::ScanEventSink for Quiet {
@@ -1138,6 +1181,144 @@ rule short_secret : token {
             .unwrap()
             .unwrap();
         assert!(run.warnings.iter().any(|w| w.code == "yara_rules_skipped"));
+    }
+
+    /// A zip with `members`. Stored, a member's content is in the archive's
+    /// own bytes; deflated, it is only inside the member.
+    fn zip_with(compression: zip::CompressionMethod, members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in members {
+            writer
+                .start_file(
+                    (*name).to_string(),
+                    zip::write::SimpleFileOptions::default().compression_method(compression),
+                )
+                .unwrap();
+            std::io::Write::write_all(&mut writer, bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// A stored zip cut before its central directory: the marker is still in
+    /// the raw bytes, but no member can be extracted from what is left.
+    fn truncated_zip() -> Vec<u8> {
+        let zip = zip_with(zip::CompressionMethod::Stored, &[("inner.txt", MARKER)]);
+        let cut = zip
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory");
+        zip[..cut].to_vec()
+    }
+
+    async fn scan_with_alpha(
+        h: &Harness,
+        max_file_size_mb: Option<u32>,
+    ) -> Result<YaraScanResult, String> {
+        let rules = h.write("rules/alpha.yar", RULE_ALPHA);
+        let mut req = request(&h.dir.path().join("target"));
+        req.pack_ids = Some(vec![]);
+        req.extra_rule_paths = vec![rules.to_string_lossy().into_owned()];
+        req.max_file_size_mb = max_file_size_mb;
+        h.scan(req).await
+    }
+
+    #[tokio::test]
+    async fn a_truncated_archive_is_incomplete_and_keeps_the_matches_in_its_raw_bytes() {
+        let h = Harness::new();
+        h.write("target/partial.zip", truncated_zip());
+        h.write("target/plain.bin", b"nothing to see here");
+        let result = scan_with_alpha(&h, None).await.unwrap();
+
+        assert_eq!(result.state, "incomplete");
+        assert_eq!(result.files_scanned, 2);
+        assert_eq!(result.matches.len(), 1, "the raw bytes were still scanned");
+        assert_eq!(result.matches[0].path, "partial.zip");
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+        assert_eq!(result.incomplete_reasons.len(), 1, "{:?}", result.notes);
+        let reason = &result.incomplete_reasons[0];
+        assert!(reason.contains("partial.zip"), "{reason}");
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert!(result.notes.iter().any(|n| n == reason));
+        assert_eq!(h.run_state(&result.run_id), RunState::Incomplete);
+        let run = h
+            .repository()
+            .canonical_load_run(&RunId::parse(result.run_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(run
+            .warnings
+            .iter()
+            .any(|w| w.code == "yara_archive_not_fully_scanned"));
+    }
+
+    #[tokio::test]
+    async fn only_the_first_archives_with_unscanned_content_are_named() {
+        let h = Harness::new();
+        for i in 1..=4 {
+            h.write(&format!("target/partial-{i}.zip"), truncated_zip());
+        }
+        let result = scan_with_alpha(&h, None).await.unwrap();
+
+        assert_eq!(result.state, "incomplete");
+        assert_eq!(result.matches.len(), 4);
+        let reason = &result.incomplete_reasons[0];
+        assert!(
+            reason.starts_with("4 archive(s) had content that was not scanned"),
+            "{reason}"
+        );
+        assert!(reason.contains("(first 3: "), "{reason}");
+        for i in 1..=3 {
+            assert!(reason.contains(&format!("partial-{i}.zip:")), "{reason}");
+        }
+        assert!(!reason.contains("partial-4.zip"), "{reason}");
+        assert!(result
+            .notes
+            .iter()
+            .any(|n| n.starts_with("1 more archive(s) had content that was not scanned")));
+    }
+
+    #[tokio::test]
+    async fn a_member_over_the_extraction_budget_makes_the_archive_incomplete() {
+        let h = Harness::new();
+        // Two MiB of zeros deflate to a few KiB, so the archive itself is
+        // within the 1 MiB file limit while its member is over the
+        // per-member extraction cap that limit implies.
+        h.write(
+            "target/big.zip",
+            zip_with(
+                zip::CompressionMethod::Deflated,
+                &[("zeros.bin", &vec![0u8; 2 * 1024 * 1024])],
+            ),
+        );
+        let result = scan_with_alpha(&h, Some(1)).await.unwrap();
+
+        assert_eq!(result.state, "incomplete");
+        assert_eq!(result.files_scanned, 1);
+        assert!(result.matches.is_empty());
+        let reason = &result.incomplete_reasons[0];
+        assert!(reason.contains("big.zip"), "{reason}");
+        assert!(reason.contains("extraction cap"), "{reason}");
+        assert_eq!(h.run_state(&result.run_id), RunState::Incomplete);
+    }
+
+    #[tokio::test]
+    async fn healthy_archives_are_completed_with_the_matches_found_inside() {
+        let h = Harness::new();
+        h.write(
+            "target/healthy.zip",
+            zip_with(zip::CompressionMethod::Deflated, &[("inner.txt", MARKER)]),
+        );
+        h.write(
+            "target/empty.zip",
+            zip_with(zip::CompressionMethod::Deflated, &[]),
+        );
+        let result = scan_with_alpha(&h, None).await.unwrap();
+
+        assert_eq!(result.state, "completed", "{:?}", result.notes);
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].path, "healthy.zip!/inner.txt");
+        assert!(result.incomplete_reasons.is_empty());
+        assert_eq!(h.run_state(&result.run_id), RunState::Completed);
     }
 
     #[tokio::test]

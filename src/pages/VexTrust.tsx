@@ -17,6 +17,7 @@ export function VexTrustPage() {
   const [grantedBy, setGrantedBy] = useState("");
   const [note, setNote] = useState("");
   const [runs, setRuns] = useState<CanonicalRun[]>([]);
+  const [runsError, setRunsError] = useState<string | null>(null);
   const [runId, setRunId] = useState("");
   const [suggestions, setSuggestions] = useState<VexSuggestions | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -25,6 +26,7 @@ export function VexTrustPage() {
   const activeOperation = useRef<string | null>(null);
   const suggestionRequest = useRef(0);
   const claimsRequest = useRef(0);
+  const runsRequest = useRef(0);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -32,6 +34,7 @@ export function VexTrustPage() {
       mounted.current = false;
       suggestionRequest.current += 1;
       claimsRequest.current += 1;
+      runsRequest.current += 1;
     };
   }, []);
 
@@ -49,11 +52,15 @@ export function VexTrustPage() {
   };
 
   const refreshRuns = async () => {
+    const request = ++runsRequest.current;
+    setRunsError(null);
     try {
       const next = await api.listCanonicalRuns("dependencies");
-      if (mounted.current) setRuns(next.filter((run) => run.state === "completed"));
-    } catch {
-      // The run list is optional context; suggestions name their run.
+      if (mounted.current && request === runsRequest.current) setRuns(next.filter((run) => run.state === "completed"));
+    } catch (cause) {
+      // A run list that could not be read is not an empty one: Suggest stays
+      // unusable until it loads, so the failure is named with a retry.
+      if (mounted.current && request === runsRequest.current) setRunsError(normalizeCommandError(cause).message);
     }
   };
 
@@ -217,6 +224,12 @@ export function VexTrustPage() {
               Suggest
             </Button>
           </div>
+          {runsError && (
+            <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-warning">
+              <span>Dependency runs could not be listed: {runsError}</span>
+              <Button variant="outline" onClick={() => void refreshRuns()}>Retry listing runs</Button>
+            </div>
+          )}
         </section>
 
         {suggestions && (

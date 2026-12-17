@@ -755,18 +755,30 @@ fn scan_file_in_project_and_limit(
         .filter(|hit| secret_hit_is_reportable(&parsed, hit))
         .collect();
     if secret_hit_overflow || secret_hits.len() > max_findings {
-        return ScanFileOutcome {
-            findings: Vec::new(),
-            covered_families: if scan_secrets {
-                vec!["secret".to_string()]
-            } else {
-                Vec::new()
-            },
-            limit_error: Some(FindingLimitError::PerFile {
-                limit: max_findings,
-            }),
-            coverage_warnings: Vec::new(),
-        };
+        // Secrets are findings here too, and a file holding more of them than
+        // the budget is reported as over it, as it always was.
+        if scan_secrets {
+            return ScanFileOutcome {
+                findings: Vec::new(),
+                covered_families: vec!["secret".to_string()],
+                limit_error: Some(FindingLimitError::PerFile {
+                    limit: max_findings,
+                }),
+                coverage_warnings: Vec::new(),
+            };
+        }
+    }
+    // Nobody asked for secrets: they are read only to keep credentials out of
+    // the evidence of the other findings. Every value the bounded read reached
+    // is redacted, however many; what the file holds beyond it is not, and
+    // then the warning says where redaction stopped.
+    if scan_vulnerabilities && secret_hit_overflow {
+        coverage_warnings.push(format!(
+            "{rel}: secret scanning is off, and the file holds more secret-shaped values than \
+             were read; redaction covered only the first {}, so the evidence of a finding may \
+             contain a credential",
+            secret_hits.len()
+        ));
     }
     let secret_values = secret_redaction_values(&secret_hits);
     // Walked once, and only for a file that actually produced a finding: the
@@ -1316,6 +1328,148 @@ mod tests {
             .expect("finding limit")
             .to_string()
             .contains("narrow the scan"));
+    }
+
+    #[test]
+    fn a_secret_overflow_with_secrets_disabled_keeps_the_other_findings() {
+        // With secret scanning off, the secret pass runs only to keep
+        // credentials out of the evidence of the other findings. A file with
+        // more credentials than the budget still has its vulnerabilities. The
+        // bounded read reaches three of the four, so the warning names three.
+        let directory = tempfile::tempdir().expect("temporary source directory");
+        let path = directory.path().join("handler.py");
+        let mut source = String::from("import os\nos.system(input())\n");
+        for n in 0..4 {
+            source.push_str(&format!("k{n} = \"AKIA{n:015}A\"\n"));
+        }
+        std::fs::write(&path, &source).expect("fixture");
+
+        let outcome =
+            scan_file_with_relative_path_and_limit(&path, "handler.py", 64, false, true, 2);
+
+        assert_eq!(outcome.limit_error, None);
+        let reported: Vec<&str> = outcome
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert_eq!(reported, ["py-os-system"]);
+        assert!(
+            outcome.coverage_warnings.iter().any(|warning| {
+                warning.starts_with("handler.py:")
+                    && warning.contains("redaction covered only the first 3")
+            }),
+            "{:?}",
+            outcome.coverage_warnings
+        );
+
+        // With secrets on, the file is over budget, as it always was.
+        let outcome =
+            scan_file_with_relative_path_and_limit(&path, "handler.py", 64, true, true, 2);
+        assert_eq!(
+            outcome.limit_error,
+            Some(FindingLimitError::PerFile { limit: 2 })
+        );
+        assert!(outcome.findings.is_empty());
+    }
+
+    #[test]
+    fn a_file_full_of_credentials_keeps_its_vulnerability_when_secrets_are_off() {
+        // The bounded read reaches `MAX + 1` values, and every one it reaches
+        // is redacted: a warning that redaction stopped would be false. Past
+        // that, the warning says where redaction stopped.
+        let credentials = super::MAX_FINDINGS_PER_FILE + 1;
+        for (unreached, redacted) in [(0_usize, None), (1, Some(credentials))] {
+            let directory = tempfile::tempdir().expect("temporary source directory");
+            let path = directory.path().join("handler.py");
+            let mut source = String::from("import os\nos.system(input())\n");
+            for n in 0..super::MAX_FINDINGS_PER_FILE + 1 + unreached {
+                source.push_str(&format!("k{n} = \"AKIA{n:015}A\"\n"));
+            }
+            std::fs::write(&path, &source).expect("fixture");
+
+            let outcome = scan_file_with_relative_path(&path, "handler.py", 1024, false, true);
+
+            assert_eq!(outcome.limit_error, None);
+            assert!(outcome
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "py-os-system"));
+            let warning = outcome.coverage_warnings.iter().find(|warning| {
+                warning.starts_with("handler.py:")
+                    && warning.contains("redaction covered only the first")
+            });
+            assert_eq!(
+                warning.is_some(),
+                redacted.is_some(),
+                "{:?}",
+                outcome.coverage_warnings
+            );
+            if let (Some(warning), Some(redacted)) = (warning, redacted) {
+                assert!(
+                    warning.contains(&format!("only the first {redacted}")),
+                    "{warning}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "grammar-php")]
+    #[test]
+    fn a_php_closure_parameter_reaching_a_shell_sink_is_reported() {
+        let directory = tempfile::tempdir().expect("temporary source directory");
+        let path = directory.path().join("index.php");
+        for source in [
+            "<?php\n$b = function ($cmd) { system($cmd); };\n",
+            "<?php\n$b = fn($cmd) => system($cmd);\n",
+        ] {
+            std::fs::write(&path, source).expect("fixture");
+            let findings =
+                scan_file_with_relative_path(&path, "index.php", 64, false, true).findings;
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "php-shell"),
+                "{source}"
+            );
+        }
+        // The closure's parameter is its own, and a sink it never reaches
+        // is given a constant.
+        std::fs::write(&path, "<?php\n$b = function ($cmd) { system('ls'); };\n").expect("fixture");
+        assert!(
+            scan_file_with_relative_path(&path, "index.php", 64, false, true)
+                .findings
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "grammar-javascript")]
+    #[test]
+    fn a_bracketed_request_value_is_judged_like_a_dotted_one() {
+        let directory = tempfile::tempdir().expect("temporary source directory");
+        let path = directory.path().join("app.js");
+        for source in [
+            "app.get('/', (req, res) => { res.send(req['query']['name']); });\n",
+            "app.get('/', (req, res) => { res.send((req.query.name)); });\n",
+        ] {
+            std::fs::write(&path, source).expect("fixture");
+            let findings = scan_file_with_relative_path(&path, "app.js", 64, false, true).findings;
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "js-reflected-xss"),
+                "{source}"
+            );
+        }
+        for source in [
+            "app.get('/', (req, res) => { res.send(req[\"body\"]); });\n",
+            "app.get('/', (req, res) => { res.send(req['body']); });\n",
+            "app.get('/', (req, res) => { res.send((req.body)); });\n",
+        ] {
+            std::fs::write(&path, source).expect("fixture");
+            let findings = scan_file_with_relative_path(&path, "app.js", 64, false, true).findings;
+            assert!(findings.is_empty(), "{source}: {findings:?}");
+        }
     }
 
     #[test]

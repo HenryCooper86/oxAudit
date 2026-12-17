@@ -20,7 +20,7 @@ import { ToolPage } from "../components/workbench/ToolPage";
 import { api } from "../lib/api";
 import { errorMessage, normalizeCommandError } from "../lib/commandError";
 import { resolveRuntimeProject } from "../lib/assistantSessions";
-import { latestCompletedRun, normalizedTarget } from "../lib/durableRuns";
+import { CANONICAL_RUNS_WINDOW, latestCompletedRun, normalizedTarget } from "../lib/durableRuns";
 import { fmtDate } from "../lib/format";
 import { useAppStore, useToastStore } from "../lib/stores";
 import type { CanonicalRun, DependencyScanResult, LockfileInfo, Vulnerability, ResultPageQuery } from "../lib/types";
@@ -144,10 +144,17 @@ export function DepsScanPage() {
     setHistoryError(null);
     void (async () => {
       try {
-        const runs = await api.listCanonicalRuns("dependencies");
+        const runs = await api.listCanonicalRuns("dependencies", CANONICAL_RUNS_WINDOW);
         if (requestId !== historyRequestRef.current) return;
         const saved = latestCompletedRun(runs, "dependencies", requestedPath);
         if (!saved) {
+          if (runs.length >= CANONICAL_RUNS_WINDOW) {
+            // The window was full, so the project's run may be older than the
+            // newest ones: a truncated history, not a known-empty one.
+            setHistoryStatus("error");
+            setHistoryError(`Only the most recent ${runs.length} dependency runs were checked; an older saved result for this project may exist.`);
+            return;
+          }
           setHistoryStatus("empty");
           return;
         }

@@ -3,9 +3,10 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use oxaudit_nuclei::model::TlsVersion;
-use oxaudit_nuclei::{Protocol, SslProbeSpec};
+use oxaudit_nuclei::{Protocol, SslProbeSpec, TcpResponseData, TcpSessionSpec, TcpStep};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -13,6 +14,7 @@ use tokio::net::TcpListener;
 use super::support::*;
 use crate::livenet::limits::LiveLimits;
 use crate::livenet::ssl::{execute_ssl, versions_for};
+use crate::livenet::tcp::execute_tcp;
 use crate::livenet::NetFailure;
 
 /// A line-protocol server: answers `PING\r\n` with a banner, records what it
@@ -111,6 +113,210 @@ async fn a_tcp_response_cut_at_the_cap_is_partly_evaluated() {
             .any(|skipped| skipped.reason.contains("cut at the 1024-byte cap")),
         "{out:?}"
     );
+}
+
+/// What a test peer does once it has read the request.
+#[derive(Clone, Copy)]
+enum AfterRead {
+    /// `FIN`: the clean close of a server that has said all it will say.
+    Close,
+    /// An abortive close (`SO_LINGER` of zero): the peer's close is an RST,
+    /// so the client's read fails rather than seeing a clean close.
+    Reset,
+    /// Neither close nor answer for a while: the client's read ends on its
+    /// own window, not on anything the peer did.
+    Hold(Duration),
+}
+
+/// A loopback peer: reads one request, sends `reply` (when non-empty), then
+/// does `after`. Records what it read.
+async fn peer(reply: &'static [u8], after: AfterRead) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let record = got.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let record = record.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                record.lock().expect("lock").extend_from_slice(&buf[..n]);
+                if !reply.is_empty() {
+                    let _ = sock.write_all(reply).await;
+                }
+                match after {
+                    AfterRead::Close => {
+                        let _ = sock.shutdown().await;
+                    }
+                    AfterRead::Reset => {
+                        let _ = sock.set_zero_linger();
+                    }
+                    AfterRead::Hold(hold) => {
+                        tokio::time::sleep(hold).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+                drop(sock);
+            });
+        }
+    });
+    (addr, got)
+}
+
+fn session(port: u16, read_all: bool) -> TcpSessionSpec {
+    TcpSessionSpec {
+        request_index: 0,
+        host: "127.0.0.1".into(),
+        port,
+        tls: false,
+        steps: vec![TcpStep::Send(b"PING\r\n".to_vec())],
+        read_size: 64,
+        read_all,
+        payload_values: Vec::new(),
+    }
+}
+
+fn ping_template(id: &str, read_all: bool) -> crate::livenet::run::LiveTemplate {
+    let read_all = if read_all { "    read-all: true\n" } else { "" };
+    template(
+        id,
+        &format!(
+            concat!(
+                "tcp:\n  - host:\n      - \"{{{{Hostname}}}}\"\n",
+                "    inputs:\n      - data: \"50494e470d0a\"\n        type: hex\n        read: 64\n",
+                "{read_all}",
+                "    matchers:\n      - type: word\n        words: [\"PONG oxaudit-tcp\"]\n"
+            ),
+            read_all = read_all,
+        ),
+    )
+}
+
+/// A peer that accepts the connection and then resets it has answered
+/// nothing: the check is not evaluated and names the read error, and the
+/// bytes that never arrived cannot be read as "no match".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_connection_is_not_evaluated_as_an_empty_answer() {
+    let (addr, got) = peer(b"", AfterRead::Reset).await;
+    let target = format!("127.0.0.1:{}", addr.port());
+    let out = run(
+        &[ping_template("reset", false)],
+        std::slice::from_ref(&target),
+        fast_limits(),
+        plain_deps(),
+    )
+    .await;
+    assert_eq!(got.lock().expect("lock").as_slice(), b"PING\r\n");
+    assert_eq!(out.requests_sent, 1, "{out:?}");
+    assert_eq!(out.evaluated, 0, "{out:?}");
+    assert!(out.matches.is_empty(), "{out:?}");
+    let row = out
+        .not_evaluated
+        .iter()
+        .find(|n| n.template_id == "reset")
+        .expect("a not-evaluated row");
+    assert_eq!(row.target, target);
+    assert_eq!(row.protocol, Some(Protocol::Tcp));
+    assert!(
+        row.reason.contains("exchange failed: read failed") && row.reason.contains("reset"),
+        "{}",
+        row.reason
+    );
+    let (_, reason) = out
+        .unreachable_targets
+        .first()
+        .expect("the target answered nothing");
+    assert!(reason.contains("read failed"), "{reason}");
+}
+
+/// The same reset under `read-all`: the bytes read before it are not an
+/// answer either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_during_read_all_is_not_evaluated_as_an_empty_answer() {
+    let (addr, _) = peer(b"PONG oxaudit-tcp\r\n", AfterRead::Reset).await;
+    let target = format!("127.0.0.1:{}", addr.port());
+    let out = run(
+        &[ping_template("reset-all", true)],
+        std::slice::from_ref(&target),
+        fast_limits(),
+        plain_deps(),
+    )
+    .await;
+    assert_eq!(out.evaluated, 0, "{out:?}");
+    assert!(out.matches.is_empty(), "{out:?}");
+    let row = out
+        .not_evaluated
+        .iter()
+        .find(|n| n.template_id == "reset-all")
+        .expect("a not-evaluated row");
+    assert!(
+        row.reason.contains("exchange failed: read failed"),
+        "{}",
+        row.reason
+    );
+}
+
+/// A server that closes cleanly without sending anything has answered "no
+/// banner": evaluated, with an empty response, and no match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_close_without_a_banner_is_an_evaluated_empty_answer() {
+    let (addr, got) = peer(b"", AfterRead::Close).await;
+    let target = format!("127.0.0.1:{}", addr.port());
+    let out = run(
+        &[ping_template("silent", false)],
+        std::slice::from_ref(&target),
+        fast_limits(),
+        plain_deps(),
+    )
+    .await;
+    assert_eq!(got.lock().expect("lock").as_slice(), b"PING\r\n");
+    assert_eq!(out.evaluated, 1, "{out:?}");
+    assert_eq!(out.requests_sent, 1);
+    assert!(out.matches.is_empty(), "{out:?}");
+    assert!(out.not_evaluated.is_empty(), "{out:?}");
+    assert!(out.unreachable_targets.is_empty(), "{out:?}");
+    assert!(out.incomplete_reasons.is_empty(), "{out:?}");
+}
+
+/// A banner that arrives and is followed by a reset is not an answer either,
+/// whichever read the reset lands in: the session fails instead of handing
+/// the matcher the start of the response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_after_a_partial_banner_fails_the_session_in_every_read() {
+    let resolver = StubResolver::default();
+    for read_all in [false, true] {
+        let (addr, _) = peer(b"PONG oxa", AfterRead::Reset).await;
+        let targets = [format!("127.0.0.1:{}", addr.port())];
+        let net = net(&targets, fast_limits(), &resolver).await;
+        let failure = execute_tcp(&net, &session(addr.port(), read_all))
+            .await
+            .expect_err("the reset must fail the session");
+        assert!(
+            matches!(&failure, NetFailure::Protocol(m) if m.starts_with("read failed:")),
+            "read-all: {read_all}: {failure:?}"
+        );
+    }
+}
+
+/// The deliberate endings keep their answers: a clean close and a read that
+/// ran out of its window both hand back the bytes that arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_close_or_a_closed_read_window_keeps_the_bytes_that_arrived() {
+    let resolver = StubResolver::default();
+    for (after, read_all) in [
+        (AfterRead::Close, true),
+        (AfterRead::Hold(Duration::from_millis(500)), false),
+    ] {
+        let (addr, _) = peer(b"PONG oxaudit-tcp\r\n", after).await;
+        let targets = [format!("127.0.0.1:{}", addr.port())];
+        let net = net(&targets, fast_limits(), &resolver).await;
+        let resp: TcpResponseData = execute_tcp(&net, &session(addr.port(), read_all))
+            .await
+            .expect("an answer");
+        assert_eq!(resp.raw, b"PONG oxaudit-tcp\r\n", "read-all: {read_all}");
+        assert!(!resp.truncated);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

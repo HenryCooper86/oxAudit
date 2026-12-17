@@ -602,6 +602,7 @@ fn extract_cramfs(
             budget,
             total,
             out,
+            visited: std::collections::HashSet::new(),
         },
         root.offset as usize,
         root.size as usize,
@@ -646,6 +647,8 @@ struct CramfsWalk<'a, 'visitor> {
     budget: &'a ExtractBudget,
     total: &'a mut u64,
     out: &'a mut Extraction<'visitor>,
+    /// Directory record regions already walked, as (offset, size).
+    visited: std::collections::HashSet<(u32, u32)>,
 }
 
 fn walk_cramfs_dir(
@@ -660,6 +663,18 @@ fn walk_cramfs_dir(
         return;
     };
     if end > bytes.len() || offset > end {
+        return;
+    }
+    // A directory is the region its records occupy, whatever it is named.
+    // Two names for one region make a cycle that the depth guard alone
+    // walks once per path to it — two records a level is 2^32 walks — so a
+    // region is walked once and a repeat is reported. Empty directories
+    // share no records and are not tracked.
+    if size > 0 && !walk.visited.insert((offset as u32, size as u32)) {
+        walk.out.stats.stopped.get_or_insert_with(|| {
+            "cramfs directory reached again under another name (cyclic image); the repeat was not walked"
+                .into()
+        });
         return;
     }
     let mut cursor = offset;
@@ -830,31 +845,39 @@ fn extract_rpm(
     };
     // The payload's own magic says which codec; an unrecognized magic means
     // uncompressed cpio, which is what very old packages carry.
-    let plain = match archive_kind(&payload[..payload.len().min(512)]) {
-        Some(ArchiveKind::Gzip) => {
-            decompress(&mut flate2::read::GzDecoder::new(payload), budget, out)
-        }
-        Some(ArchiveKind::Bzip2) => {
-            decompress(&mut bzip2::read::BzDecoder::new(payload), budget, out)
-        }
-        Some(ArchiveKind::Xz) => {
-            decompress(&mut liblzma::read::XzDecoder::new(payload), budget, out)
-        }
-        Some(ArchiveKind::Zstd) => {
-            let Ok(mut decoder) = zstd::stream::read::Decoder::new(payload) else {
-                // Named an RPM with a zstd payload that will not open: none
-                // of the payload was examined.
-                out.stats.skipped_unreadable += 1;
-                return;
-            };
-            decompress(&mut decoder, budget, out)
-        }
-        _ => Some(payload.to_vec()),
-    };
+    // An uncompressed payload is read in place: copying it would allocate
+    // its full size before any budget is consulted. The compressed forms
+    // own what they expand to.
+    let owned = |expanded: Vec<u8>| std::borrow::Cow::<[u8]>::Owned(expanded);
+    let plain: Option<std::borrow::Cow<'_, [u8]>> =
+        match archive_kind(&payload[..payload.len().min(512)]) {
+            Some(ArchiveKind::Gzip) => {
+                decompress(&mut flate2::read::GzDecoder::new(payload), budget, out).map(owned)
+            }
+            Some(ArchiveKind::Bzip2) => {
+                decompress(&mut bzip2::read::BzDecoder::new(payload), budget, out).map(owned)
+            }
+            Some(ArchiveKind::Xz) => {
+                decompress(&mut liblzma::read::XzDecoder::new(payload), budget, out).map(owned)
+            }
+            Some(ArchiveKind::Zstd) => {
+                let Ok(mut decoder) = zstd::stream::read::Decoder::new(payload) else {
+                    // Named an RPM with a zstd payload that will not open: none
+                    // of the payload was examined.
+                    out.stats.skipped_unreadable += 1;
+                    return;
+                };
+                decompress(&mut decoder, budget, out).map(owned)
+            }
+            _ => Some(std::borrow::Cow::Borrowed(payload)),
+        };
     let Some(cpio) = plain else {
         return;
     };
-    let retained = cpio.capacity();
+    let retained = match &cpio {
+        std::borrow::Cow::Owned(expanded) => expanded.capacity(),
+        std::borrow::Cow::Borrowed(_) => 0,
+    };
     out.retain(retained);
     extract_cpio(container, &cpio, depth, budget, total, out);
     out.release(retained);
@@ -1769,7 +1792,6 @@ mod tests {
         std::io::Write::write_all(&mut encoder, bytes).expect("gzip write");
         encoder.finish().expect("gzip finish")
     }
-
     fn zip_with(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, bytes) in members {
@@ -2989,7 +3011,8 @@ mod squashfs_tests {
     /// bytes.
     fn cpio_entry(name: &str, mode: u32, data: &[u8]) -> Vec<u8> {
         let name_field = format!("{name}\0").into_bytes();
-        let header = format!(
+        let header =
+            format!(
             "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
             1, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name_field.len(), 0
         );
@@ -3006,8 +3029,8 @@ mod squashfs_tests {
     fn rpm_with_payload(payload: &[u8]) -> Vec<u8> {
         let mut rpm = vec![0xedu8, 0xab, 0xee, 0xdb];
         rpm.extend_from_slice(&[0; 92]); // rest of the 96-byte lead
-        // Signature header: 1 index entry (16 bytes) + 5 data bytes, padded
-        // by 3 to the 8-byte boundary.
+                                         // Signature header: 1 index entry (16 bytes) + 5 data bytes, padded
+                                         // by 3 to the 8-byte boundary.
         let mut sig_hdr = [0u8; 16];
         sig_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
         sig_hdr[8..12].copy_from_slice(&1u32.to_be_bytes());
@@ -3044,11 +3067,32 @@ mod squashfs_tests {
     }
 
     #[test]
+    fn an_uncompressed_rpm_payload_is_read_in_place() {
+        let payload = cpio_entry("TRAILER!!!", 0, b"");
+        let rpm = rpm_with_payload(&payload);
+        let extracted = extract("plain.rpm", &rpm, &ExtractBudget::default());
+        assert!(extracted.members.is_empty());
+        assert!(
+            extracted.stats.stopped.is_none(),
+            "{:?}",
+            extracted.stats.stopped
+        );
+        assert!(
+            extracted.stats.peak_retained_bytes < payload.len() as u64,
+            "the payload was copied in full: {}",
+            extracted.stats.peak_retained_bytes
+        );
+    }
+    #[test]
     fn an_rpm_payload_cut_short_of_its_trailer_is_reported_as_stopped() {
         // The one member is still extracted; what would have followed is not
         // evidence of anything.
         let payload = cpio_entry("./usr/lib/libcrypto.so.3", 0o100755, &busybox());
-        let extracted = extract("cut.rpm", &rpm_with_payload(&payload), &ExtractBudget::default());
+        let extracted = extract(
+            "cut.rpm",
+            &rpm_with_payload(&payload),
+            &ExtractBudget::default(),
+        );
         assert_eq!(paths(&extracted), vec!["cut.rpm!/usr/lib/libcrypto.so.3"]);
         assert_eq!(
             extracted.stats.stopped.as_deref(),
@@ -3206,5 +3250,50 @@ mod cramfs_tests {
         image[16] = b'X';
         let extracted = extract("liar.cramfs", &image, &ExtractBudget::default());
         assert!(extracted.members.is_empty());
+    }
+
+    /// A CramFS image whose root directory lists the root's own record
+    /// region twice, under two names: every level reaches both aliases
+    /// again, which under the depth guard alone is 2^32 walks.
+    fn cyclic_image() -> Vec<u8> {
+        const DIRECTORY: u32 = 0o40755;
+        const ROOT_AT: u32 = 76;
+        const SIZE: u32 = 32;
+        // mode:16 uid:16, size:24 gid:8, namelen:6 offset:26 (offset in
+        // four-byte units).
+        let inode = |namelen: u32| -> [u8; 12] {
+            let mut out = [0u8; 12];
+            out[0..4].copy_from_slice(&DIRECTORY.to_le_bytes());
+            out[4..8].copy_from_slice(&SIZE.to_le_bytes());
+            out[8..12].copy_from_slice(&((ROOT_AT / 4) << 6 | namelen).to_le_bytes());
+            out
+        };
+        let mut image = vec![0u8; 76 + 2 * 16];
+        image[0..4].copy_from_slice(&[0x45, 0x3d, 0xcd, 0x28]);
+        image[16..32].copy_from_slice(b"Compressed ROMFS");
+        image[64..76].copy_from_slice(&inode(0));
+        for (index, name) in [b"a\0\0\0", b"b\0\0\0"].iter().enumerate() {
+            let at = 76 + index * 16;
+            image[at..at + 12].copy_from_slice(&inode(1));
+            image[at + 12..at + 16].copy_from_slice(&name[..]);
+        }
+        image
+    }
+
+    #[test]
+    fn a_cyclic_cramfs_directory_graph_is_walked_once_and_reported() {
+        let image = cyclic_image();
+        assert_eq!(
+            crate::filetype::archive_kind(&image),
+            Some(crate::filetype::ArchiveKind::Cramfs)
+        );
+        let extracted = extract("cycle.cramfs", &image, &ExtractBudget::default());
+        assert!(extracted.members.is_empty());
+        let stopped = extracted
+            .stats
+            .stopped
+            .as_deref()
+            .expect("the repeat is reported");
+        assert!(stopped.contains("cramfs directory"), "{stopped}");
     }
 }

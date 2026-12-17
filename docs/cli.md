@@ -152,7 +152,7 @@ repository and defaults to the current directory.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--staged` | off | Scan the staged Git index — what a commit would record — for secrets instead of the working tree. In memory only, so `--format` is limited to `text` and `json`, and `--fail-on` defaults to `high`. The rule-pack flags are refused (exit 2), an explicit `--max-file-size` raises the blob cap, and a scan that could not evaluate the whole stage exits 3. Intended for pre-commit hooks; see [`hook`](#hook) |
+| `--staged` | off | Scan the staged Git index — what a commit would record — for secrets instead of the working tree. In memory only, so `--format` is limited to `text` and `json`, and `--fail-on` defaults to `high`. The rule-pack flags are refused (exit 2), an explicit `--max-file-size` raises the blob cap, an explicit `--ignore-dir` leaves those paths out of the index and counts them as skipped, and a scan that could not evaluate the whole stage exits 3. Intended for pre-commit hooks; see [`hook`](#hook) |
 | `--format <FORMAT>` | `text` | Output format |
 | `--show-dismissed` | off | Text output only: also list findings dismissed by a review or by project policy, each with its state, expiry and reason. Without it they are counted on one line and left out of the totals. JSON and SARIF always carry them |
 | `-o`, `--output <FILE>` | stdout | Write the report here |
