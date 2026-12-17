@@ -165,7 +165,8 @@ export function SourceScanPage(): JSX.Element {
   const [operationRetry, setOperationRetry] = useState<
     | { kind: "scan" }
     | { kind: "save" }
-    | { kind: "loadRun"; runId: string }
+    // `done` is announced to screen readers once that reload succeeds.
+    | { kind: "loadRun"; runId: string; done?: string }
     | null
   >(null);
   const [cancelled, setCancelled] = useState(false);
@@ -644,30 +645,19 @@ export function SourceScanPage(): JSX.Element {
     if (cancellingRef.current) return;
     cancellingRef.current = true;
     setCancelling(true);
-    try {
-      await cancelActiveScan();
-      const active = useScanWorkStore.getState().active;
-      if (active?.cancelling) {
-        push("info", "Cancelling scan…");
-        return;
-      }
-      // `cancelActiveScan` declined to cancel because the backend already
-      // settled this work; the in-flight scan promise publishes the settled
-      // result rather than a cancellation.
-      if (active?.terminalStatus) {
-        cancellingRef.current = false;
-        setCancelling(false);
-        return;
-      }
-      throw new Error("Cancellation unavailable");
-    } catch {
-      cancellingRef.current = false;
-      setCancelling(false);
-      push("error", "The scan could not be cancelled.");
+    const outcome = await cancelActiveScan();
+    if (outcome === "requested") {
+      push("info", "Cancelling scan…");
+      return;
     }
+    // The run publishes its own outcome: nothing was active, the backend had
+    // already settled it, or the request failed and it keeps going.
+    cancellingRef.current = false;
+    setCancelling(false);
+    if (outcome === "failed") push("error", "The scan could not be cancelled.");
   };
 
-  const loadRun = async (runId: string, forceReload = false) => {
+  const loadRun = async (runId: string, forceReload = false, done?: string) => {
     if (running || (runId === run?.runId && !forceReload)) return;
     const generation = ++runLoadGenerationRef.current;
     setLoadingRunId(runId);
@@ -679,6 +669,7 @@ export function SourceScanPage(): JSX.Element {
       if (project && loaded.projectId !== project.projectId) throw new Error("Saved source run belongs to a different project.");
       if (generation !== runLoadGenerationRef.current) return;
       restoreMetadata(loaded);
+      if (done) setReviewAnnouncement(done);
       setSelectedFingerprint(null);
     } catch (error) {
       if (generation === runLoadGenerationRef.current) {
@@ -725,6 +716,32 @@ export function SourceScanPage(): JSX.Element {
     }
   };
 
+  /**
+   * Reload the run after its reviews were recorded. They are already saved by
+   * then, so a failure here is reported as a refresh failure with its own
+   * Retry and never as a failed review. Returns what was loaded, or `null`.
+   * `done` is what the caller announces when the refresh succeeds; the Retry
+   * keeps it and announces it once its own reload succeeds, so the last thing
+   * a screen reader hears is the outcome and not the failure before it.
+   */
+  const refreshAfterReview = async (
+    runId: string,
+    generation: number,
+    couldNotLoad: string,
+    done: string,
+  ): Promise<SourceRunMetadata | null> => {
+    try {
+      return await api.loadSourceRunMetadata(runId);
+    } catch (error) {
+      if (generation === runLoadGenerationRef.current) {
+        const normalized = normalizeCommandError(error);
+        setOperationError({ ...normalized, message: couldNotLoad });
+        setOperationRetry(normalized.retryable ? { kind: "loadRun", runId, done } : null);
+      }
+      return null;
+    }
+  };
+
   const saveReview = async (request: ReviewRequest) => {
     if (!run || savingReview) return;
     const requestedRunId = run.runId, generation = runLoadGenerationRef.current;
@@ -736,24 +753,18 @@ export function SourceScanPage(): JSX.Element {
       await api.saveFindingReview(request);
       if (generation !== runLoadGenerationRef.current) return;
       push("success", "Review saved.");
-      let refreshed: SourceRunMetadata;
-      try {
-        refreshed = await api.loadSourceRunMetadata(run.runId);
-      } catch (error) {
-        if (generation !== runLoadGenerationRef.current) return;
-        const normalized = normalizeCommandError(error);
-        setOperationError({
-          ...normalized,
-          message: "The review was saved, but refreshed results could not be loaded.",
-        });
-        setOperationRetry(
-          normalized.retryable ? { kind: "loadRun", runId: run.runId } : null,
-        );
+      const refreshed = await refreshAfterReview(
+        run.runId,
+        generation,
+        "The review was saved, but refreshed results could not be loaded.",
+        "Review saved and finding views refreshed.",
+      );
+      if (generation !== runLoadGenerationRef.current) return;
+      if (!refreshed) {
         setReviewAnnouncement("Review saved, but refreshed results could not be loaded.");
         return;
       }
-
-      if (generation !== runLoadGenerationRef.current || refreshed.runId !== requestedRunId) return;
+      if (refreshed.runId !== requestedRunId) return;
       restoreMetadata(refreshed);
       setSelectedFingerprint(request.fingerprint);
       setReviewAnnouncement("Review saved and finding views refreshed.");
@@ -777,11 +788,23 @@ export function SourceScanPage(): JSX.Element {
     const requestedRunId = run.runId, generation = runLoadGenerationRef.current;
     setSavingReview(true);
     setReviewError(null);
+    setOperationError(null);
+    setOperationRetry(null);
     try {
       await api.deleteFindingReview(request);
       if (generation !== runLoadGenerationRef.current) return;
-      const refreshed = await api.loadSourceRunMetadata(run.runId);
-      if (generation !== runLoadGenerationRef.current || refreshed.runId !== requestedRunId) return;
+      const refreshed = await refreshAfterReview(
+        run.runId,
+        generation,
+        "The decision was reset, but refreshed results could not be loaded.",
+        "Review reset and finding views refreshed.",
+      );
+      if (generation !== runLoadGenerationRef.current) return;
+      if (!refreshed) {
+        setReviewAnnouncement("The decision was reset, but refreshed results could not be loaded.");
+        return;
+      }
+      if (refreshed.runId !== requestedRunId) return;
       restoreMetadata(refreshed);
       setSelectedFingerprint(request.fingerprint);
       setReviewAnnouncement("Review reset and finding views refreshed.");
@@ -850,6 +873,8 @@ export function SourceScanPage(): JSX.Element {
     const requestedRunId = run.runId, generation = runLoadGenerationRef.current;
     setBulkSaving(true);
     setBulkFailures(0);
+    setOperationError(null);
+    setOperationRetry(null);
     try {
       // The backend caps a single bulk save at 1,000 requests; run each batch
       // in sequence and aggregate, so a large Select all records every finding
@@ -875,8 +900,20 @@ export function SourceScanPage(): JSX.Element {
           `${recorded.length} recorded, ${failures.length} not applied.`,
         );
       }
-      const refreshed = await api.loadSourceRunMetadata(run.runId);
-      if (generation !== runLoadGenerationRef.current || refreshed.runId !== requestedRunId) return;
+      const refreshed = await refreshAfterReview(
+        run.runId,
+        generation,
+        "The reviews were recorded, but refreshed results could not be loaded.",
+        `${recorded.length} reviews recorded.`,
+      );
+      if (generation !== runLoadGenerationRef.current) return;
+      if (!refreshed) {
+        setReviewAnnouncement(
+          `${recorded.length} reviews recorded, but refreshed results could not be loaded.`,
+        );
+        return;
+      }
+      if (refreshed.runId !== requestedRunId) return;
       restoreMetadata(refreshed);
       setReviewAnnouncement(`${recorded.length} reviews recorded.`);
     } catch (error) {
@@ -1053,7 +1090,7 @@ export function SourceScanPage(): JSX.Element {
           onRetry={operationRetry ? () => {
             if (operationRetry.kind === "scan") void runScan(false);
             if (operationRetry.kind === "save") void retrySave();
-            if (operationRetry.kind === "loadRun") void loadRun(operationRetry.runId, true);
+            if (operationRetry.kind === "loadRun") void loadRun(operationRetry.runId, true, operationRetry.done);
           } : undefined}
         />
       )}

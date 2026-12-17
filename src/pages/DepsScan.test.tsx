@@ -260,6 +260,28 @@ test("cancelling a dependency check is neutral, preserves the restored evidence 
   expect(await screen.findByRole("heading", { name: "leaf" })).toBeInTheDocument();
 });
 
+test("a cancel request the backend could not take is reported, and the check still publishes its result", async () => {
+  const { promise: scanPromise, resolve: resolveScan } = deferred<DependencyScanResult>();
+  vi.spyOn(api, "scanDependencies").mockImplementation(() => scanPromise);
+  vi.spyOn(api, "cancelScanWork").mockRejectedValue(new Error("Database is locked"));
+  render(<DepsScanPage />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Check dependencies" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+
+  await waitFor(() =>
+    expect(useToastStore.getState().toasts).toEqual([
+      expect.objectContaining({
+        kind: "error",
+        message: "The dependency check could not be cancelled. It keeps running until it finishes.",
+      }),
+    ]),
+  );
+  // Nothing was cancelled, so the result of the run that kept going still lands.
+  await act(async () => resolveScan(savedDependencyResult));
+  await waitFor(() => expect(useAppStore.getState().pageStatus["deps-scan"]?.label).toContain("Dependencies checked"));
+});
+
 test("a selected project without saved results shows the no-saved-results state instead of the choose-project prompt", async () => {
   const scan = vi.spyOn(api, "scanDependencies").mockResolvedValue(savedDependencyResult);
   render(<DepsScanPage />);

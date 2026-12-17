@@ -448,10 +448,10 @@ export function DepsScanPage() {
   };
 
   const cancel = async () => {
-    try {
-      await cancelActiveScan();
-    } catch {
-      // The running command remains the authoritative terminal result.
+    // The run publishes its own outcome; what it cannot say is that the
+    // request to stop it never reached the backend.
+    if ((await cancelActiveScan()) === "failed") {
+      push("error", "The dependency check could not be cancelled. It keeps running until it finishes.");
     }
   };
 

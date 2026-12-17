@@ -318,10 +318,10 @@ export function BinaryScanPage(): JSX.Element {
   };
 
   const cancel = async () => {
-    try {
-      await cancelActiveScan();
-    } catch {
-      /* the scan's own rejection remains the source of truth */
+    // The scan publishes its own outcome; what it cannot say is that the
+    // request to stop it never reached the backend.
+    if ((await cancelActiveScan()) === "failed") {
+      push("error", "The scan could not be cancelled. It keeps running until it finishes.");
     }
   };
 

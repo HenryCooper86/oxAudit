@@ -206,12 +206,23 @@ export function detachScan(id: number): void {
   const active = useScanWorkStore.getState().active;
   if (active?.id === id) useScanWorkStore.setState({ active: { ...active, recovered: true } });
 }
-export async function cancelActiveScan() {
+/** What came of asking the backend to stop the active work. */
+export type CancelOutcome =
+  /** The request was taken; the work publishes its own cancellation. */
+  | "requested"
+  /** Nothing to stop: no work is active, or it is already stopping or finished. */
+  | "nothing-to-cancel"
+  /** The backend refused because the work had already settled; its result was resynced. */
+  | "already-settled"
+  /** The request itself failed, so the work keeps running. */
+  | "failed";
+
+export async function cancelActiveScan(): Promise<CancelOutcome> {
   const active = useScanWorkStore.getState().active;
   // A terminal snapshot already published means the backend finished this work;
   // flipping to `cancelling` now would discard the completed result that is
   // about to land. Nothing to cancel.
-  if (!active || active.cancelling || active.terminalStatus) return;
+  if (!active || active.cancelling || active.terminalStatus) return "nothing-to-cancel";
   useScanWorkStore.setState({ active: { ...active, cancelling: true } });
   try {
     const accepted = await api.cancelScanWork(active.operationId);
@@ -222,9 +233,10 @@ export async function cancelActiveScan() {
       const current = useScanWorkStore.getState().active;
       if (current?.id === active.id) useScanWorkStore.setState({ active: { ...current, cancelling: false } });
       await refreshScanWork();
-      return;
+      return "already-settled";
     }
     void refreshScanWork();
+    return "requested";
   } catch (error) {
     const current = useScanWorkStore.getState().active;
     if (current?.id === active.id)
@@ -239,6 +251,7 @@ export async function cancelActiveScan() {
             }
           : {}),
       });
+    return "failed";
   }
 }
 /** Module-owned work outlives page mounts; ownership lasts until native work settles. */
