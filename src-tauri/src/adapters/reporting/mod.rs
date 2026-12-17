@@ -204,7 +204,7 @@ pub fn generate(data: &ReportData, format: ReportFormat) -> Result<GeneratedRepo
             "projection": data.projection,
         }),
         ReportFormat::Sarif => {
-            let findings_by_observation = data
+            let findings_by_id = data
                 .findings
                 .iter()
                 .map(|finding| (finding.id.as_str(), finding))
@@ -275,12 +275,22 @@ pub fn generate(data: &ReportData, format: ReportFormat) -> Result<GeneratedRepo
                                 }
                             });
                         let rule_id = record.observation.rule_id.as_deref();
+                        // The finding is what the workbench reviewed and
+                        // ranked, so it decides over the rule's default.
+                        let finding = crate::findings::repository::finding_id_for_observation(
+                            &record.observation.id,
+                        )
+                        .ok()
+                        .and_then(|id| findings_by_id.get(id.as_str()))
+                        .copied();
                         let severity = if is_signature {
                             rule_id.and_then(|id| signatures.severity(id))
                         } else if is_template {
                             rule_id.and_then(|id| templates.severity(id))
                         } else {
-                            rule_severity(rule_id)
+                            finding
+                                .map(|finding| finding.severity.as_str())
+                                .or_else(|| rule_severity(rule_id))
                         };
                         let mut result = serde_json::json!({
                             // Consumers that show a severity read `level`, not
@@ -306,8 +316,7 @@ pub fn generate(data: &ReportData, format: ReportFormat) -> Result<GeneratedRepo
                                 templates.annotate(rule_id, &mut result["properties"]);
                             }
                         }
-                        if let Some(suppression) = findings_by_observation
-                            .get(record.observation.id.as_str())
+                        if let Some(suppression) = finding
                             .and_then(|finding| sarif_suppression(finding.review.as_ref()))
                         {
                             result["suppressions"] = serde_json::json!([suppression]);
@@ -1615,6 +1624,61 @@ mod tests {
             let report = generate(&data, format).expect("generate report");
             serde_json::from_slice::<serde_json::Value>(&report.bytes).expect("valid JSON");
         }
+    }
+
+    /// A finding is linked to its observation by identity, so a SARIF result
+    /// finds the review and the severity the workbench shows through it.
+    #[test]
+    fn a_sarif_result_carries_its_finding_review_and_severity() {
+        let mut source = advisory_report().observations[0].clone();
+        source.observation.id =
+            oxaudit_domain::ObservationId::parse("observation_reviewed").unwrap();
+        source.observation.kind = oxaudit_domain::ObservationKind::SourceWeakness;
+        source.observation.rule_id = Some("js-eval".into());
+        source.observation.summary = "Untrusted input reaches eval".into();
+        source.evidence.clear();
+        source.observation.evidence_ids.clear();
+        let mut finding = ticket_fixture().findings.remove(0);
+        finding.id = "finding_reviewed".into();
+        // Lower than the rule's own `high`: the consumer is told what the
+        // workbench shows.
+        finding.severity = "low".into();
+        finding.review = Some(crate::findings::domain::ReviewRecord {
+            id: "review-1".into(),
+            project_id: "project-1".into(),
+            fingerprint_version: 1,
+            fingerprint: "fingerprint-1".into(),
+            state: crate::findings::domain::ReviewState::Suppressed,
+            reason: "Reviewed fixture".into(),
+            evidence: None,
+            entry_point: None,
+            data_flow: None,
+            gates: Vec::new(),
+            deciding_gate: None,
+            expires_at: None,
+            origin: crate::findings::domain::ReviewOrigin::ProjectPolicy,
+            policy_hash: Some("policy-hash".into()),
+            updated_at: "2026-08-31T00:00:00Z".into(),
+            superseded_at: None,
+            anchor_line: None,
+        });
+        let data = ReportData {
+            run: completed_run(),
+            artifacts: Vec::new(),
+            components: Vec::new(),
+            observations: vec![source],
+            findings: vec![finding],
+            projection: None,
+        };
+
+        let report = generate(&data, ReportFormat::Sarif).expect("generate sarif");
+        let sarif: serde_json::Value = serde_json::from_slice(&report.bytes).unwrap();
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(result["ruleId"], "js-eval");
+        assert_eq!(result["level"], "warning");
+        assert_eq!(result["properties"]["severity"], "low");
+        assert_eq!(result["suppressions"][0]["kind"], "external");
+        assert_eq!(result["suppressions"][0]["status"], "accepted");
     }
 
     fn ticket_fixture() -> ReportData {

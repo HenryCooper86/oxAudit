@@ -792,40 +792,69 @@ pub(crate) fn verify_finding_inner(
         &observation.evidence,
     ))
     .map_err(|error| error.to_string())?;
-    let verification = oxaudit_domain::Verification {
-        id: oxaudit_domain::VerificationId::new(),
-        finding_id,
-        producer_id,
-        verifier: oxaudit_domain::VerifierIdentity {
-            kind: "human".into(),
-            id: verifier_id.into(),
-            version: "1".into(),
-        },
-        input_snapshot_sha256: hex::encode(sha2::Sha256::digest(snapshot)),
-        result,
-        evidence_delta: Vec::new(),
-        limitations: if limitation.trim().is_empty() {
-            vec!["No additional limitation was recorded by the verifier.".into()]
-        } else {
-            vec![limitation.trim().into()]
-        },
-        verified_at_ms: epoch_millis(),
+    let limitations: Vec<String> = if limitation.trim().is_empty() {
+        vec!["No additional limitation was recorded by the verifier.".into()]
+    } else {
+        vec![limitation.trim().into()]
     };
-    verification
-        .validate_independence()
-        .map_err(|error| error.to_string())?;
+    let input_snapshot_sha256 = hex::encode(sha2::Sha256::digest(snapshot));
     let mut run = repository
         .canonical_load_run(&finding.run_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "verification run was not found".to_string())?;
-    run.transition(oxaudit_domain::RunState::Verifying, epoch_millis())
-        .map_err(|error| error.to_string())?;
-    repository
-        .canonical_save_run(&run)
-        .map_err(|error| error.to_string())?;
-    repository
-        .verification_save(&verification)
-        .map_err(|error| error.to_string())?;
+    // A run still in `Verifying` was left there by an earlier attempt that
+    // failed after one of its writes. It resumes from there: `Verifying` to
+    // `Verifying` is not a transition, so re-entering would be refused and
+    // the run could never leave that state. A decision that attempt had
+    // already stored is not stored twice.
+    let stored = if run.state == oxaudit_domain::RunState::Verifying {
+        repository
+            .verification_list(Some(&finding_id))
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|record| {
+                record.verifier.id == verifier_id
+                    && record.result == result
+                    && record.input_snapshot_sha256 == input_snapshot_sha256
+                    && record.limitations == limitations
+            })
+    } else {
+        None
+    };
+    let verification = match stored {
+        Some(record) => record,
+        None => {
+            let verification = oxaudit_domain::Verification {
+                id: oxaudit_domain::VerificationId::new(),
+                finding_id,
+                producer_id,
+                verifier: oxaudit_domain::VerifierIdentity {
+                    kind: "human".into(),
+                    id: verifier_id.into(),
+                    version: "1".into(),
+                },
+                input_snapshot_sha256,
+                result,
+                evidence_delta: Vec::new(),
+                limitations,
+                verified_at_ms: epoch_millis(),
+            };
+            verification
+                .validate_independence()
+                .map_err(|error| error.to_string())?;
+            if run.state != oxaudit_domain::RunState::Verifying {
+                run.transition(oxaudit_domain::RunState::Verifying, epoch_millis())
+                    .map_err(|error| error.to_string())?;
+                repository
+                    .canonical_save_run(&run)
+                    .map_err(|error| error.to_string())?;
+            }
+            repository
+                .verification_save(&verification)
+                .map_err(|error| error.to_string())?;
+            verification
+        }
+    };
     run.transition(oxaudit_domain::RunState::Completed, epoch_millis())
         .map_err(|error| error.to_string())?;
     repository
@@ -1204,5 +1233,99 @@ mod import_fidelity_tests {
         assert!(unmapped
             .iter()
             .any(|record| record.as_str().unwrap().contains("missing")));
+    }
+}
+
+#[cfg(test)]
+mod verify_recovery_tests {
+    use super::*;
+    use oxaudit_domain::{RunId, RunState};
+    use std::sync::Arc;
+
+    struct Quiet;
+    impl ScanEventSink for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<(), CommandError> {
+            Ok(())
+        }
+    }
+
+    /// An attempt that failed after moving its run to `Verifying` must not
+    /// make every later attempt fail on the `Verifying` to `Verifying`
+    /// transition, which the run model refuses.
+    #[tokio::test]
+    async fn verification_resumes_a_run_left_verifying() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| crate::git_context::tests::git(root.path(), args);
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "verify-test@example.invalid"]);
+        git(&["config", "user.name", "Verify test"]);
+        std::fs::write(
+            root.path().join("deploy.sh"),
+            "export AWS_ACCESS_KEY_ID=AKIAZ9X8W7U6T5S4R3Q2\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fixture"]);
+        let repository = crate::findings::repository::FindingsRepository::open_in_memory().unwrap();
+        let outcome = crate::commands::history::scan_history_workflow(
+            &repository,
+            root.path().to_string_lossy().into_owned(),
+            false,
+            &Arc::new(AtomicBool::new(false)),
+            &Quiet,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.state, RunState::Completed);
+        let finding_id = outcome.findings[0].id.to_string();
+        let run_id = RunId::parse(outcome.run_id).unwrap();
+        let findings =
+            FindingsState::available(crate::findings::service::FindingsService::new(repository));
+        let decide = |result: &str| {
+            verify_finding_inner(
+                &findings,
+                finding_id.clone(),
+                "a-person".into(),
+                result.into(),
+                String::new(),
+            )
+        };
+        let first = decide("supported").expect("the first attempt stores its decision");
+        // What that attempt left behind had it failed after that write: the
+        // run still in `Verifying`, with the decision already on record.
+        let service = findings.service().unwrap();
+        let mut stranded = service
+            .repository()
+            .canonical_load_run(&run_id)
+            .unwrap()
+            .unwrap();
+        stranded.transition(RunState::Verifying, 1).unwrap();
+        service.repository().canonical_save_run(&stranded).unwrap();
+
+        let retried = decide("supported").expect("the stranded run resumes");
+        assert_eq!(
+            retried.id, first.id,
+            "the stored decision is not stored twice"
+        );
+        let recorded = || {
+            service
+                .repository()
+                .verification_list(Some(&first.finding_id))
+                .unwrap()
+                .len()
+        };
+        assert_eq!(recorded(), 1);
+        assert_eq!(
+            service
+                .repository()
+                .canonical_load_run(&run_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            RunState::Completed
+        );
+        // A different decision is its own record.
+        decide("refuted").expect("a new decision is stored");
+        assert_eq!(recorded(), 2);
     }
 }

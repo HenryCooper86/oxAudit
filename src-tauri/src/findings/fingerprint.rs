@@ -234,6 +234,10 @@ fn assign_group(
     // silently moved to a different twin. A surviving reviewed occurrence then
     // reopens, and a reviewed identity absent from the previous group stays
     // reserved rather than being reintroduced from a stale anchor.
+    //
+    // With an unchanged count that preservation is by order and line alone:
+    // one twin removed where another was added is nothing lines can tell from
+    // two that moved, so reserving it would take a content-aware identity.
     let reserved: BTreeSet<usize> = if previous.len() == count {
         BTreeSet::new()
     } else {

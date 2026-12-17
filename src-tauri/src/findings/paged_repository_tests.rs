@@ -62,6 +62,57 @@ fn canonical_pages_preserve_complete_rows_and_global_counts_across_filters() {
 }
 
 #[test]
+fn a_replaced_projection_takes_its_paged_index_with_it() {
+    let repository = FindingsRepository::open_in_memory().unwrap();
+    let run = canonical_fixture(
+        &repository,
+        oxaudit_domain::RunKind::Image,
+        json!({
+            "result": {"components": [{"id": "c-old", "name": "old", "severity": "high"}],
+                      "semanticAnalysis": {"findings": []}},
+            "layers": []
+        }),
+    );
+    let before = repository
+        .canonical_projection_page(&run, "components", &Default::default())
+        .unwrap();
+    assert_eq!(before.items[0]["id"], "c-old");
+
+    let replacement = json!({
+        "result": {"components": [{"id": "c-new", "name": "new", "severity": "low"}],
+                   "semanticAnalysis": {"findings": []}},
+        "layers": [{"digest": "sha256:abc"}]
+    });
+    repository
+        .canonical_replace_projection(&run, "image", 1, &replacement)
+        .unwrap();
+
+    // The paged read serves what the run came to, not what it was first saved as.
+    let page = repository
+        .canonical_projection_page(&run, "components", &Default::default())
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0]["id"], "c-new");
+    let layers = repository
+        .canonical_projection_page(&run, "layers", &Default::default())
+        .unwrap();
+    assert_eq!(layers.items[0]["digest"], "sha256:abc");
+    assert_eq!(
+        repository
+            .canonical_projection_metadata(&run)
+            .unwrap()
+            .sections["layers"],
+        1
+    );
+    let mut expected = replacement.clone();
+    expected["state"] = json!("completed");
+    assert_eq!(
+        repository.canonical_load_projection(&run).unwrap().unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn canonical_projection_index_preserves_json_values_without_narrowing_full_payload_contract() {
     let repository = FindingsRepository::open_in_memory().unwrap();
     let rows = json!([{"name":"known"}, "future-row", u64::MAX, 7.25, null, true, false, [{"nested":"value"}]]);

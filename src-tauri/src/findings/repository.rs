@@ -503,14 +503,8 @@ impl FindingsRepository {
                     | oxaudit_domain::ObservationKind::PolicyConcern
                     | oxaudit_domain::ObservationKind::SemanticDataFlow
             ) {
-                let finding_id =
-                    record
-                        .observation
-                        .id
-                        .as_str()
-                        .replacen("observation_", "finding_", 1);
                 let finding = oxaudit_domain::Finding {
-                    id: oxaudit_domain::FindingId::parse(finding_id).map_err(persistence_error)?,
+                    id: finding_id_for_observation(&record.observation.id)?,
                     run_id: run_id.clone(),
                     fingerprint: record.observation.id.as_str().to_owned(),
                     fingerprint_version: 1,
@@ -1020,8 +1014,9 @@ impl FindingsRepository {
             return Err(CommandError::persistence_unavailable());
         }
         let payload = to_json(payload)?;
-        let connection = self.connection.lock().map_err(persistence_error)?;
-        let updated = connection
+        let mut connection = self.connection.lock().map_err(persistence_error)?;
+        let transaction = connection.transaction().map_err(persistence_error)?;
+        let updated = transaction
             .execute(
                 r#"UPDATE canonical_projections
                    SET projection_kind = ?2, schema_version = ?3, payload_json = ?4
@@ -1034,11 +1029,14 @@ impl FindingsRepository {
                 ],
             )
             .map_err(persistence_error)?;
-        if updated == 1 {
-            Ok(())
-        } else {
-            Err(CommandError::persistence_unavailable())
+        if updated != 1 {
+            return Err(CommandError::persistence_unavailable());
         }
+        // The paged reads are an index over this payload: left alone they
+        // would keep serving the outcome that was just replaced.
+        paging::clear_projection_index(&transaction, run_id.as_str())?;
+        paging::save_projection_index(&transaction, run_id.as_str(), projection_kind, &payload)?;
+        transaction.commit().map_err(persistence_error)
     }
 
     pub(crate) fn canonical_load_projection(
@@ -4310,6 +4308,19 @@ fn empty_summary() -> ScanSummary {
 
 fn persistence_error<T>(_: T) -> CommandError {
     CommandError::persistence_unavailable()
+}
+
+/// The identity of the finding stored one-to-one with a report-graph
+/// observation: the observation's own identity under the `finding_` prefix.
+pub(crate) fn finding_id_for_observation(
+    observation_id: &oxaudit_domain::ObservationId,
+) -> Result<oxaudit_domain::FindingId, CommandError> {
+    oxaudit_domain::FindingId::parse(observation_id.as_str().replacen(
+        "observation_",
+        "finding_",
+        1,
+    ))
+    .map_err(persistence_error)
 }
 
 fn initialize_connection(connection: &Connection, file_database: bool) -> Result<(), CommandError> {

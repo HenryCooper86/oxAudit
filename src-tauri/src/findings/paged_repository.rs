@@ -318,6 +318,33 @@ pub(super) fn save_projection_index(
     Ok(())
 }
 
+/// Drop a run's paged index. It is only an index over the payload it was
+/// built from, so it goes whenever that payload is replaced.
+pub(super) fn clear_projection_index(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<(), CommandError> {
+    connection
+        .execute(
+            "DELETE FROM canonical_projection_items WHERE run_id = ?1",
+            [run_id],
+        )
+        .map_err(persistence_error)?;
+    connection
+        .execute(
+            "DELETE FROM canonical_history_blob_links WHERE run_id = ?1",
+            [run_id],
+        )
+        .map_err(persistence_error)?;
+    connection
+        .execute(
+            "DELETE FROM canonical_projection_metadata WHERE run_id = ?1",
+            [run_id],
+        )
+        .map_err(persistence_error)?;
+    Ok(())
+}
+
 fn validate_page(
     query: &ResultPageQuery,
 ) -> Result<(u32, Option<&str>, Option<i64>), CommandError> {
