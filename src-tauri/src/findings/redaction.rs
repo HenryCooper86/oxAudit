@@ -74,24 +74,30 @@ mod tests {
 
     #[test]
     fn overlapping_secret_values_are_redacted_longest_first() {
-        const PREFIX: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
-        const SUFFIX: &str = "OverlapSuffixCanary9Z8Y7X6";
+        // A token used as a URL password is two findings whose secret values
+        // nest: the whole `scheme://user:password@` match and the token. The
+        // longer value has to be replaced first, or the token would survive
+        // inside it.
+        const TOKEN: &str = "ghp_OverlapSuffixCanary9Z8Y7X6QwErTyUiOp";
+        const CANARY: &str = "SuffixCanary9Z8Y7X6QwErTyUiOp";
         let directory = tempfile::tempdir().expect("temporary source directory");
         let source_path = directory.path().join("credentials.json");
-        std::fs::write(&source_path, format!("{{\"token\":\"{PREFIX}{SUFFIX}\"}}"))
-            .expect("overlapping secret fixture");
+        std::fs::write(
+            &source_path,
+            format!("url = https://deploy:{TOKEN}@example.com/repo\n"),
+        )
+        .expect("overlapping secret fixture");
 
         let findings = crate::scanners::scan_file(directory.path(), &source_path, 64, true, false);
-        assert!(findings
+        let reported: Vec<&str> = findings
             .iter()
-            .any(|finding| finding.rule_id == "generic-api-key"));
-        assert!(findings
-            .iter()
-            .any(|finding| finding.rule_id == "json-credential"));
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert_eq!(reported, ["github-token", "basic-auth-url"]);
 
         for finding in findings {
             let serialized = serde_json::to_string(&finding).expect("serializable finding");
-            assert!(!serialized.contains(SUFFIX));
+            assert!(!serialized.contains(CANARY), "{serialized}");
             assert!(serialized.contains("[REDACTED]"));
         }
     }

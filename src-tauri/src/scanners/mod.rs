@@ -579,7 +579,7 @@ pub fn scan_text_for_secrets_with_raw(
             category: "secret".into(),
             rule_id: rule.id.into(),
             rule_name: rule.name.into(),
-            severity: rule.severity.into(),
+            severity: hit.severity.into(),
             title: rule.name.into(),
             description: rule.description.into(),
             file_path: relative_path.to_string(),
@@ -796,7 +796,7 @@ fn scan_file_in_project_and_limit(
                 category: "secret".into(),
                 rule_id: rule.id.into(),
                 rule_name: rule.name.into(),
-                severity: rule.severity.into(),
+                severity: hit.severity.into(),
                 title: rule.name.into(),
                 description: rule.description.into(),
                 file_path: rel.clone(),
@@ -1250,12 +1250,13 @@ mod tests {
         .unwrap();
         let findings =
             scan_file_with_relative_path(&path, "credentials.js", 64, true, false).findings;
-        assert!(findings
+        // One credential, one finding: the JSON-field rule names it and the
+        // generic password rule, which matched the same value, yields to it.
+        let reported: Vec<&str> = findings
             .iter()
-            .any(|finding| finding.rule_id == "json-credential"));
-        assert!(findings
-            .iter()
-            .any(|finding| finding.rule_id == "generic-password"));
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert_eq!(reported, ["json-credential"]);
         for (key, rule) in [
             ("password", "generic-password"),
             ("token", "generic-api-key"),

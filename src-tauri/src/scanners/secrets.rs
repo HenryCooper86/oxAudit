@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use once_cell::sync::Lazy;
 use regex::Regex;
 
@@ -93,7 +95,10 @@ pub static SECRET_RULES: Lazy<Vec<SecretRule>> = Lazy::new(|| {
         rule!(
             "aws-secret-key",
             "AWS Secret Access Key",
-            r#"(?i)(?:aws|amazon|s3|ec2|iam)[-_ ]?(?:secret|access)[-_ ]?(?:key)?[^A-Za-z0-9]{0,10}['"\s:=]+([A-Za-z0-9/+=]{40})"#,
+            // `aws_secret_access_key` is the spelling of ~/.aws/credentials and
+            // of the AWS_SECRET_ACCESS_KEY variable; the shorter
+            // `aws_secret_key` and `aws_secret` forms stay accepted.
+            r#"(?i)(?:aws|amazon|s3|ec2|iam)[-_ ]?(?:secret(?:[-_ ]?access)?|access)[-_ ]?(?:key)?[^A-Za-z0-9]{0,10}['"\s:=]+([A-Za-z0-9/+=]{40})"#,
             &["aws"],
             3.5,
             1,
@@ -181,7 +186,10 @@ pub static SECRET_RULES: Lazy<Vec<SecretRule>> = Lazy::new(|| {
         rule!(
             "openai-api-key",
             "OpenAI API Key",
-            r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{24,}\b",
+            // `sk-ant-…` is an Anthropic key (`anthropic-api-key`); the four
+            // arms spell "24+ characters not beginning with `ant-`", because
+            // the regex engine has no lookahead.
+            r"\bsk-(?:proj-)?(?:[A-Zb-z0-9_\-][A-Za-z0-9_\-]{23,}|a[A-Za-mo-z0-9_\-][A-Za-z0-9_\-]{22,}|an[A-Za-su-z0-9_\-][A-Za-z0-9_\-]{21,}|ant[A-Za-z0-9_][A-Za-z0-9_\-]{20,})\b",
             &[],
             0.0,
             0,
@@ -688,6 +696,42 @@ pub(super) struct SecretHit {
     pub(super) match_text: String,
     pub(super) secret_value: String,
     pub(super) entropy: f32,
+    /// The winning rule's severity, or higher when a rule absorbed into this
+    /// hit rated the same credential more severely.
+    pub(super) severity: &'static str,
+}
+
+/// Rules that describe the *shape* of an assignment (`"token": "…"`,
+/// `Authorization: Bearer …`, `password = "…"`) rather than a vendor's
+/// credential. One value is often matched by several rules, and each match
+/// would become its own finding for the one credential. When rules share a
+/// credential these yield to a rule that names what the credential is, and
+/// are ordered among themselves from most to least specific. Lower wins; a
+/// tie keeps the earlier rule.
+fn specificity(rule_id: &str) -> u8 {
+    match rule_id {
+        "bearer-token" | "json-credential" => 1,
+        "generic-password" => 2,
+        "generic-api-key" => 3,
+        _ => 0,
+    }
+}
+
+/// The more severe of two ratings, so a hit never reports less than a rule it
+/// absorbed did.
+fn higher_severity(first: &'static str, second: &'static str) -> &'static str {
+    const ORDER: [&str; 5] = ["info", "low", "medium", "high", "critical"];
+    let rank = |severity: &'static str| {
+        ORDER
+            .iter()
+            .position(|known| *known == severity)
+            .unwrap_or(0)
+    };
+    if rank(second) > rank(first) {
+        second
+    } else {
+        first
+    }
 }
 
 /// Run all secret rules against a whole file's content.
@@ -697,7 +741,10 @@ pub(super) fn scan_content(content: &str) -> Vec<SecretHit> {
 }
 
 pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHit>, bool) {
-    let mut hits = Vec::new();
+    let mut hits: Vec<SecretHit> = Vec::new();
+    // The credential span (start, end) of each hit, so rules that matched the
+    // same value are merged and the limit counts credentials, not rules.
+    let mut by_span: HashMap<(usize, usize), usize> = HashMap::new();
     for (i, rule) in SECRET_RULES.iter().enumerate() {
         for caps in rule.regex.captures_iter(content) {
             let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
@@ -741,19 +788,34 @@ pub(super) fn scan_content_bounded(content: &str, limit: usize) -> (Vec<SecretHi
                 0.0
             };
             let off = caps.get(0).map(|m| m.start()).unwrap_or(0);
+            let secret_offset = caps
+                .get(rule.secret_group)
+                .or_else(|| caps.get(0))
+                .map_or(off, |secret| secret.start());
+            let span = (secret_offset, secret_offset + secret.len());
+            if let Some(&index) = by_span.get(&span) {
+                let kept = &mut hits[index];
+                kept.entropy = kept.entropy.max(e);
+                kept.severity = higher_severity(kept.severity, rule.severity);
+                if specificity(rule.id) < specificity(SECRET_RULES[kept.rule_index].id) {
+                    kept.rule_index = i;
+                    kept.offset = off;
+                    kept.match_text = whole.to_string();
+                }
+                continue;
+            }
             if hits.len() >= limit {
                 return (hits, true);
             }
+            by_span.insert(span, hits.len());
             hits.push(SecretHit {
                 rule_index: i,
                 offset: off,
-                secret_offset: caps
-                    .get(rule.secret_group)
-                    .or_else(|| caps.get(0))
-                    .map_or(off, |secret| secret.start()),
+                secret_offset,
                 match_text: whole.to_string(),
                 secret_value: secret.to_string(),
                 entropy: e,
+                severity: rule.severity,
             });
         }
     }
@@ -1070,6 +1132,57 @@ mod tests {
             missed.is_empty(),
             "rules that missed their sample: {missed:#?}"
         );
+    }
+
+    #[test]
+    fn canonical_aws_secret_key_spellings_match() {
+        let secret = mix(2, 40, BASE64);
+        for line in [
+            format!("aws_secret_access_key = {secret}"),
+            format!("AWS_SECRET_ACCESS_KEY={secret}"),
+            format!("aws-secret-access-key: \"{secret}\""),
+            format!("aws_secret_key = \"{secret}\""),
+            format!("aws_secret = \"{secret}\""),
+        ] {
+            assert!(rule_ids(&line).contains(&"aws-secret-key"), "{line}");
+        }
+        // An access key id beside it is not a secret key.
+        assert!(!rule_ids("aws_access_key_id = AKIAIOSFODNN7EXAMPLE").contains(&"aws-secret-key"));
+    }
+
+    #[test]
+    fn one_credential_is_one_finding() {
+        let github = format!("ghp_{}", mix(3, 36, ALNUM));
+        assert_eq!(rule_ids(&format!("token = \"{github}\"")), ["github-token"]);
+        assert_eq!(
+            rule_ids(&format!("{{\"token\": \"{github}\"}}")),
+            ["github-token"]
+        );
+        // `sk-ant-…` is an Anthropic key, not an OpenAI one.
+        let anthropic = format!("sk-ant-{}", mix(13, 40, ALNUM));
+        assert_eq!(rule_ids(&anthropic), ["anthropic-api-key"]);
+        let openai = format!("api_key = \"{}-proj-{}\"", "sk", mix(12, 40, ALNUM));
+        assert_eq!(rule_ids(&openai), ["openai-api-key"]);
+        // Two credentials on one line stay two findings.
+        let line = format!("{github} npm_{}", mix(15, 36, ALNUM));
+        assert_eq!(rule_ids(&line), ["github-token", "npm-token"]);
+    }
+
+    #[test]
+    fn a_merged_hit_keeps_the_highest_severity() {
+        // A JWT under a "token" key: the JWT rule rates it medium and the
+        // credential-field rule high. The finding is the JWT's, at high.
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            mix(29, 20, ALNUM),
+            mix(30, 30, ALNUM),
+            mix(31, 43, ALNUM)
+        );
+        let hits = scan_content(&format!("{{\"token\": \"{jwt}\"}}"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(SECRET_RULES[hits[0].rule_index].id, "jwt-token");
+        assert_eq!(hits[0].severity, "high");
+        assert_eq!(hits[0].secret_value, jwt);
     }
 
     #[test]
