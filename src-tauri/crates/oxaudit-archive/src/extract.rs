@@ -823,6 +823,9 @@ fn extract_rpm(
     out: &mut Extraction<'_>,
 ) {
     let Some(payload) = rpm_payload(bytes) else {
+        // The lead named an RPM, but its headers do not parse: none of the
+        // payload was examined.
+        out.stats.skipped_unreadable += 1;
         return;
     };
     // The payload's own magic says which codec; an unrecognized magic means
@@ -839,6 +842,9 @@ fn extract_rpm(
         }
         Some(ArchiveKind::Zstd) => {
             let Ok(mut decoder) = zstd::stream::read::Decoder::new(payload) else {
+                // Named an RPM with a zstd payload that will not open: none
+                // of the payload was examined.
+                out.stats.skipped_unreadable += 1;
                 return;
             };
             decompress(&mut decoder, budget, out)
@@ -936,9 +942,11 @@ fn extract_cpio(
     out: &mut Extraction<'_>,
 ) {
     let mut offset = 0_usize;
+    let mut trailer = false;
     while let Some(entry) = cpio_entry_at(bytes, offset) {
         if entry.name == "TRAILER!!!" {
-            return;
+            trailer = true;
+            break;
         }
         // Only regular files carry scannable content.
         if entry.mode & 0o170000 == 0o100000 && entry.size > 0 {
@@ -957,6 +965,14 @@ fn extract_cpio(
             out.stats.skipped_markers += 1;
         }
         offset = entry.next_offset;
+    }
+    if !trailer {
+        // The payload broke off, or is malformed, before its trailer: what
+        // would have followed was never examined. A budget stop has already
+        // said so itself.
+        out.stats
+            .stopped
+            .get_or_insert_with(|| "rpm payload ended before its trailer".into());
     }
 }
 
@@ -2969,55 +2985,75 @@ mod squashfs_tests {
         );
     }
 
-    #[test]
-    fn an_rpm_package_finds_the_files_in_its_payload() {
-        // A minimal but structurally real RPM: lead, signature and main
-        // headers (empty indexes), and an xz-compressed cpio payload —
-        // Red Hat's default compression, exercised through the same
-        // liblzma the extractor links for .tar.xz.
-        let mut cpio = Vec::new();
-        let mut push_entry = |name: &str, mode: u32, data: &[u8]| {
-            let name_field = format!("{name}\0").into_bytes();
-            let header = format!(
-                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-                1, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name_field.len(), 0
-            );
-            cpio.extend_from_slice(header.as_bytes());
-            cpio.extend_from_slice(&name_field);
-            while cpio.len() % 4 != 0 {
-                cpio.push(0);
-            }
-            cpio.extend_from_slice(data);
-            while cpio.len() % 4 != 0 {
-                cpio.push(0);
-            }
-        };
-        push_entry("./usr/lib/libcrypto.so.3", 0o100755, &busybox());
-        push_entry("TRAILER!!!", 0, b"");
-        let mut encoder = liblzma::write::XzEncoder::new(Vec::new(), 6);
-        std::io::Write::write_all(&mut encoder, &cpio).expect("xz write");
-        let payload = encoder.finish().expect("xz finish");
+    /// One `newc` cpio entry: header, name and data, each padded to four
+    /// bytes.
+    fn cpio_entry(name: &str, mode: u32, data: &[u8]) -> Vec<u8> {
+        let name_field = format!("{name}\0").into_bytes();
+        let header = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            1, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name_field.len(), 0
+        );
+        let mut entry = header.into_bytes();
+        entry.extend_from_slice(&name_field);
+        entry.resize(entry.len() + (4 - entry.len() % 4) % 4, 0);
+        entry.extend_from_slice(data);
+        entry.resize(entry.len() + (4 - entry.len() % 4) % 4, 0);
+        entry
+    }
 
+    /// A minimal but structurally real RPM: lead, signature and main headers
+    /// (nearly empty indexes), then `payload`, the package's cpio archive.
+    fn rpm_with_payload(payload: &[u8]) -> Vec<u8> {
         let mut rpm = vec![0xedu8, 0xab, 0xee, 0xdb];
         rpm.extend_from_slice(&[0; 92]); // rest of the 96-byte lead
-                                         // Signature header: 1 index entry (16 bytes) + 5 data bytes (unaligned -> padded by 3 bytes).
+        // Signature header: 1 index entry (16 bytes) + 5 data bytes, padded
+        // by 3 to the 8-byte boundary.
         let mut sig_hdr = [0u8; 16];
         sig_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
         sig_hdr[8..12].copy_from_slice(&1u32.to_be_bytes());
         sig_hdr[12..16].copy_from_slice(&5u32.to_be_bytes());
         rpm.extend_from_slice(&sig_hdr);
-        rpm.extend_from_slice(&[0u8; 16 + 5 + 3]); // 16-byte index + 5-byte data + 3-byte 8-alignment pad
-                                                   // Main header: 2 index entries (32 bytes) + 3 data bytes (NO trailing 8-byte pad before payload!).
+        rpm.extend_from_slice(&[0u8; 16 + 5 + 3]);
+        // Main header: 2 index entries (32 bytes) + 3 data bytes, with no
+        // pad before the payload.
         let mut main_hdr = [0u8; 16];
         main_hdr[0..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 0x01]);
         main_hdr[8..12].copy_from_slice(&2u32.to_be_bytes());
         main_hdr[12..16].copy_from_slice(&3u32.to_be_bytes());
         rpm.extend_from_slice(&main_hdr);
         rpm.extend_from_slice(&[0u8; 32 + 3]);
-        rpm.extend_from_slice(&payload);
+        rpm.extend_from_slice(payload);
+        rpm
+    }
+
+    #[test]
+    fn an_rpm_package_finds_the_files_in_its_payload() {
+        // The payload is xz-compressed, Red Hat's default, exercised through
+        // the same liblzma the extractor links for .tar.xz.
+        let mut cpio = cpio_entry("./usr/lib/libcrypto.so.3", 0o100755, &busybox());
+        cpio.extend(cpio_entry("TRAILER!!!", 0, b""));
+        let mut encoder = liblzma::write::XzEncoder::new(Vec::new(), 6);
+        std::io::Write::write_all(&mut encoder, &cpio).expect("xz write");
+        let payload = encoder.finish().expect("xz finish");
+
+        let rpm = rpm_with_payload(&payload);
 
         let extracted = extract("tool.rpm", &rpm, &ExtractBudget::default());
         assert_eq!(paths(&extracted), vec!["tool.rpm!/usr/lib/libcrypto.so.3"]);
+        assert!(extracted.stats.stopped.is_none());
+    }
+
+    #[test]
+    fn an_rpm_payload_cut_short_of_its_trailer_is_reported_as_stopped() {
+        // The one member is still extracted; what would have followed is not
+        // evidence of anything.
+        let payload = cpio_entry("./usr/lib/libcrypto.so.3", 0o100755, &busybox());
+        let extracted = extract("cut.rpm", &rpm_with_payload(&payload), &ExtractBudget::default());
+        assert_eq!(paths(&extracted), vec!["cut.rpm!/usr/lib/libcrypto.so.3"]);
+        assert_eq!(
+            extracted.stats.stopped.as_deref(),
+            Some("rpm payload ended before its trailer")
+        );
     }
 
     #[test]
@@ -3026,6 +3062,8 @@ mod squashfs_tests {
         rpm.extend_from_slice(&[0x41; 400]);
         let extracted = extract("broken.rpm", &rpm, &ExtractBudget::default());
         assert_eq!(paths(&extracted), Vec::<&str>::new());
+        // Its content went unexamined, which the summary must say.
+        assert_eq!(extracted.stats.skipped_unreadable, 1);
     }
 
     #[test]

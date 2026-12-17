@@ -224,7 +224,9 @@ pub fn assess(
         ..Default::default()
     };
     let mut highest = 0u8;
-    for ((ecosystem, name, version), entry) in merged {
+    for ((ecosystem, name, version), mut entry) in merged {
+        // Occurrences can arrive in any order; the list must not show it.
+        entry.lockfiles.sort();
         let assessment = license::assess(entry.license.as_deref());
         let release = releases
             .get(&(ecosystem.clone(), name.clone(), version.clone()))
@@ -399,9 +401,10 @@ mod tests {
         );
         assert_eq!(report.summary.components, 2);
         let merged = &report.components[0];
+        // Sorted, whatever order the occurrences arrived in.
         assert_eq!(
             merged.lockfiles,
-            vec!["package-lock.json", "apps/web/package-lock.json"]
+            vec!["apps/web/package-lock.json", "package-lock.json"]
         );
         // The license one occurrence declared fills the component.
         assert_eq!(merged.license.expression.as_deref(), Some("MIT"));

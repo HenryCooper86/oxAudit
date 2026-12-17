@@ -193,7 +193,12 @@ pub(crate) async fn scan_image_engine(
     )
     .await;
     if let Ok(outcome) = &result {
-        work.finish("completed", Some(&outcome.run_id));
+        // A run that could not examine everything is not shown as complete.
+        let status = match outcome.state {
+            oxaudit_domain::RunState::Incomplete => "incomplete",
+            _ => "completed",
+        };
+        work.finish(status, Some(&outcome.run_id));
     }
     result
 }

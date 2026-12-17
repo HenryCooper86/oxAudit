@@ -43,30 +43,32 @@ pub struct MachODylibInfo {
 // Integer helpers
 // ---------------------------------------------------------------------------
 
+// Every offset comes from the file, so the end of a field is a checked add:
+// an offset near `usize::MAX` is refused rather than wrapped around.
 fn u16_le(b: &[u8], o: usize) -> Option<u16> {
-    let s = b.get(o..o + 2)?;
+    let s = b.get(o..o.checked_add(2)?)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 fn u32_le(b: &[u8], o: usize) -> Option<u32> {
-    let s = b.get(o..o + 4)?;
+    let s = b.get(o..o.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64_le(b: &[u8], o: usize) -> Option<u64> {
-    let s = b.get(o..o + 8)?;
+    let s = b.get(o..o.checked_add(8)?)?;
     Some(u64::from_le_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
 }
 fn u16_be(b: &[u8], o: usize) -> Option<u16> {
-    let s = b.get(o..o + 2)?;
+    let s = b.get(o..o.checked_add(2)?)?;
     Some(u16::from_be_bytes([s[0], s[1]]))
 }
 fn u32_be(b: &[u8], o: usize) -> Option<u32> {
-    let s = b.get(o..o + 4)?;
+    let s = b.get(o..o.checked_add(4)?)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64_be(b: &[u8], o: usize) -> Option<u64> {
-    let s = b.get(o..o + 8)?;
+    let s = b.get(o..o.checked_add(8)?)?;
     Some(u64::from_be_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
@@ -142,12 +144,12 @@ fn elf_section<'a>(bytes: &'a [u8], target_name: &[u8]) -> Option<&'a [u8]> {
     let strtab_hdr = shoff.checked_add(shstrndx.checked_mul(shentsize)?)?;
     let (strtab_off, strtab_size) = match class {
         1 => (
-            r32(strtab_hdr + 16)? as usize,
-            r32(strtab_hdr + 20)? as usize,
+            r32(strtab_hdr.checked_add(16)?)? as usize,
+            r32(strtab_hdr.checked_add(20)?)? as usize,
         ),
         2 => (
-            r64(strtab_hdr + 24)? as usize,
-            r64(strtab_hdr + 32)? as usize,
+            r64(strtab_hdr.checked_add(24)?)? as usize,
+            r64(strtab_hdr.checked_add(32)?)? as usize,
         ),
         _ => return None,
     };
@@ -166,8 +168,14 @@ fn elf_section<'a>(bytes: &'a [u8], target_name: &[u8]) -> Option<&'a [u8]> {
             .unwrap_or(strtab.len());
         if &strtab[name_off..end] == target_name {
             let (off, size) = match class {
-                1 => (r32(hdr + 16)? as usize, r32(hdr + 20)? as usize),
-                2 => (r64(hdr + 24)? as usize, r64(hdr + 32)? as usize),
+                1 => (
+                    r32(hdr.checked_add(16)?)? as usize,
+                    r32(hdr.checked_add(20)?)? as usize,
+                ),
+                2 => (
+                    r64(hdr.checked_add(24)?)? as usize,
+                    r64(hdr.checked_add(32)?)? as usize,
+                ),
                 _ => return None,
             };
             return bytes.get(off..off.checked_add(size)?);
@@ -579,6 +587,22 @@ mod tests {
         elf[s2 + 32..s2 + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
 
         assert_eq!(extract_dep_v0_section(&elf), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn an_elf_whose_section_table_offset_would_wrap_is_refused() {
+        // The section table offset is the file's to choose; adding a field
+        // offset to one near `u64::MAX` must give `None`, not wrap around
+        // to a small offset that happens to fall inside the file.
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // LE
+        elf[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&1u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(extract_dep_v0_section(&elf), None);
     }
 
     #[test]
