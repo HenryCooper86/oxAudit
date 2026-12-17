@@ -210,7 +210,9 @@ oxaudit-cli history [OPTIONS] <PATH>
 Text blobs over `--max-file-size` (256 MiB at most) and blobs whose names are
 not plain UTF-8 text (invalid bytes or a control character) make coverage
 incomplete and are reported even under `--quiet`; the command exits 3 unless a
-findings gate returns 1. A binary blob is skipped at any size. Any other name,
+findings gate returns 1. A binary blob is skipped at any size. A blob the
+repository does not contain (a partial clone that has not fetched it) is
+reported the same way; nothing is downloaded to read it. Any other name,
 non-ASCII included, is carried exactly and scanned.
 
 ## deps

@@ -399,6 +399,12 @@ fn scan_history_secrets_bounded(
             candidates.refused_name_count
         ));
     }
+    if candidates.missing_count > 0 {
+        coverage_notes.push(format!(
+            "{} blob(s) this repository does not contain (a partial clone that has not fetched them) were not evaluated",
+            candidates.missing_count
+        ));
+    }
 
     // The enumeration lists each blob once; this dedup costs nothing and
     // guarantees the writer never feeds a duplicate.
@@ -415,9 +421,13 @@ fn scan_history_secrets_bounded(
     let mut blobs_scanned = 0usize;
     let mut blobs_skipped = candidates.refused_name_count
         + candidates.oversized_text_count
-        + candidates.oversized_binary_count;
+        + candidates.oversized_binary_count
+        + candidates.missing_count;
     let mut total_bytes = 0u64;
     let mut cancelled = false;
+    // Set when a budget or the deadline ended reading: Git is then cut off
+    // mid-stream on purpose, and its exit status says nothing about the run.
+    let mut stopped_early = false;
     let mut blobs = Vec::new();
     let mut finding_blob_ids = BTreeMap::new();
     let mut identities = HashMap::<String, [u8; 32]>::new();
@@ -445,6 +455,7 @@ fn scan_history_secrets_bounded(
             Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
             Err(RecvTimeoutError::Timeout) => {
                 truncated_note.get_or_insert_with(|| "time budget reached".to_owned());
+                stopped_early = true;
                 break;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -500,6 +511,7 @@ fn scan_history_secrets_bounded(
             {
                 truncated_note
                     .get_or_insert_with(|| "total scanned-bytes budget reached".to_owned());
+                stopped_early = true;
                 break 'batches;
             }
             total_bytes += byte_count;
@@ -529,6 +541,7 @@ fn scan_history_secrets_bounded(
                         truncated_note.get_or_insert_with(|| {
                             format!("finding budget of {MAX_FINDINGS} reached")
                         });
+                        stopped_early = true;
                         break 'batches;
                     }
                 }
@@ -541,12 +554,14 @@ fn scan_history_secrets_bounded(
                     truncated_note.get_or_insert_with(|| {
                         "history finding allowance exceeded; earlier evidence retained".into()
                     });
+                    stopped_early = true;
                     break 'batches;
                 }
             }
         }
     }
-    if truncated_note.is_none() {
+    // Git's exit status only speaks for a stream it was allowed to finish.
+    if !stopped_early && !cancelled {
         let status = wait_with_deadline(&mut batch.child, deadline, cancel)?;
         if !status.is_some_and(|status| status.success()) {
             return Err(UNAVAILABLE.into());
@@ -584,6 +599,9 @@ struct Enumeration {
     entries: Vec<(String, String)>,
     /// Blobs whose every name had to be refused.
     refused_name_count: usize,
+    /// Listed blobs the repository does not have: a partial clone that never
+    /// fetched them. Not evaluated, and reported as such.
+    missing_count: usize,
     /// Blobs over the limit that are text: read at no size this scan allows.
     oversized_text_count: usize,
     /// Blobs over the limit that are binary: the ordinary binary skip.
@@ -611,7 +629,12 @@ fn enumerate_history_blobs(
     let sizes = object_sizes(target, names.keys().cloned(), deadline, cancel)?;
     let oversized: Vec<String> = names
         .iter()
-        .filter(|(oid, _)| sizes.get(*oid).is_some_and(|size| *size > max_blob_bytes))
+        .filter(|(oid, _)| {
+            sizes
+                .sizes
+                .get(*oid)
+                .is_some_and(|size| *size > max_blob_bytes)
+        })
         .map(|(oid, _)| oid.clone())
         .collect();
     let binaries = binary_heads(target, oversized, deadline, cancel)?;
@@ -620,9 +643,9 @@ fn enumerate_history_blobs(
     let mut oversized_text = 0usize;
     let mut oversized_binary = 0usize;
     for (oid, name) in names {
-        // An object Git cannot size (missing from a partial clone) is dropped,
-        // as the reader always dropped it.
-        let Some(size) = sizes.get(&oid) else {
+        // A blob the repository does not have cannot be read; it is counted
+        // with the coverage notes instead of being dropped.
+        let Some(size) = sizes.sizes.get(&oid) else {
             continue;
         };
         if *size > max_blob_bytes {
@@ -645,6 +668,7 @@ fn enumerate_history_blobs(
     Ok(Enumeration {
         entries,
         refused_name_count: refused,
+        missing_count: sizes.missing,
         oversized_text_count: oversized_text,
         oversized_binary_count: oversized_binary,
         truncation_note,
@@ -1056,17 +1080,26 @@ fn reportable_name(path: &[u8]) -> Option<String> {
     (!name.is_empty() && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
-/// The size of each blob Git still has, from one `cat-file --batch-check`:
-/// a blob over the limit is counted without ever being fetched.
+/// Blob sizes from one `cat-file --batch-check`, with how many of the objects
+/// asked about the repository does not have. A blob over the limit is counted
+/// without ever being fetched.
+struct ObjectSizes {
+    sizes: HashMap<String, u64>,
+    missing: usize,
+}
+
 fn object_sizes(
     target: &Path,
     oids: impl IntoIterator<Item = String>,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<HashMap<String, u64>, String> {
+) -> Result<ObjectSizes, String> {
     let oids: Vec<String> = oids.into_iter().collect();
     if oids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(ObjectSizes {
+            sizes: HashMap::new(),
+            missing: 0,
+        });
     }
     check_cancel(cancel)?;
     let mut command = hardened_git_command(target);
@@ -1104,15 +1137,24 @@ fn object_sizes(
     if !status?.is_some_and(|status| status.success()) || bytes.len() as u64 > MAX_LIST_BYTES {
         return Err(UNAVAILABLE.into());
     }
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            Some((fields.next()?, fields.next()?, fields.next()?))
-        })
-        .filter(|(_, kind, _)| *kind == "blob")
-        .filter_map(|(oid, _, size)| Some((oid.to_owned(), size.parse().ok()?)))
-        .collect())
+    // `<oid> missing` is what a partial clone answers for a blob it never
+    // fetched. Lazy fetching is off, so nothing is downloaded to size one.
+    let mut sizes = HashMap::new();
+    let mut missing = 0usize;
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let mut fields = line.split(' ');
+        let (Some(oid), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if kind == "missing" {
+            missing += 1;
+        } else if kind == "blob" {
+            if let Some(size) = fields.next().and_then(|size| size.parse().ok()) {
+                sizes.insert(oid.to_owned(), size);
+            }
+        }
+    }
+    Ok(ObjectSizes { sizes, missing })
 }
 
 /// The coverage note for blobs over the limit. The limit cannot be raised
@@ -1474,6 +1516,47 @@ mod tests {
         git(temp.path(), &["add", "-A"]);
         git(temp.path(), &["commit", "-m", "remove leak"]);
         temp
+    }
+
+    #[test]
+    fn a_blob_a_partial_clone_never_fetched_is_reported_not_evaluated() {
+        let origin = repository_with_leak();
+        // A local upload-pack only advertises filtering when asked to.
+        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+        let clone = tempfile::tempdir().unwrap();
+        let work = clone.path().join("work");
+        let cloned = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--filter=blob:none", "--no-checkout"])
+            .arg(format!("file://{}", origin.path().display()))
+            .arg(&work)
+            .status()
+            .unwrap();
+        assert!(cloned.success(), "a blobless clone is the fixture");
+        // Its promisor remote goes as well: nothing can then fetch what the
+        // clone lacks, whatever the Git version running the scan.
+        git(&work, &["remote", "remove", "origin"]);
+
+        let cancel = AtomicBool::new(false);
+        let (outcome, _) = scan_history_secrets_bounded(
+            &work,
+            Instant::now() + Duration::from_secs(30),
+            false,
+            &cancel,
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .unwrap();
+
+        // The leak is in this history and was not read: said, not dropped.
+        assert!(outcome.findings.is_empty());
+        assert_eq!(outcome.blobs_scanned, 0);
+        assert_eq!(outcome.blobs_skipped, 2);
+        assert!(outcome.truncated, "{:?}", outcome.limit_note);
+        assert_eq!(
+            outcome.limit_note.as_deref(),
+            Some(
+                "2 blob(s) this repository does not contain (a partial clone that has not fetched them) were not evaluated"
+            )
+        );
     }
 
     #[test]
