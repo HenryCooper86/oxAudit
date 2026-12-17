@@ -271,7 +271,8 @@ fn normalize_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{DependencyOccurrence, DependencyPath, DependencyStep};
+    use crate::models::DependencyOccurrence;
+    use oxaudit_parsers::models::{DependencyPath, DependencyStep};
 
     fn step(package_name: &str) -> DependencyStep {
         DependencyStep {

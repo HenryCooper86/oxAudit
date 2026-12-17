@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::scan::Detection;
-use crate::binscan::report::{normalize_severity, BinaryVulnerability};
+use crate::binscan::report::{normalize_severity, severity_rank, BinaryVulnerability};
 use crate::models::Dependency;
 
 /// Identifies where a CVE came from, on the component's vulnerability list.
@@ -554,16 +554,6 @@ pub fn apply(
         });
     }
     result.summary = crate::binscan::report::summarize(&result.components);
-}
-
-fn severity_rank(severity: &str) -> u8 {
-    match severity {
-        "critical" => 4,
-        "high" => 3,
-        "medium" => 2,
-        "low" => 1,
-        _ => 0,
-    }
 }
 
 // --- the network layer -----------------------------------------------------
@@ -1537,7 +1527,7 @@ mod tests {
     }
 
     fn advisory_db_fixture(ecosystem: &str, package: &str) -> crate::advisories::store::AdvisoryDb {
-        let mut db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
+        let db = crate::advisories::store::AdvisoryDb::open_in_memory().unwrap();
         let record = serde_json::json!({
             "id": "CVE-2099-1111",
             "aliases": ["GHSA-fixture"],

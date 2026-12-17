@@ -43,23 +43,6 @@ pub struct DirectUsage {
     pub example_file: Option<String>,
 }
 
-/// Which ecosystems have a mapping from source imports to package names.
-pub fn mappable(ecosystem: &str) -> bool {
-    matches!(
-        ecosystem,
-        "npm"
-            | "PyPI"
-            | "crates.io"
-            | "Go"
-            | "RubyGems"
-            | "Packagist"
-            | "Maven"
-            | "NuGet"
-            | "Hex"
-            | "Pub"
-    )
-}
-
 /// Which ecosystems a "no reference found" can be stated for: only those
 /// where an import spells the package name itself. Everywhere else a package
 /// may import under a different name than it distributes as, so a miss is

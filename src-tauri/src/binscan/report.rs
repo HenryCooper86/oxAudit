@@ -512,7 +512,9 @@ fn sort_components(components: &mut [BinaryComponent]) {
     });
 }
 
-fn severity_rank(severity: &str) -> u8 {
+/// Order the labels the advisories use, case-sensitively; `info` and
+/// unrecognised text rank 0.
+pub(super) fn severity_rank(severity: &str) -> u8 {
     match severity {
         "critical" => 4,
         "high" => 3,

@@ -541,15 +541,6 @@ fn layer_suffix(media_type: &str) -> Option<&'static str> {
     }
 }
 
-pub async fn fetch_image_layer_files<F: FnMut(String)>(
-    http: &reqwest::Client,
-    reference: &RegistryRef,
-    cancel: &AtomicBool,
-    on_progress: F,
-) -> Result<ImageLayerFiles, String> {
-    fetch_image_layer_files_for_platform(http, reference, None, cancel, on_progress).await
-}
-
 pub async fn fetch_image_layer_files_for_platform<F: FnMut(String)>(
     http: &reqwest::Client,
     reference: &RegistryRef,

@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use oxaudit_sca::policy::severity_rank;
 use serde_json::Value;
 
 use crate::adapters::reporting::{self, ReportFormat};
@@ -898,18 +899,6 @@ impl FailOn {
             Self::High => "high",
             Self::Critical => "critical",
         }
-    }
-}
-
-/// Higher is more severe, so a threshold comparison reads the way it sounds.
-fn severity_rank(severity: &str) -> u8 {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" => 5,
-        "high" => 4,
-        "medium" => 3,
-        "low" => 2,
-        "info" => 1,
-        _ => 0,
     }
 }
 

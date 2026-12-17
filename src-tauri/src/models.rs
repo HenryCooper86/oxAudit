@@ -179,12 +179,8 @@ pub struct ScanResult {
 // ---------------------------------------------------------------------------
 
 // The lockfile parsers build these; they live in `oxaudit-parsers` so the
-// parsers can be fuzzed without the GUI crate. The path records are only
-// named by tests here, but they belong to the same vocabulary.
-#[allow(unused_imports)]
-pub use oxaudit_parsers::models::{
-    Dependency, DependencyOccurrence, DependencyPath, DependencyStep,
-};
+// parsers can be fuzzed without the GUI crate.
+pub use oxaudit_parsers::models::{Dependency, DependencyOccurrence};
 
 /// Raw, matching-package OSV affected entries preserve every range/event and version.
 /// None means historical or missing matching identity, never proof of a safe upgrade.

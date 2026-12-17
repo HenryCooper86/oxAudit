@@ -777,11 +777,6 @@ export interface Finding {
   diffStatus: DiffStatus | null;
 }
 
-export interface ScanResult {
-  summary: ScanSummary;
-  findings: Finding[];
-}
-
 export interface ReviewRecord {
   id: string;
   projectId: string;
