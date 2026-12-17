@@ -43,6 +43,79 @@ lists what each release ships.
   instead of `latest`. Set `verify-provenance: false` on runners without the
   GitHub CLI, and `version: latest` to keep following the newest release.
 
+### Fixed
+
+- One credential is one finding. A value that several secret rules match
+  (`token = "ghp_…"` is both a GitHub token and a generic password) is reported
+  once, by the rule that names it, at the highest severity of the rules it
+  matched; it used to appear once per rule, at the severity of whichever came
+  first. `aws_secret_access_key`, the spelling of `~/.aws/credentials`, is now
+  found by the AWS secret key rule, and `sk-ant-…` is reported as an Anthropic
+  key rather than an OpenAI one.
+- A live template scan whose answer was cut off by the response size limit
+  says so. Matchers saw only the start of the answer, and a scan that matched
+  nothing there reported the check as clean.
+- The Assistant's web-fetch address filter also refuses site-local,
+  discard-only, benchmarking and the newer documentation IPv6 ranges, and
+  judges NAT64 and 6to4 addresses by the IPv4 address they carry, so
+  `64:ff9b::a9fe:a9fe` can no longer reach the cloud metadata service.
+- Retrying a finding verification after an attempt that failed no longer fails
+  on the run it left in Verifying; it resumes and completes.
+- A container image scan that could not examine everything is published as
+  incomplete, not completed, and its paged lists show that outcome: they kept
+  the one saved before the failure or cancellation.
+- The Assistant's `read_file` reports how many lines it returned and that more
+  remain when its output is cut at the size limit, instead of a shorter text
+  with the full count; `web_fetch` reports a page cut at the text limit as
+  truncated; `grep_project` keeps at most five lines of context, as its schema
+  says.
+- Assistant token usage is not reset by a provider that streams
+  `"usage": null`, and counts no longer wrap around when they overflow. A tool
+  call indexed past what one turn can hold is ignored instead of allocating
+  every slot below it.
+- An Assistant turn that lost its final event when the connection dropped no
+  longer waits forever: once the connection is back, the app asks whether the
+  turn is still running and settles the answer it has.
+- A message to the Assistant is sent only once it is saved to the
+  conversation. Before, the reply could be saved ahead of the question, and a
+  turn that could not be saved was still sent and lost on reload.
+- A permission decision the Assistant could not deliver keeps the approval
+  dialog open and says why, instead of closing as if the tool had been
+  approved or denied.
+- Deleting a conversation while another one is opened no longer closes the one
+  that was just opened.
+- Resetting a review, or recording a decision for many findings, and then
+  failing to reload the run is reported as a reload failure with its own
+  Retry. It was reported as a failed reset or review, and the bulk path left
+  no way to retry the reload.
+- Cancelling a scan whose request the backend could not take is reported, with
+  the scan still running; the Dependencies and Binary pages stayed silent.
+- The headless server honours `gzip;q=0` when `*` is also listed in
+  `Accept-Encoding`.
+- `tools/check-action-pins.mjs` also checks workflows named `.yaml` and an
+  action manifest named `action.yaml`.
+- An advisory download replaces what came before it. An advisory the new
+  download no longer lists, or a package it no longer lists, used to stay in
+  the local database and keep matching until the whole database was rebuilt; it
+  leaves with the rows it replaced. An update that fails part-way leaves the
+  database as it was, and each ecosystem keeps its own build time, so updating
+  one download no longer makes the others look fresh: the database reports the
+  oldest.
+- A Git history scan of a partial clone counts the blobs the clone never
+  fetched, names them in its coverage note and reports the scan as cut short.
+  They used to be dropped without a word, so a secret held only by an
+  unfetched blob was not looked for. The scan does not download them.
+- A SARIF export gives a result the severity and the review state the
+  workbench shows for its finding. It used to take the rule's default
+  severity, and missed suppressions recorded against the finding.
+- In templates, `generate_jwt` sets `exp` to the issue time plus the token's
+  lifetime; it set the lifetime alone, a date in the past. `concat` and `join`
+  refuse a result over the size limit before building it, and an extractor
+  value cut at its limit is cut at a character boundary and no longer past it.
+- A binary scan counts an RPM whose payload cannot be opened as not read, and
+  reports one whose payload ends before its archive trailer as cut short. The
+  dependency report lists a component's lockfiles in a fixed order.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
